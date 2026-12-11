@@ -1,0 +1,80 @@
+# Metric Dictionary — Báo cáo Hiệu quả Box Rec (V3)
+
+version: "3.0"
+
+conventions:
+  rounding_mode: "python_round_half_even"
+  float_comparison_tolerance: 1.0e-4
+  window_model: "2 consecutive equal weeks aligned Monday to Sunday (14 days total)"
+  user_box_days_rule: >
+    Các cột 'Total User View' và 'Total User Click' ở bảng Box Rec Overview là số user duy nhất
+    theo từng (Ngày, Thiết bị, Box). Khi cộng dồn qua nhiều ngày hoặc nhiều box phải gọi nội bộ
+    là 'user_box_days_view' / 'user_box_days_click' (tương tự 'user-days' ở bảng Website),
+    tuyệt đối không diễn giải là tỷ lệ % người dùng độc nhất toàn kỳ 14 ngày.
+
+web_vs_box_user_click:
+  web_user_click:
+    column: "User Click"
+    table: "Website Overview"
+    semantics: "Số user click cấp toàn trang theo ngày/thiết bị; giá trị null trên 'others'. Chỉ lưu audit."
+  box_user_click_any_rec:
+    column: "User Click Any Rec"
+    table: "Box Rec Overview"
+    semantics: >
+      Số user click vào bất kỳ box rec nào trong ngày/thiết bị. Giá trị lặp lại giống hệt nhau
+      trên mọi dòng box cùng (Date, Type). TUYỆT ĐỐI CẤM sum() theo box; chỉ lấy giá trị duy nhất
+      cấp (Date, Type) để lưu audit.
+
+formulas:
+  traffic_baseline:
+    pv_per_day: "sum(Pageview in window) / 7"
+    user_per_day: "sum(Total User in window) / 7  # user-days/ngày"
+    duration_sec: "mean(Duration in window)"
+    wow_pct: "(W2 - W1) / W1 * 100"
+
+  detail_overview:
+    scope: "All rows with Box Name matching ^tn_detail_.*$ per device"
+    view_per_day: "sum(Total View) / 7"
+    click_per_day: "sum(Total Click) / 7"
+    ctr_pct: "sum(Total Click) / sum(Total View) * 100  # ratio-of-sums"
+    wow_pct: "(W2 - W1) / W1 * 100"
+
+  internal_share_chart3:
+    denominator: "sum(Total Click) of cols_4 = ['Home', 'Box rec ở Detail', 'Category', 'Box phụ ở Detail (boxcate & dòng sự kiện)']"
+    excluded_from_denominator: "Other_Site (non_detail_other) — monitored separately in Quality Gate #7"
+
+  kpi_table_12_cols:
+    view_per_day: "round(sum_14d(Total View) / 14)"
+    view_share_pct: "sum_14d_box(Total View) / sum_14d_all_tn_detail(Total View) * 100"
+    user_view_per_day: "round(sum_14d(user_box_days_view) / 14)"
+    click_per_day: "round(sum_14d(Total Click) / 14)"
+    click_wow_pct: "(sum_w2(Total Click) - sum_w1(Total Click)) / sum_w1(Total Click) * 100  # n/m if not eligible_for_wow"
+    ctr_pct: "sum_14d(Total Click) / sum_14d(Total View) * 100"
+    ctp_pct: "sum_14d(user_box_days_click) / sum_14d(user_box_days_view) * 100"
+    ctp_wow_pct: "(ctp_w2 - ctp_w1) / ctp_w1 * 100  # n/m if not eligible_for_wow"
+    exit_view_pct_weighted: "sum(Exit View Rate * Total View) / sum(Total View) * 100"
+    exit_view_pct_legacy: "mean(Exit View Rate) * 100  # audit & legacy compat only"
+    click_depth_weighted: "sum(Click Depth Avg * Total Click where Total Click > 0) / sum(Total Click where Total Click > 0); None ('n/m') if sum_14d(Total Click) < min_clicks_for_depth"
+    click_depth_legacy: "mean(Click Depth Avg)  # audit & legacy compat only"
+
+  derived_diagnostics:
+    contrib_pp: "(Click_W2_box - Click_W1_box) / Total_Detail_Click_W1_device * 100"
+    efficiency_ratio: "click_share_detail_pct / view_share_detail_pct"
+    click_per_site_pv_pct: "Detail_Click / Site_Pageview * 100"
+    growth_ratio: "Detail_Click_WoW / Site_PV_WoW  # None when abs(Site_PV_WoW) < 1.0%"
+    pc_funnel_drop_pct: "(UV_downstream - UV_upstream) / UV_upstream * 100  # PC only; Mobile unknown"
+    margin_to_threshold_pct: "min((CTR - 2.0) / 2.0, (CTP - 10.0) / 10.0) * 100"
+    near_threshold: "abs(margin_to_threshold_pct) <= 3.0"
+
+  robustness:
+    weekday_pairs: "7 same-weekday pairs (Mon W1 vs Mon W2 .. Sun W1 vs Sun W2)"
+    days_up: "count(pair where Click_W2 > Click_W1) out of 7"
+    days_down: "count(pair where Click_W2 < Click_W1) out of 7"
+    leave_one_pair_out_wow_pct: "Click WoW (%) after dropping the single weekday pair with max abs(Click_W2 - Click_W1)"
+    robust_rule: "same_sign(leave_one_pair_out_wow_pct, click_wow_pct) AND ((days_up >= 5) if click_wow_pct > 0 else (days_down >= 5))"
+
+footnotes:
+  slide_6: "Phạm vi: toàn bộ box có tiền tố tn_detail_* theo thiết bị; Tỷ lệ Click/PV Site tính trên tổng Pageview toàn site."
+  slide_7: "Tỷ trọng tính trên tổng click 4 nhóm box nội bộ (chưa gồm Google/Social/Direct); nhóm Box rec ở Detail bao gồm cả impression cross-device đã biết."
+  slide_9: "Exit View (%) tính theo trọng số Total View; Depth tính theo trọng số Total Click trên ngày có click (n/m nếu < 30 click); User View là user-box-days/ngày. Cross-device PC (< 0.5% view) không hiện hàng riêng, ghi nhận trong audit."
+  slide_10: "Exit View (%) trọng số Total View; Depth trọng số Total Click; User View là user-box-days/ngày. Đối soát Hình 3: Σ 7 box rec bảng + Cross-device (đã biết) = Tổng Click/ngày Box rec ở Detail."

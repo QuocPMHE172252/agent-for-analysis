@@ -1,0 +1,409 @@
+# Báo Thanh Niên — Site Knowledge & Single Box Registry (Static Facts Only)
+# IMPORTANT: Zero historical period numbers or dates are stored in this file.
+
+metadata:
+  site_id: thanhnien
+  site_display_name: "Báo Thanh Niên"
+  layout_version: "pc_v1_mob_unknown"
+  valid_from: "2026-01-01"
+  valid_to: null
+
+devices:
+  pc: "PC (Desktop)"
+  mob: "Mobile Web"
+
+registry:
+  cross_device_policy: "separate"
+  cross_device_table_min_view_share_pct: 0.5
+
+  # Single Box Registry: partitions 100% of Detail KPI boxes via anchored ^...$ regexes
+  # Both the 12-column KPI table and Chart 3 (cols_4) derive their mappings from this registry.
+  boxes:
+    - box_id: stream
+      display_name: "Đọc thêm (Stream)"
+      pc_patterns:
+        - "^tn_detail_stream$"
+      mob_patterns:
+        - "^tn_detail_stream$"
+      role: null
+      source_type: stream
+      group: rec
+      table_bucket: stream
+      chart3_group: "Box rec ở Detail"
+      exit_semantics: terminal
+      display_order_pc: 1
+      display_order_mob: 1
+
+    - box_id: foryou2
+      display_name: "Dành cho bạn - bot (ALG)"
+      pc_patterns:
+        - "^tn_detail_foryou2_pc_per$"
+      mob_patterns:
+        - "^tn_detail_foryou2_mob_per$"
+      role: null
+      source_type: alg
+      group: rec
+      table_bucket: foryou2
+      chart3_group: "Box rec ở Detail"
+      exit_semantics: normal
+      display_order_pc: 2
+      display_order_mob: 2
+
+    - box_id: related_btv
+      display_name: "Tin liên quan (BTV)"
+      pc_patterns:
+        - "^tn_detail_tinlienquan$"
+      mob_patterns:
+        - "^tn_detail_relatednews$"
+      role: related_btv
+      source_type: btv
+      group: rec
+      table_bucket: related_btv
+      chart3_group: "Box rec ở Detail"
+      exit_semantics: normal
+      display_order_pc: 3
+      display_order_mob: 3
+
+    - box_id: cothebanquantam
+      display_name: "Có thể bạn quan tâm (ALG)"
+      pc_patterns:
+        - "^tn_detail_cothebanquantam_pc_per$"
+      mob_patterns:
+        - "^tn_detail_cothebanquantam_mob_per$"
+      role: null
+      source_type: alg
+      group: rec
+      table_bucket: cothebanquantam
+      chart3_group: "Box rec ở Detail"
+      exit_semantics: normal
+      display_order_pc: 4
+      display_order_mob: 5
+
+    - box_id: foryou1
+      display_name: "Dành cho bạn - top (ALG)"
+      pc_patterns:
+        - "^tn_detail_foryou1_pc_per$"
+      mob_patterns:
+        - "^tn_detail_foryou1_mob_per$"
+      role: null
+      source_type: alg
+      group: rec
+      table_bucket: foryou1
+      chart3_group: "Box rec ở Detail"
+      exit_semantics: retention_proxy
+      display_order_pc: 5
+      display_order_mob: 4
+
+    - box_id: related_alg
+      display_name: "Tin liên quan (ALG)"
+      pc_patterns:
+        - "^tn_detail_tinlienquan_pc_per$"
+      mob_patterns:
+        - "^tn_detail_tinlienquan_mob_per$"
+      role: related_alg
+      source_type: alg
+      group: rec
+      table_bucket: related_alg
+      chart3_group: "Box rec ở Detail"
+      exit_semantics: normal
+      display_order_pc: 6
+      display_order_mob: 7
+
+    - box_id: tindocnhieu
+      display_name: "Tin đọc nhiều (ALG)"
+      pc_patterns:
+        - "^tn_detail_tindocnhieu_pc_per$"
+      mob_patterns:
+        - "^tn_detail_tindocnhieu_mob_per$"
+      role: null
+      source_type: alg
+      group: rec
+      table_bucket: tindocnhieu
+      chart3_group: "Box rec ở Detail"
+      exit_semantics: normal
+      display_order_pc: 7
+      display_order_mob: 6
+
+    - box_id: dongsukien
+      display_name: "Dòng sự kiện (dongsukien)"
+      pc_patterns:
+        - "^tn_detail_dongsukien$"
+      mob_patterns:
+        - "^tn_detail_dongsukien$"
+      role: null
+      source_type: editorial_event
+      group: other_detail
+      table_bucket: dongsukien
+      chart3_group: "Box phụ ở Detail (boxcate & dòng sự kiện)"
+      exit_semantics: normal
+      display_order_pc: 8
+      display_order_mob: 8
+
+    - box_id: boxcate_1_13
+      display_name: "Cụm 13 box chuyên mục (boxcate1–13)"
+      pc_patterns:
+        - "^tn_detail_boxcate([1-9]|1[0-3])$"
+      mob_patterns:
+        - "^tn_detail_boxcate([1-9]|1[0-3])$"
+      role: null
+      source_type: category_strip
+      group: other_detail
+      table_bucket: boxcate_1_13
+      chart3_group: "Box phụ ở Detail (boxcate & dòng sự kiện)"
+      exit_semantics: normal
+      display_order_pc: 9
+      display_order_mob: 9
+
+  cross_device_known:
+    table_bucket: cross_device_known
+    chart3_group: "Box rec ở Detail"
+    mob_patterns:
+      - "^tn_detail_foryou1_pc_per$"
+      - "^tn_detail_foryou2_pc_per$"
+      - "^tn_detail_tindocnhieu_pc_per$"
+      - "^tn_detail_cothebanquantam_pc_per$"
+      - "^tn_detail_tinlienquan$"
+      - "^tn_detail_tinlienquan_pc_per$"
+    pc_patterns:
+      - "^tn_detail_foryou1_mob_per$"
+      - "^tn_detail_foryou2_mob_per$"
+      - "^tn_detail_tindocnhieu_mob_per$"
+      - "^tn_detail_cothebanquantam_mob_per$"
+      - "^tn_detail_relatednews$"
+      - "^tn_detail_tinlienquan_mob_per$"
+
+  special_unmapped_detail:
+    - pattern: "^tn_detail_react_relate$"
+      table_bucket: unmapped_detail
+      chart3_group: "Box phụ ở Detail (boxcate & dòng sự kiện)"
+      note: "Legacy react_relate box maps to auxiliary Chart 3 group and unmapped_detail audit bucket."
+
+  chart3_prefixes:
+    home_pattern: "^tn_home_.*$"
+    category_pattern: "^tn_cate_.*$"
+    detail_pattern: "^tn_detail_.*$"
+    detail_aux_fallback_pattern: "^tn_detail_.*(boxcate|dongsukien|react_relate).*$"
+    labels:
+      home: "Home"
+      detail_rec: "Box rec ở Detail"
+      category: "Category"
+      detail_aux: "Box phụ ở Detail (boxcate & dòng sự kiện)"
+      other_site: "Other_Site"
+
+ui_layout:
+  pc:
+    status: verified
+    source_doc: "Thanh niên PC - Vị trí các Box Rec trên trang detail.pdf"
+    tiers:
+      - tier: 1
+        zone: "Giữa thân bài"
+        description: "Nằm giữa thân bài viết, xen giữa các đoạn văn bản."
+        boxes: ["foryou1"]
+        format_summary: "3 dòng link chữ không ảnh xen giữa đoạn văn"
+      - tier: 2
+        zone: "Sát kết bài (trước Bình luận)"
+        description: "Ngay sát cuối nội dung bài viết, phía trên khung Bình luận."
+        boxes: ["related_btv", "related_alg"]
+        format_summary: "1 bài đầu có ảnh kèm 2 dòng link chữ nhỏ bên dưới"
+      - tier: 3
+        zone: "Dưới Bình luận (2 cột ngang)"
+        description: "Ngay bên dưới khung Bình luận, chia bố cục 2 cột trái 2/3 và phải 1/3."
+        boxes: ["foryou2", "tindocnhieu"]
+        format_summary: "Trái 2/3 là lưới 6 ảnh (Dành cho bạn - bot); Phải 1/3 là 5 dòng chữ đánh số 1–5 (Tin đọc nhiều)"
+      - tier: 4
+        zone: "Dưới dải 3 banner QC"
+        description: "Khối full-width nằm ngay bên dưới dải 3 banner quảng cáo phân cách."
+        boxes: ["cothebanquantam"]
+        format_summary: "Full-width gồm 7 bài có ảnh"
+      - tier: 5
+        zone: "Cuối trang (2 cột dọc)"
+        description: "Khu vực chân trang kéo dài theo 2 cột dọc trái 2/3 và phải 1/3."
+        boxes: ["stream", "boxcate_1_13"]
+        format_summary: "Trái 2/3 là luồng Đọc thêm (Stream); Phải 1/3 là chuỗi 13 box chuyên mục (boxcate1–13)"
+    ad_band:
+      banner_count: 3
+      between_tiers: [3, 4]
+      description: "Dải 3 banner quảng cáo nằm giữa Tầng 3 (Dành cho bạn - bot) và Tầng 4 (Có thể bạn quan tâm)."
+      protected_by_revenue_constraint: true
+    funnel_pairs:
+      - upstream_box: foryou2
+        downstream_box: cothebanquantam
+        expect_monotone: true
+        separated_by_ad_band: true
+        description: "Tầng 3 (foryou2) xuống Tầng 4 (cothebanquantam) qua dải 3 banner QC."
+    conditional_notes:
+      - "Dòng sự kiện (tn_detail_dongsukien) hiển thị có điều kiện theo tuyến bài sự kiện, không cố định trên mọi trang detail."
+
+  mob:
+    status: unknown
+    allow_layout_claims: false
+    allow_funnel_claims: false
+    allow_ad_band_claims: false
+    notes: "Chưa có sơ đồ UI Mobile Detail Page; tắt toàn bộ claim về vị trí hiển thị, funnel drop và dải banner QC trên Mobile."
+
+thresholds:
+  ctr_good: 2.0
+  ctp_good: 10.0
+  near_threshold_margin_pct: 3.0
+  min_clicks_for_depth: 30
+  exposure_matched_max_diff_pct: 10.0
+  baseline_flat_threshold_pct: 1.5
+  growth_ratio_min_abs_pv_wow_pct: 1.0
+  mover_min_abs_contrib_pp: 0.5
+  waste_view_min_share_pct: 5.0
+  waste_view_max_efficiency: 0.25
+  material_wow_pct: 5.0
+  min_volume_for_wow:
+    pc:
+      min_click_per_day: 50
+      min_click_w1: 350
+      caution_click_per_day: 150
+    mob:
+      min_click_per_day: 50
+      min_click_w1: 350
+      caution_click_per_day: 150
+  quality_gate_limits:
+    unmapped_view_fail: 3.0
+    unmapped_view_warn: 0.5
+    unmapped_click_fail: 2.0
+    cross_device_view_warn: 5.0
+    cross_device_click_warn: 3.0
+    other_site_click_warn: 2.0
+    others_user_share_warn_pct: 30.0
+    others_duration_warn_sec: 30.0
+    nan_click_view_fail: 1000
+    nan_click_low_ctr_view_fail: 10000
+    nan_click_low_ctr_patterns:
+      - "^tn_(detail|home|cate)_box_?cate.*$"
+    last_day_drop_warn: 0.50
+    row_inequality_tolerance_pct: 0.0
+
+rating_overrides:
+  - box_id: related_btv
+    device: pc
+    verdict_label: "Tốt (gần ngưỡng)"
+    applies_when:
+      tier: "Chưa đạt ngưỡng"
+      min_ctr_pct: 2.0
+      near_threshold: true
+    reason: "CTR vượt ngưỡng chuẩn 2.0% ở biên độ cao và CTP chỉ thiếu biên rất nhỏ (sát ngưỡng 10%)."
+
+  - box_id: foryou2
+    device: mob
+    verdict_label: "Trung tính / Cần theo dõi"
+    applies_when:
+      tier: "Chưa đạt ngưỡng"
+      min_ctr_pct: 2.0
+    reason: "CTR trên Mobile đạt trên ngưỡng 2.0% với tỷ trọng click lớn, nhưng CTP chưa đạt 10% nên xếp cần theo dõi."
+
+  - box_id: related_btv
+    device: mob
+    verdict_label: "Trung tính (CTR > 2%)"
+    applies_when:
+      tier: "Chưa đạt ngưỡng"
+      min_ctr_pct: 2.0
+    reason: "CTR đạt trên ngưỡng 2.0% nhưng CTP dưới 10%; giữ đánh giá trung tính có điều kiện."
+
+  - box_id: dongsukien
+    device: pc
+    verdict_label: "Trung tính"
+    applies_when:
+      tier: "Chưa đạt ngưỡng"
+    reason: "Box hiển thị có điều kiện theo tuyến sự kiện thời sự, không xuất hiện đồng đều trên mọi bài."
+
+  - box_id: dongsukien
+    device: mob
+    verdict_label: "Trung tính"
+    applies_when:
+      tier: "Chưa đạt ngưỡng"
+    reason: "Box hiển thị có điều kiện theo tuyến sự kiện thời sự, không xuất hiện đồng đều trên mọi bài."
+
+lever_rules:
+  - lever_id: btv_vs_alg_gap
+    finding_types: ["btv_vs_alg_matched", "btv_vs_alg_unmatched"]
+    device_scope: both
+    title: "Tối ưu hiển thị & thuật toán ghép bài Tin liên quan (ALG)"
+    action: "Thử nghiệm đồng bộ thumbnail/layout tóm tắt của Tin liên quan (ALG) và tinh chỉnh mô hình ngữ nghĩa bài viết để thu hẹp khoảng cách CTR/CTP so với Tin liên quan (BTV)."
+    constraints:
+      - "Trên Mobile cần đối chứng lại vị trí/độ phủ khi mức tiếp cận (User View) chưa cân bằng."
+    evidence_tag: "[GIẢ THUYẾT LAYOUT]"
+
+  - lever_id: waste_view_boxcate
+    finding_types: ["waste_view"]
+    device_scope: both
+    title: "Tinh gọn cụm 13 box chuyên mục (boxcate1–13) hiệu suất thấp"
+    action: "Rà soát giữ lại các boxcate có nhu cầu đọc thực chất hoặc gộp cụm cuối trang để giảm tỷ trọng impression lãng phí và nhường không gian cho box chuyển đổi cao."
+    constraints:
+      - "Ưu tiên thực hiện trên PC nơi tỷ trọng View lớn nhưng hiệu suất click/view rất thấp."
+    evidence_tag: "[DATA]"
+
+  - lever_id: pc_funnel_ad_band
+    finding_types: ["pc_funnel_drop"]
+    device_scope: pc
+    title: "Thử nghiệm vị trí hoặc mật độ tiếp cận dưới dải banner QC trên PC"
+    action: "Đánh giá khả năng tối ưu điểm neo hiển thị của khối Có thể bạn quan tâm hoặc kiểm thử A/B tương tác ngay trước/sau dải banner phân cách để cải thiện tỷ lệ giữ chân người dùng."
+    constraints:
+      - "Không đề xuất xóa hoặc giảm số lượng dải 3 banner quảng cáo do ràng buộc doanh thu."
+    evidence_tag: "[GIẢ THUYẾT LAYOUT]"
+
+  - lever_id: mobile_alg_decline
+    finding_types: ["mover_contrib", "detail_vs_baseline"]
+    device_scope: mob
+    title: "Kiểm tra biến động thuật toán cá nhân hóa trên Mobile"
+    action: "Rà soát log đề xuất và tỷ lệ lặp chủ đề/độ tươi bài viết của các box ALG suy giảm trên Mobile để tách bạch nguyên nhân suy giảm nội tại với biến động traffic nền."
+    constraints:
+      - "Không suy diễn nguyên nhân từ vị trí giao diện Mobile khi sơ đồ UI Mobile đang ở trạng thái unknown."
+    evidence_tag: "[DATA]"
+
+  - lever_id: tindocnhieu_weak
+    finding_types: ["tier_box_weak", "mover_contrib"]
+    device_scope: both
+    title: "Làm mới định dạng box Tin đọc nhiều (ALG)"
+    action: "Thử nghiệm bổ sung thumbnail nhỏ hoặc tín hiệu ngữ cảnh chuyên mục cho danh sách Tin đọc nhiều nhằm cải thiện tỷ lệ tương tác."
+    constraints:
+      - "Theo dõi song song tác động lên các box nằm cùng vùng hoặc liền kề."
+    evidence_tag: "[GIẢ THUYẾT LAYOUT]"
+
+  - lever_id: foryou1_retention_role
+    finding_types: ["retention_proxy", "mover_single_day_dominated"]
+    device_scope: both
+    title: "Duy trì vai trò giữ chân giữa thân bài của Dành cho bạn - top"
+    action: "Tiếp tục theo dõi chỉ số Exit View (%) và kiểm định độ bền theo cặp cùng-thứ thay vì tối ưu CTR đơn thuần; đối soát các ngày đột biến trước khi kết luận xu hướng."
+    constraints:
+      - "Cần kiểm soát nhiễu 1 ngày đột biến trước khi thay đổi trọng số thuật toán."
+    evidence_tag: "[DATA]"
+
+  - lever_id: cross_device_leakage
+    finding_types: ["cross_device_warning"]
+    device_scope: both
+    title: "Rà soát gắn mã thiết bị cho các box cross-device"
+    action: "Kiểm tra lại logic nhận diện thiết bị trên template để giảm tỷ lệ box PC phát sinh impression trên Mobile (hoặc ngược lại)."
+    constraints:
+      - "Luôn tách riêng hàng Cross-device (đã biết) trên bảng KPI để tránh nhiễu đánh giá từng thiết bị."
+    evidence_tag: "[DATA]"
+
+forbidden_claim_patterns:
+  - id: no_user_pct_on_box
+    pattern: "(%\\s*người dùng|tỷ lệ người dùng độc nhất|người dùng độc nhất)"
+    scope: all
+    reason: "Chỉ số User View/Click cấp box là user-box-days (cộng dồn qua box và ngày), không phải unique user 14 ngày."
+
+  - id: no_item_level_dedup_as_data
+    pattern: "(trùng bài|lặp bài|cùng sự kiện|trùng nội dung|tin tức trùng)"
+    scope: data_claim
+    reason: "Dữ liệu export cấp box không có ID bài viết nên không được khẳng định trùng bài ở mức [DATA]."
+
+  - id: no_185x_on_share
+    pattern: "tỷ trọng.*1[\\.,]85x|1[\\.,]85x.*tỷ trọng"
+    scope: all
+    reason: "Cấm suy diễn tỷ số 1.85x lên tỷ trọng đóng góp giữa các nhóm."
+
+  - id: no_strength_words_unrobust
+    pattern: "\\b(tăng mạnh|giảm mạnh|duy nhất|vững|áp đảo)\\b"
+    scope: unrobust_claim
+    reason: "Khi robust=False (lệch do 1 ngày đột biến hoặc đổi dấu khi bỏ 1 cặp cùng-thứ), cấm dùng từ khẳng định mạnh."
+
+  - id: no_mobile_ui_claims
+    pattern: "(dải\\s*3\\s*banner|3\\s*banner\\s*QC|tầng\\s*[1-5]|giữa thân bài|dưới bình luận|funnel drop|sụt\\s*53[\\.,]3%)"
+    scope: mob_claim
+    reason: "ui_layout.mob.status == unknown; cấm mọi nhận định về vị trí UI, funnel drop và banner QC trên Mobile."

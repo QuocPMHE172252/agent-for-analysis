@@ -1,0 +1,524 @@
+# Single Source of Truth for 14-Slide PowerPoint Geometry, Fonts & Budgets
+# Coordinates are in inches for standard 16:9 widescreen (13.333" x 7.5").
+
+slide_width_in: 13.333
+slide_height_in: 7.5
+font_family: "Segoe UI"
+dpi: 200
+
+palette:
+  header_navy: "#0B3D91"
+  accent_orange: "#D95F02"
+  text_dark: "#1F2937"
+  text_muted: "#6C757D"
+  good_green: "#1E7E34"
+  bad_red: "#C00000"
+  neutral_gray: "#6C757D"
+  card_bg: "#F8FAFC"
+  border_light: "#CBD5E1"
+
+budget_formula:
+  width_factor: 0.56
+  vi_diacritic_factor: 1.15
+  line_height_factor: 1.35
+
+slides:
+  - slide_number: 1
+    id: cover
+    title_template: "BÁO CÁO HIỆU QUẢ HỆ THỐNG BOX REC"
+    layout_type: cover
+    text_boxes:
+      - name: cover_title
+        left_in: 0.90
+        top_in: 2.10
+        width_in: 11.50
+        height_in: 1.20
+        font_pt: 30.0
+        bold: true
+        color_hex: "#FFFFFF"
+        align: left
+        max_bullets: 1
+        max_chars: 84
+      - name: cover_subtitle
+        left_in: 0.90
+        top_in: 3.45
+        width_in: 11.50
+        height_in: 0.80
+        font_pt: 18.0
+        bold: false
+        color_hex: "#E2E8F0"
+        align: left
+        max_bullets: 2
+        max_chars: 142
+      - name: cover_meta
+        left_in: 0.90
+        top_in: 5.10
+        width_in: 11.50
+        height_in: 1.10
+        font_pt: 13.0
+        bold: false
+        color_hex: "#CBD5E1"
+        align: left
+        max_bullets: 3
+        max_chars: 392
+
+  - slide_number: 2
+    id: scope_objectives
+    title_template: "Mục tiêu & Phạm vi Phân tích ({full_label})"
+    layout_type: two_cards
+    text_boxes:
+      - name: objectives_body
+        left_in: 0.55
+        top_in: 1.35
+        width_in: 6.00
+        height_in: 5.30
+        font_pt: 13.0
+        bold: false
+        color_hex: "#1F2937"
+        align: left
+        max_bullets: 5
+        max_chars: 1071
+      - name: scope_body
+        left_in: 6.85
+        top_in: 1.35
+        width_in: 5.93
+        height_in: 5.30
+        font_pt: 13.0
+        bold: false
+        color_hex: "#1F2937"
+        align: left
+        max_bullets: 5
+        max_chars: 1050
+
+  - slide_number: 3
+    id: executive_summary
+    title_template: "Key Insights & Đề xuất Hành động ({full_label})"
+    layout_type: executive_two_col
+    text_boxes:
+      - name: tier_good
+        left_in: 0.45
+        top_in: 1.25
+        width_in: 5.95
+        height_in: 1.20
+        font_pt: 11.0
+        bold: false
+        color_hex: "#1F2937"
+        align: left
+        max_bullets: 3
+        max_chars: 300
+      - name: tier_neutral
+        left_in: 0.45
+        top_in: 2.95
+        width_in: 5.95
+        height_in: 1.20
+        font_pt: 11.0
+        bold: false
+        color_hex: "#1F2937"
+        align: left
+        max_bullets: 3
+        max_chars: 300
+      - name: tier_weak
+        left_in: 0.45
+        top_in: 4.65
+        width_in: 5.95
+        height_in: 1.20
+        font_pt: 11.0
+        bold: false
+        color_hex: "#1F2937"
+        align: left
+        max_bullets: 3
+        max_chars: 300
+      - name: rec_priority_1
+        left_in: 6.85
+        top_in: 1.25
+        width_in: 6.05
+        height_in: 1.22
+        font_pt: 11.0
+        bold: false
+        color_hex: "#1F2937"
+        align: left
+        max_bullets: 3
+        max_chars: 305
+      - name: rec_priority_2
+        left_in: 6.85
+        top_in: 3.55
+        width_in: 6.05
+        height_in: 1.22
+        font_pt: 11.0
+        bold: false
+        color_hex: "#1F2937"
+        align: left
+        max_bullets: 3
+        max_chars: 305
+
+  - slide_number: 4
+    id: agenda
+    title_template: "Mục lục Phân tích Chi tiết"
+    layout_type: three_pillars
+    text_boxes:
+      - name: pillar_1
+        left_in: 0.55
+        top_in: 1.65
+        width_in: 3.85
+        height_in: 4.50
+        font_pt: 13.0
+        bold: false
+        color_hex: "#1F2937"
+        align: left
+        max_bullets: 4
+        max_chars: 576
+      - name: pillar_2
+        left_in: 4.74
+        top_in: 1.65
+        width_in: 3.85
+        height_in: 4.50
+        font_pt: 13.0
+        bold: false
+        color_hex: "#1F2937"
+        align: left
+        max_bullets: 4
+        max_chars: 576
+      - name: pillar_3
+        left_in: 8.93
+        top_in: 1.65
+        width_in: 3.85
+        height_in: 4.50
+        font_pt: 13.0
+        bold: false
+        color_hex: "#1F2937"
+        align: left
+        max_bullets: 4
+        max_chars: 576
+
+  - slide_number: 5
+    id: site_traffic_overview
+    title_template: "Traffic Nền Toàn Site: {baseline_headline}"
+    layout_type: chart_left_insights_right
+    charts:
+      - name: chart_fig1
+        chart_id: fig1_traffic
+        left_in: 0.40
+        top_in: 1.05
+        width_in: 8.35
+        height_in: 5.75
+    text_boxes:
+      - name: insights_body
+        left_in: 8.95
+        top_in: 1.15
+        width_in: 4.00
+        height_in: 5.45
+        font_pt: 11.5
+        bold: false
+        color_hex: "#1F2937"
+        align: left
+        max_bullets: 4
+        max_chars: 960
+
+  - slide_number: 6
+    id: detail_overview
+    title_template: "Hiệu quả Trang Detail: {detail_headline}"
+    layout_type: chart_left_insights_right
+    charts:
+      - name: chart_fig2
+        chart_id: fig2_detail
+        left_in: 0.40
+        top_in: 1.05
+        width_in: 8.55
+        height_in: 5.45
+    text_boxes:
+      - name: insights_body
+        left_in: 9.10
+        top_in: 1.15
+        width_in: 3.85
+        height_in: 5.20
+        font_pt: 11.0
+        bold: false
+        color_hex: "#1F2937"
+        align: left
+        max_bullets: 4
+        max_chars: 858
+      - name: footnote
+        left_in: 0.40
+        top_in: 6.68
+        width_in: 12.50
+        height_in: 0.45
+        font_pt: 9.0
+        bold: false
+        color_hex: "#6C757D"
+        align: left
+        max_bullets: 1
+        max_chars: 310
+
+  - slide_number: 7
+    id: internal_navigation_share
+    title_template: "Vị thế Điều hướng Nội bộ: Box rec Detail {share_headline}"
+    layout_type: chart_top_insights_bottom
+    charts:
+      - name: chart_fig3
+        chart_id: fig3_share
+        left_in: 0.45
+        top_in: 1.05
+        width_in: 12.43
+        height_in: 4.05
+    text_boxes:
+      - name: insights_body
+        left_in: 0.45
+        top_in: 5.20
+        width_in: 12.43
+        height_in: 1.40
+        font_pt: 11.0
+        bold: false
+        color_hex: "#1F2937"
+        align: left
+        max_bullets: 3
+        max_chars: 756
+      - name: footnote
+        left_in: 0.45
+        top_in: 6.70
+        width_in: 12.43
+        height_in: 0.45
+        font_pt: 9.0
+        bold: false
+        color_hex: "#6C757D"
+        align: left
+        max_bullets: 1
+        max_chars: 308
+
+  - slide_number: 8
+    id: section_box_kpi
+    title_template: "Phần 3: Hiệu quả Từng Box Detail & Quy ước Phân loại"
+    layout_type: section_divider_with_method
+    text_boxes:
+      - name: classification_rules
+        left_in: 0.55
+        top_in: 1.35
+        width_in: 5.95
+        height_in: 5.25
+        font_pt: 12.0
+        bold: false
+        color_hex: "#1F2937"
+        align: left
+        max_bullets: 5
+        max_chars: 1155
+      - name: ui_layout_summary
+        left_in: 6.80
+        top_in: 1.35
+        width_in: 5.98
+        height_in: 5.25
+        font_pt: 12.0
+        bold: false
+        color_hex: "#1F2937"
+        align: left
+        max_bullets: 6
+        max_chars: 1155
+
+  - slide_number: 9
+    id: pc_kpi_table
+    title_template: "Bảng KPI Từng Box — PC Detail ({full_label})"
+    layout_type: kpi_table_12_cols
+    tables:
+      - name: kpi_table_pc
+        left_in: 0.35
+        top_in: 1.05
+        width_in: 12.63
+        height_in: 4.30
+        font_pt: 9.0
+        header_font_pt: 9.0
+        max_rows: 10
+        cell_padding_in: 0.08
+        min_summary_buffer_in: 0.25
+        columns:
+          - {key: display_name, header: "Tên Box", width_in: 2.15, align: left}
+          - {key: view_per_day, header: "View/Ngày", width_in: 0.95, align: right}
+          - {key: view_share_pct, header: "Tỷ trọng View (%)", width_in: 0.95, align: right}
+          - {key: user_view_per_day, header: "User View/Ngày", width_in: 0.98, align: right}
+          - {key: click_per_day, header: "Click/Ngày", width_in: 0.92, align: right}
+          - {key: click_wow, header: "Click WoW", width_in: 0.92, align: right}
+          - {key: ctr_pct, header: "CTR (%)", width_in: 0.85, align: right}
+          - {key: ctp_pct, header: "CTP (%)", width_in: 0.85, align: right}
+          - {key: ctp_wow, header: "CTP WoW", width_in: 0.92, align: right}
+          - {key: exit_view_pct, header: "Exit View (%)", width_in: 0.92, align: right}
+          - {key: click_depth, header: "Depth", width_in: 0.72, align: right}
+          - {key: verdict, header: "Đánh giá", width_in: 1.50, align: left}
+    text_boxes:
+      - name: summary_box
+        left_in: 0.35
+        top_in: 5.65
+        width_in: 12.63
+        height_in: 1.00
+        font_pt: 10.0
+        bold: false
+        color_hex: "#1F2937"
+        align: left
+        max_bullets: 3
+        max_chars: 705
+      - name: footnote
+        left_in: 0.35
+        top_in: 6.72
+        width_in: 12.63
+        height_in: 0.45
+        font_pt: 8.5
+        bold: false
+        color_hex: "#6C757D"
+        align: left
+        max_bullets: 1
+        max_chars: 332
+
+  - slide_number: 10
+    id: mob_kpi_table
+    title_template: "Bảng KPI Từng Box — Mobile Detail ({full_label})"
+    layout_type: kpi_table_12_cols
+    tables:
+      - name: kpi_table_mob
+        left_in: 0.35
+        top_in: 1.05
+        width_in: 12.63
+        height_in: 4.30
+        font_pt: 9.0
+        header_font_pt: 9.0
+        max_rows: 10
+        cell_padding_in: 0.08
+        min_summary_buffer_in: 0.25
+        columns:
+          - {key: display_name, header: "Tên Box", width_in: 2.15, align: left}
+          - {key: view_per_day, header: "View/Ngày", width_in: 0.95, align: right}
+          - {key: view_share_pct, header: "Tỷ trọng View (%)", width_in: 0.95, align: right}
+          - {key: user_view_per_day, header: "User View/Ngày", width_in: 0.98, align: right}
+          - {key: click_per_day, header: "Click/Ngày", width_in: 0.92, align: right}
+          - {key: click_wow, header: "Click WoW", width_in: 0.92, align: right}
+          - {key: ctr_pct, header: "CTR (%)", width_in: 0.85, align: right}
+          - {key: ctp_pct, header: "CTP (%)", width_in: 0.85, align: right}
+          - {key: ctp_wow, header: "CTP WoW", width_in: 0.92, align: right}
+          - {key: exit_view_pct, header: "Exit View (%)", width_in: 0.92, align: right}
+          - {key: click_depth, header: "Depth", width_in: 0.72, align: right}
+          - {key: verdict, header: "Đánh giá", width_in: 1.50, align: left}
+    text_boxes:
+      - name: summary_box
+        left_in: 0.35
+        top_in: 5.65
+        width_in: 12.63
+        height_in: 1.00
+        font_pt: 10.0
+        bold: false
+        color_hex: "#1F2937"
+        align: left
+        max_bullets: 3
+        max_chars: 705
+      - name: footnote
+        left_in: 0.35
+        top_in: 6.72
+        width_in: 12.63
+        height_in: 0.45
+        font_pt: 8.5
+        bold: false
+        color_hex: "#6C757D"
+        align: left
+        max_bullets: 1
+        max_chars: 332
+
+  - slide_number: 11
+    id: btv_vs_alg
+    title_template: "Đối đầu Tin liên quan: BTV vs Thuật toán (ALG)"
+    layout_type: chart_left_insights_right
+    charts:
+      - name: chart_fig4
+        chart_id: fig4_btv_vs_alg
+        left_in: 0.40
+        top_in: 1.05
+        width_in: 8.50
+        height_in: 5.55
+    text_boxes:
+      - name: insights_body
+        left_in: 9.05
+        top_in: 1.15
+        width_in: 3.90
+        height_in: 5.35
+        font_pt: 11.0
+        bold: false
+        color_hex: "#1F2937"
+        align: left
+        max_bullets: 4
+        max_chars: 902
+
+  - slide_number: 12
+    id: pc_mob_divergence
+    title_template: "Lệch pha PC vs Mobile & Độ bền Biến động ({full_label})"
+    layout_type: chart_top_insights_bottom
+    charts:
+      - name: chart_fig5
+        chart_id: fig5_divergence
+        left_in: 0.45
+        top_in: 1.05
+        width_in: 12.43
+        height_in: 4.10
+    text_boxes:
+      - name: insights_body
+        left_in: 0.45
+        top_in: 5.25
+        width_in: 12.43
+        height_in: 1.65
+        font_pt: 11.0
+        bold: false
+        color_hex: "#1F2937"
+        align: left
+        max_bullets: 4
+        max_chars: 882
+
+  - slide_number: 13
+    id: audit_manifest
+    title_template: "Phụ lục Kiểm toán & Nguồn gốc Dữ liệu (run_manifest.json)"
+    layout_type: audit_table
+    tables:
+      - name: manifest_table
+        left_in: 0.45
+        top_in: 1.10
+        width_in: 12.43
+        height_in: 4.95
+        font_pt: 9.5
+        header_font_pt: 10.0
+        max_rows: 12
+        cell_padding_in: 0.08
+        min_summary_buffer_in: 0.25
+        columns:
+          - {key: field, header: "Hạng mục Kiểm toán", width_in: 3.30, align: left}
+          - {key: value, header: "Giá trị / Trạng thái", width_in: 9.13, align: left}
+    text_boxes:
+      - name: audit_note
+        left_in: 0.45
+        top_in: 6.30
+        width_in: 12.43
+        height_in: 0.75
+        font_pt: 9.5
+        bold: false
+        color_hex: "#6C757D"
+        align: left
+        max_bullets: 2
+        max_chars: 420
+
+  - slide_number: 14
+    id: closing
+    title_template: "Cảm ơn & Phụ lục Đầu ra"
+    layout_type: closing
+    text_boxes:
+      - name: closing_title
+        left_in: 0.90
+        top_in: 2.30
+        width_in: 11.50
+        height_in: 1.10
+        font_pt: 30.0
+        bold: true
+        color_hex: "#FFFFFF"
+        align: center
+        max_bullets: 1
+        max_chars: 84
+      - name: closing_meta
+        left_in: 0.90
+        top_in: 3.70
+        width_in: 11.50
+        height_in: 1.50
+        font_pt: 13.0
+        bold: false
+        color_hex: "#E2E8F0"
+        align: center
+        max_bullets: 3
+        max_chars: 525
