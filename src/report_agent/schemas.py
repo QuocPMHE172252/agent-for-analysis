@@ -586,7 +586,19 @@ class Fact(BaseModel):
     direction: Optional[Literal["up", "down", "flat"]] = None
     eligible: bool = True
     robust: Optional[bool] = None
+    entity: str = "site"
+    weekday_vi: Optional[str] = None
+    evidence_level: Literal["data", "layout_hypothesis", "unverified"] = "data"
+    caution_volume: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def raw_value(self) -> Optional[float]:
+        return self.value
+
+    @property
+    def formatted_value(self) -> str:
+        return self.formatted
 
 
 class Finding(BaseModel):
@@ -728,6 +740,107 @@ class BoxKpiRow(BaseModel):
     is_caution_volume: bool = False
 
 
+class BoxRobustnessRow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    device: str
+    box_id: str
+    click_w1: float
+    click_w2: float
+    click_wow_pct: Optional[float] = None
+    days_up: int
+    days_down: int
+    days_flat: int
+    leave_one_pair_out_wow_pct: Optional[float] = None
+    dominant_weekday_vi: str
+    dominant_w1_date: str
+    dominant_w2_date: str
+    dominant_day_label: str
+    dominant_click_diff: float
+    robust: bool
+
+
+class BoxOutlierRow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    device: str
+    box_id: str
+    display_name: str
+    date: str
+    week_index: Literal[1, 2]
+    weekday_vi: str
+    click_value: float
+    other_week_same_weekday_click: float
+    week_share_pct: float
+    rel_diff_pct: float
+    abs_diff_clicks: float
+    box_weekday_outlier: bool = True
+
+
+class BtvVsAlgRow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    device: str
+    btv_box_id: str
+    alg_box_id: str
+    btv_ctr_pct: Optional[float] = None
+    alg_ctr_pct: Optional[float] = None
+    ctr_ratio: Optional[float] = None
+    btv_ctp_pct: Optional[float] = None
+    alg_ctp_pct: Optional[float] = None
+    ctp_ratio: Optional[float] = None
+    btv_uv_per_day: float
+    alg_uv_per_day: float
+    uv_diff_pct: Optional[float] = None
+    exposure_matched: bool
+    btv_view_share_pct: float
+    alg_view_share_pct: float
+
+
+class FunnelRetentionRow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    device: Literal["pc"] = "pc"
+    upstream_box_id: str
+    downstream_box_id: str
+    upstream_uv_per_day: float
+    downstream_uv_per_day: float
+    upstream_view_share_pct: float
+    funnel_drop_pct: Optional[float] = None
+    retention_pct: Optional[float] = None
+    non_monotone: bool = False
+    separated_by_ad_band: bool = False
+
+
+class MoverGroupEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    device: str
+    box_id: str
+    display_name: str
+    contrib_pp: float
+    click_wow_pct: Optional[float] = None
+    robust: bool
+    salience: float
+    eligible_for_wow: bool
+    caution_volume: bool = False
+    group: Literal["positive", "negative", "stable"]
+
+
+class DeviceMoversSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    device: str
+    positive_movers: list[MoverGroupEntry] = Field(default_factory=list)
+    negative_movers: list[MoverGroupEntry] = Field(default_factory=list)
+    stable: list[MoverGroupEntry] = Field(default_factory=list)
+    positive_empty: bool = False
+    negative_empty: bool = False
+    cross_device_contrib_pp: float = 0.0
+    unmapped_contrib_pp: float = 0.0
+    total_contrib_pp: float = 0.0
+
+
 class MetricsBundle(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -744,6 +857,13 @@ class MetricsBundle(BaseModel):
     internal_share: list[InternalShareRow] = Field(default_factory=list)
     alg_comparison: list[AlgComparisonRow] = Field(default_factory=list)
     user_click_audit: list[UserClickAuditRow] = Field(default_factory=list)
+    robustness: list[BoxRobustnessRow] = Field(default_factory=list)
+    outliers: list[BoxOutlierRow] = Field(default_factory=list)
+    btv_vs_alg: list[BtvVsAlgRow] = Field(default_factory=list)
+    funnel_retention: list[FunnelRetentionRow] = Field(default_factory=list)
+    movers: dict[str, DeviceMoversSummary] = Field(default_factory=dict)
+    growth_ratio: dict[str, Optional[float]] = Field(default_factory=dict)
+    top_findings: list[Finding] = Field(default_factory=list)
 
 
 class StructuredClaim(BaseModel):

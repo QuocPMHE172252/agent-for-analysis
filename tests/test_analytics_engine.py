@@ -1,22 +1,23 @@
-"""Day 2 tests: formatting, golden baseline (against .ipynb), partition/reconciliation, and 2-tier classification."""
+"""Day 2 & Day 3 tests: formatting, golden baseline, partition, classification, robustness, facts, salience & metamorphic."""
 
 from __future__ import annotations
 
 import json
-import math
-from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from report_agent.analytics.engine import (
     classify_box,
     compute_box_kpi_rows,
     extract_user_click_audit,
+    run_analytics,
     run_analytics_part1,
 )
-from report_agent.data.local_provider import LocalDataProvider, load_site_config
+from report_agent.data.local_provider import DataQualityError, LocalDataProvider, load_site_config
 from report_agent.formatting import (
     compute_direction,
     format_abs_pct,
@@ -473,3 +474,289 @@ def test_classification_forbids_overriding_passing_tier_and_invalid_rules(site_c
     assert tier == "Đạt ngưỡng"
     assert verdict == "Tốt"
     assert applied is None
+
+
+# ---------------------------------------------------------------------------
+# 5. Day 3: Robustness, Outliers, Context Metrics, Facts & Salience Quota
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def golden_full_bundle(golden_dataset, site_cfg):
+    return run_analytics(golden_dataset, site_cfg)
+
+
+def test_day3_robustness_and_sub_label_integration(golden_full_bundle):
+    rob_map = {(r.device, r.box_id): r for r in golden_full_bundle.robustness}
+
+    # foryou1 Mobile: +11.52%, days_up=3/7, dropping Thu 05/11-12/11 -> -4.1% => robust=False
+    mob_fy1_rob = rob_map[("mob", "foryou1")]
+    mob_fy1_kpi = _find_kpi_row(golden_full_bundle, "mob", "foryou1")
+    assert mob_fy1_rob.click_wow_pct == pytest.approx(11.5243, abs=1e-3)
+    assert mob_fy1_rob.days_up == 3
+    assert mob_fy1_rob.days_down == 4
+    assert mob_fy1_rob.leave_one_pair_out_wow_pct == pytest.approx(-4.1444, abs=1e-3)
+    assert format_signed_pct(mob_fy1_rob.leave_one_pair_out_wow_pct, 1) == "-4.1%"
+    assert mob_fy1_rob.dominant_weekday_vi == "Thứ 5"
+    assert "05/11–12/11" in mob_fy1_rob.dominant_day_label
+    assert mob_fy1_rob.robust is False
+    assert mob_fy1_kpi.robust is False
+    assert mob_fy1_kpi.sub_label is None  # Strictly forbid "tăng mạnh" / "tăng rõ"
+
+    # related_alg Mobile: -16.53%, days_down=7/7 => robust=True & sub_label="suy giảm"
+    mob_alg_rob = rob_map[("mob", "related_alg")]
+    mob_alg_kpi = _find_kpi_row(golden_full_bundle, "mob", "related_alg")
+    assert mob_alg_rob.click_wow_pct == pytest.approx(-16.5265, abs=1e-3)
+    assert mob_alg_rob.days_down == 7
+    assert mob_alg_rob.robust is True
+    assert mob_alg_kpi.robust is True
+    assert mob_alg_kpi.sub_label == "suy giảm"
+
+    # All 5 intentional verdict / sub-label behaviors verified via run_analytics()
+    assert _find_kpi_row(golden_full_bundle, "mob", "boxcate_1_13").sub_label == "ít click"
+    assert _find_kpi_row(golden_full_bundle, "pc", "foryou1").verdict == "Trung tính (giữ chân)"
+    assert _find_kpi_row(golden_full_bundle, "pc", "foryou1").sub_label == "tăng rõ"
+    assert _find_kpi_row(golden_full_bundle, "pc", "boxcate_1_13").sub_label == "lãng phí view"
+    assert _find_kpi_row(golden_full_bundle, "mob", "foryou2").verdict == "Trung tính / Cần theo dõi"
+    assert _find_kpi_row(golden_full_bundle, "mob", "related_btv").verdict == "Trung tính (CTR > 2%)"
+
+
+def test_day3_context_waterfall_funnel_exposure_growth_outliers_and_facts(
+    golden_full_bundle, golden_dataset, site_cfg
+):
+    # Waterfall reconciliation: sum(contrib_pp of all boxes + cross_device + unmapped) == Detail Click WoW (%)
+    det_mob = next(r for r in golden_full_bundle.detail_overview if r.device == "mob")
+    det_pc = next(r for r in golden_full_bundle.detail_overview if r.device == "pc")
+    mob_movers = golden_full_bundle.movers["mob"]
+    pc_movers = golden_full_bundle.movers["pc"]
+
+    assert mob_movers.total_contrib_pp == pytest.approx(det_mob.click_wow_pct, abs=1e-6)
+    assert pc_movers.total_contrib_pp == pytest.approx(det_pc.click_wow_pct, abs=1e-6)
+
+    mob_contrib_map = {r.box_id: r.contrib_pp for r in golden_full_bundle.kpi_rows if r.device == "mob"}
+    assert format_signed_pp(mob_contrib_map["foryou2"]) == "-2.93pp"
+    assert format_signed_pp(mob_contrib_map["related_btv"]) == "-1.53pp"
+    assert format_signed_pp(mob_contrib_map["stream"]) == "-1.05pp"
+    assert format_signed_pp(mob_contrib_map["tindocnhieu"]) == "-0.88pp"
+    assert format_signed_pp(mob_contrib_map["related_alg"]) == "-0.60pp"
+    assert format_signed_pp(mob_contrib_map["foryou1"]) == "+1.65pp"
+
+    # Mobile negative_movers salience ordering & PC empty negative_movers
+    assert [e.box_id for e in mob_movers.negative_movers] == [
+        "foryou2",
+        "related_btv",
+        "tindocnhieu",
+        "related_alg",
+        "stream",
+    ]
+    assert mob_movers.negative_movers[1].box_id == "related_btv"
+    assert mob_movers.negative_movers[1].salience == pytest.approx(1.530, abs=0.01)
+    assert pc_movers.negative_empty is True
+    assert pc_movers.negative_movers == []
+
+    # Funnel Retention: PC ONLY (-43.2%); Mobile UI unknown -> zero funnel rows or facts
+    assert len(golden_full_bundle.funnel_retention) == 1
+    pc_fn = golden_full_bundle.funnel_retention[0]
+    assert pc_fn.device == "pc"
+    assert pc_fn.upstream_box_id == "foryou2"
+    assert pc_fn.downstream_box_id == "cothebanquantam"
+    assert pc_fn.funnel_drop_pct == pytest.approx(-43.1805, abs=1e-3)
+    assert format_signed_pct(pc_fn.funnel_drop_pct, 1) == "-43.2%"
+    assert pc_fn.non_monotone is False
+    assert not any(f.fact_id.startswith("funnel.mob") for f in golden_full_bundle.facts)
+
+    # Exposure-matched BTV vs ALG: PC True (2.1%), Mobile False (18.0%)
+    ba_map = {r.device: r for r in golden_full_bundle.btv_vs_alg}
+    assert ba_map["pc"].exposure_matched is True
+    assert ba_map["pc"].uv_diff_pct == pytest.approx(2.1018, abs=1e-2)
+    assert ba_map["pc"].ctr_ratio == pytest.approx(5.7838, abs=1e-2)
+    assert ba_map["pc"].ctp_ratio == pytest.approx(4.7632, abs=1e-2)
+    assert ba_map["mob"].exposure_matched is False
+    assert ba_map["mob"].uv_diff_pct == pytest.approx(18.0407, abs=1e-2)
+    assert ba_map["mob"].ctr_ratio == pytest.approx(6.4711, abs=1e-2)
+    assert ba_map["mob"].ctp_ratio == pytest.approx(5.7815, abs=1e-2)
+
+    # Growth Ratio: PC suppressed (None because |PV WoW| < 1%), Mobile 2.16x
+    assert golden_full_bundle.growth_ratio["pc"] is None
+    assert golden_full_bundle.growth_ratio["mob"] == pytest.approx(2.1574, abs=1e-3)
+    assert format_ratio_x(golden_full_bundle.growth_ratio["mob"]) == "2.16x"
+
+    # Facts integrity, peak/trough Vietnamese weekdays, eligibility & caution_volume
+    facts_map = {f.fact_id: f for f in golden_full_bundle.facts}
+    assert len(facts_map) == len(golden_full_bundle.facts)
+    assert facts_map["detail.pc.growth_ratio.wow"].eligible is False
+    assert facts_map["detail.mob.growth_ratio.wow"].eligible is True
+    assert facts_map["detail.mob.growth_ratio.wow"].formatted == "2.16x"
+    assert facts_map["traffic.pc.peak_day"].weekday_vi == "Thứ 2"
+    assert facts_map["traffic.pc.trough_day"].weekday_vi == "Chủ nhật"
+    assert facts_map["traffic.mob.peak_day"].weekday_vi == "Thứ 5"
+    assert facts_map["traffic.mob.trough_day"].weekday_vi == "Thứ 3"
+    assert facts_map["box.mob.boxcate_1_13.click.wow"].eligible is False
+    assert facts_map["box.mob.boxcate_1_13.click.wow"].formatted == "n/m"
+    assert facts_map["box.pc.boxcate_1_13.click.wow"].caution_volume is True
+    assert facts_map["box.pc.dongsukien.click.wow"].caution_volume is True
+    assert facts_map["movers.pc.negative.empty"].metadata["allow_empty"] is True
+    assert facts_map["box.mob.foryou1.leave_one_pair_out.wow"].weekday_vi == "Thứ 5"
+    assert facts_map["box.mob.foryou1.leave_one_pair_out.wow"].raw_value == pytest.approx(-4.1444, abs=1e-3)
+
+    # Box weekday outliers on golden: detects Thu 12/11 spike in foryou1 Mobile & PC
+    outlier_keys = {(o.device, o.box_id, o.date) for o in golden_full_bundle.outliers}
+    assert ("mob", "foryou1", "2026-11-12") in outlier_keys
+    assert ("pc", "foryou1", "2026-11-12") in outlier_keys
+    assert "outlier.mob.foryou1.20261112" in facts_map
+    assert facts_map["outlier.mob.foryou1.20261112"].weekday_vi == "Thứ 5"
+
+    # Slide 3 quota on top_findings: >=1 traffic_baseline, >=1 structural, plus top movers
+    top_cats = [f.category for f in golden_full_bundle.top_findings]
+    assert top_cats.count("traffic_baseline") >= 1
+    assert top_cats.count("structural") >= 1
+    assert top_cats.count("mover") >= 1
+    assert len(golden_full_bundle.top_findings) <= 8
+
+    # Clean period with uniform daily clicks -> outliers empty & explicit outlier.none fact emitted
+    flat_box = golden_dataset.box_df.copy()
+    flat_box["Total Click"] = 100.0
+    flat_box["Total User Click"] = 80.0
+    flat_ds = type(golden_dataset)(
+        site_id=golden_dataset.site_id,
+        web_df=golden_dataset.web_df.copy(),
+        web_others_df=golden_dataset.web_others_df.copy(),
+        box_df=flat_box,
+        period=golden_dataset.period,
+        quality_report=golden_dataset.quality_report,
+    )
+    clean_bundle = run_analytics(flat_ds, site_cfg)
+    assert clean_bundle.outliers == []
+    clean_facts = {f.fact_id: f for f in clean_bundle.facts}
+    assert "outlier.none" in clean_facts
+    assert clean_facts["outlier.none"].metadata["outlier_none"] is True
+    assert clean_facts["outlier.none"].metadata["allow_empty"] is True
+
+
+# ---------------------------------------------------------------------------
+# 6. Day 3 Metamorphic Tests (W1<->W2 Swap, +7d Shift, 8% Unmapped Fail, Bit-Exact JSON)
+# ---------------------------------------------------------------------------
+
+
+def _write_temp_pair(tmp_path: Path, df_web: pd.DataFrame, df_box: pd.DataFrame) -> tuple[Path, Path]:
+    w_path = tmp_path / "website_meta.xlsx"
+    b_path = tmp_path / "box_rec_meta.xlsx"
+    df_web.to_excel(w_path, index=False, sheet_name="Query result")
+    df_box.to_excel(b_path, index=False, sheet_name="Query result")
+    return w_path, b_path
+
+
+def test_metamorphic_swap_w1_w2(golden_full_bundle, site_cfg, tmp_path):
+    raw_web = pd.read_excel(GOLDEN_DIR / "external_website_overview_02152026_15112026_mob_pc_others.xlsx", engine="openpyxl")
+    raw_box = pd.read_excel(GOLDEN_DIR / "external_box_rec_overview_02152026_15112026_mob_pc.xlsx", engine="openpyxl")
+
+    # Golden Excel serial dates: W1 = 46328..46334 (Nov 2-8), W2 = 46335..46341 (Nov 9-15)
+    for df in (raw_web, raw_box):
+        is_w1 = df["Date"] <= 46334
+        df["Date"] = np.where(is_w1, df["Date"] + 7, df["Date"] - 7)
+        if "Timestamp" in df.columns:
+            ts = pd.to_datetime(df["Timestamp"])
+            df["Timestamp"] = ts.where(~is_w1, ts + pd.Timedelta(days=7)).where(is_w1, ts - pd.Timedelta(days=7))
+
+    w_path, b_path = _write_temp_pair(tmp_path, raw_web, raw_box)
+    swapped_ds = LocalDataProvider(site_cfg, web_files=w_path, box_files=b_path).load(latest=True)
+    swapped = run_analytics(swapped_ds, site_cfg)
+
+    # Baseline state & traffic signs invert cleanly
+    assert swapped.baseline_state == {"pc": "flat", "mob": "up"}
+    tr_mob_orig = next(r for r in golden_full_bundle.traffic_summary if r.device == "mob")
+    tr_mob_swap = next(r for r in swapped.traffic_summary if r.device == "mob")
+    assert tr_mob_orig.pv_wow_pct < 0 and tr_mob_swap.pv_wow_pct > 0
+
+    # Detail Click WoW signs invert
+    det_mob_orig = next(r for r in golden_full_bundle.detail_overview if r.device == "mob")
+    det_mob_swap = next(r for r in swapped.detail_overview if r.device == "mob")
+    assert det_mob_orig.click_wow_pct < 0 and det_mob_swap.click_wow_pct > 0
+
+    # Movers reverse polarity without any hardcoded golden story
+    assert swapped.movers["pc"].positive_empty is True
+    assert {e.box_id for e in swapped.movers["mob"].positive_movers} == {
+        "foryou2",
+        "related_btv",
+        "tindocnhieu",
+        "related_alg",
+        "stream",
+    }
+    assert [e.box_id for e in swapped.movers["mob"].negative_movers] == ["foryou1"]
+
+    # Contrib_pp sign reverses for all boxes with non-zero change
+    orig_contrib = {(r.device, r.box_id): r.contrib_pp for r in golden_full_bundle.kpi_rows}
+    for r in swapped.kpi_rows:
+        if abs(orig_contrib[(r.device, r.box_id)]) > 0.05:
+            assert r.contrib_pp * orig_contrib[(r.device, r.box_id)] < 0
+
+    # Outlier date shifts from W2 Thu (2026-11-12) to W1 Thu (2026-11-05)
+    assert ("mob", "foryou1", "2026-11-05") in {(o.device, o.box_id, o.date) for o in swapped.outliers}
+
+
+def test_metamorphic_shift_plus_7_days(golden_full_bundle, site_cfg, tmp_path):
+    raw_web = pd.read_excel(GOLDEN_DIR / "external_website_overview_02152026_15112026_mob_pc_others.xlsx", engine="openpyxl")
+    raw_box = pd.read_excel(GOLDEN_DIR / "external_box_rec_overview_02152026_15112026_mob_pc.xlsx", engine="openpyxl")
+
+    for df in (raw_web, raw_box):
+        df["Date"] = df["Date"] + 7
+        if "Timestamp" in df.columns:
+            df["Timestamp"] = pd.to_datetime(df["Timestamp"]) + pd.Timedelta(days=7)
+
+    w_path, b_path = _write_temp_pair(tmp_path, raw_web, raw_box)
+    shifted_ds = LocalDataProvider(site_cfg, web_files=w_path, box_files=b_path).load(latest=True)
+    shifted = run_analytics(shifted_ds, site_cfg)
+
+    assert shifted.period.start_date == golden_full_bundle.period.start_date + timedelta(days=7)
+    assert shifted.period.end_date == golden_full_bundle.period.end_date + timedelta(days=7)
+    assert shifted.baseline_state == golden_full_bundle.baseline_state
+
+    orig_rows = {(r.device, r.box_id): r for r in golden_full_bundle.kpi_rows}
+    for r in shifted.kpi_rows:
+        o = orig_rows[(r.device, r.box_id)]
+        assert r.view_per_day == pytest.approx(o.view_per_day, abs=1e-6)
+        assert r.click_per_day == pytest.approx(o.click_per_day, abs=1e-6)
+        assert r.ctr_pct == pytest.approx(o.ctr_pct, abs=1e-6)
+        assert r.ctp_pct == pytest.approx(o.ctp_pct, abs=1e-6)
+        assert r.exit_view_pct == pytest.approx(o.exit_view_pct, abs=1e-6)
+        assert r.click_depth == pytest.approx(o.click_depth, abs=1e-6)
+        assert r.contrib_pp == pytest.approx(o.contrib_pp, abs=1e-6)
+        assert r.tier == o.tier
+        assert r.verdict == o.verdict
+        assert r.sub_label == o.sub_label
+        assert r.robust == o.robust
+
+
+def test_metamorphic_unmapped_detail_8pct_fails_gate8(site_cfg, tmp_path):
+    raw_web = pd.read_excel(GOLDEN_DIR / "external_website_overview_02152026_15112026_mob_pc_others.xlsx", engine="openpyxl")
+    raw_box = pd.read_excel(GOLDEN_DIR / "external_box_rec_overview_02152026_15112026_mob_pc.xlsx", engine="openpyxl")
+
+    # Inject an unregistered tn_detail_* box representing ~8% of Mobile Detail views
+    mob_stream = raw_box[(raw_box["Type"] == "mob") & (raw_box["Box Name"] == "tn_detail_stream")].copy()
+    mob_total_view = float(raw_box[(raw_box["Type"] == "mob") & raw_box["Box Name"].str.startswith("tn_detail_")]["Total View"].sum())
+    per_day_view = round((mob_total_view * 0.088) / len(mob_stream))
+    mob_stream["Box Name"] = "tn_detail_mystery_new_mob"
+    mob_stream["Total View"] = per_day_view
+    mob_stream["Total User View"] = round(per_day_view * 0.6)
+    mob_stream["Total Click"] = 100.0
+    mob_stream["Total User Click"] = 80.0
+    raw_box = pd.concat([raw_box, mob_stream], ignore_index=True)
+
+    w_path, b_path = _write_temp_pair(tmp_path, raw_web, raw_box)
+    with pytest.raises(DataQualityError) as exc_info:
+        LocalDataProvider(site_cfg, web_files=w_path, box_files=b_path).load(latest=True)
+    assert any(i.gate == 8 and i.code == "UNMAPPED_DETAIL_EXCEEDED" for i in exc_info.value.report.issues)
+
+
+def test_metamorphic_deterministic_json_reproducibility(golden_dataset, site_cfg):
+    b1 = run_analytics(golden_dataset, site_cfg)
+    b2 = run_analytics(golden_dataset, site_cfg)
+
+    json1 = to_strict_json(b1)
+    json2 = to_strict_json(b2)
+    assert json1 == json2
+
+    parsed = json.loads(json1)
+    dumped = json.dumps(parsed, allow_nan=False, sort_keys=True, ensure_ascii=False)
+    assert len(dumped) > 1000
+

@@ -2,19 +2,47 @@
 
 from __future__ import annotations
 
+import math
+from datetime import timedelta
 from typing import Any, Literal, Optional
 
 import pandas as pd
 
 from report_agent.data.base import LoadedDataset
 from report_agent.data.local_provider import BoxRegistryClassifier
-from report_agent.formatting import pct_change, round_half_even, safe_div, to_py_float, to_py_int
+from report_agent.formatting import (
+    compute_direction,
+    format_abs_pct,
+    format_abs_pp,
+    format_decimal,
+    format_duration_sec,
+    format_int,
+    format_pct,
+    format_ratio_x,
+    format_signed_pct,
+    format_signed_pp,
+    pct_change,
+    round_half_even,
+    safe_div,
+    to_py_float,
+    to_py_int,
+)
+from report_agent.period import WEEKDAY_NAMES_VI
 from report_agent.schemas import (
     AlgComparisonRow,
     BoxKpiRow,
+    BoxOutlierRow,
+    BoxRobustnessRow,
+    BtvVsAlgRow,
     DetailOverviewRow,
+    DeviceMoversSummary,
+    Fact,
+    Finding,
+    FunnelRetentionRow,
     InternalShareRow,
     MetricsBundle,
+    MoverGroupEntry,
+    PeriodWindow,
     RatingOverride,
     SiteConfig,
     TrafficSummaryRow,
@@ -930,4 +958,1040 @@ def run_analytics_part1(
         internal_share=internal_share,
         alg_comparison=alg_comparison,
         user_click_audit=user_click_audit,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Day 3 Part 2: Robustness, Outliers, Context Metrics, Facts & Salience
+# ---------------------------------------------------------------------------
+
+
+def _box_daily_clicks(
+    box_df: pd.DataFrame,
+    device: str,
+    table_bucket: str,
+) -> dict[Any, float]:
+    sub = box_df[
+        box_df["Box Name"].astype(str).str.startswith("tn_detail_", na=False)
+        & (box_df["Type"] == device)
+        & (box_df["table_bucket"] == table_bucket)
+    ]
+    if sub.empty:
+        return {}
+    grouped = sub.groupby("date_dt")["Total Click"].sum()
+    return {dt: float(to_py_float(val, allow_none=False) or 0.0) for dt, val in grouped.items()}
+
+
+def compute_box_robustness(
+    box_df: pd.DataFrame,
+    period: PeriodWindow,
+    site_config: SiteConfig,
+) -> list[BoxRobustnessRow]:
+    """Compute 7 same-weekday-pair robustness and leave-one-pair-out WoW per box."""
+    rows: list[BoxRobustnessRow] = []
+    for dev in _DEVICES:
+        order_attr = "display_order_pc" if dev == "pc" else "display_order_mob"
+        ordered_boxes = sorted(site_config.registry.boxes, key=lambda b: getattr(b, order_attr))
+        for box in ordered_boxes:
+            daily = _box_daily_clicks(box_df, dev, box.table_bucket)
+            pairs: list[tuple[int, Any, Any, float, float, float]] = []
+            for offset in range(7):
+                d1 = period.w1_start + timedelta(days=offset)
+                d2 = period.w2_start + timedelta(days=offset)
+                c1 = daily.get(d1, 0.0)
+                c2 = daily.get(d2, 0.0)
+                pairs.append((offset, d1, d2, c1, c2, c2 - c1))
+
+            w1_tot = sum(p[3] for p in pairs)
+            w2_tot = sum(p[4] for p in pairs)
+            wow = pct_change(w1_tot, w2_tot)
+            days_up = sum(1 for p in pairs if p[4] > p[3])
+            days_down = sum(1 for p in pairs if p[4] < p[3])
+            days_flat = 7 - days_up - days_down
+
+            dom = max(pairs, key=lambda p: (abs(p[5]), -p[0]))
+            lopo_wow = pct_change(w1_tot - dom[3], w2_tot - dom[4])
+            dom_wday_vi = WEEKDAY_NAMES_VI[dom[1].weekday()]
+            dom_label = f"{dom_wday_vi} ({dom[1]:%d/%m}–{dom[2]:%d/%m})"
+
+            if wow is None or lopo_wow is None or wow == 0.0:
+                is_robust = False
+            else:
+                same_sign = (wow > 0.0 and lopo_wow > 0.0) or (wow < 0.0 and lopo_wow < 0.0)
+                is_robust = bool(same_sign and ((days_up >= 5) if wow > 0.0 else (days_down >= 5)))
+
+            rows.append(
+                BoxRobustnessRow(
+                    device=dev,
+                    box_id=box.box_id,
+                    click_w1=w1_tot,
+                    click_w2=w2_tot,
+                    click_wow_pct=wow,
+                    days_up=days_up,
+                    days_down=days_down,
+                    days_flat=days_flat,
+                    leave_one_pair_out_wow_pct=lopo_wow,
+                    dominant_weekday_vi=dom_wday_vi,
+                    dominant_w1_date=dom[1].isoformat(),
+                    dominant_w2_date=dom[2].isoformat(),
+                    dominant_day_label=dom_label,
+                    dominant_click_diff=dom[5],
+                    robust=is_robust,
+                )
+            )
+    return rows
+
+
+def detect_box_weekday_outliers(
+    box_df: pd.DataFrame,
+    period: PeriodWindow,
+    kpi_rows: list[BoxKpiRow],
+    site_config: SiteConfig,
+) -> list[BoxOutlierRow]:
+    """Detect same-weekday box-level click spikes without using 14-day z-score."""
+    kpi_map = {(r.device, r.box_id): r for r in kpi_rows}
+    outliers: list[BoxOutlierRow] = []
+
+    for dev in _DEVICES:
+        for box in site_config.registry.boxes:
+            kpi = kpi_map[(dev, box.box_id)]
+            daily = _box_daily_clicks(box_df, dev, box.table_bucket)
+            w1_tot = sum(daily.get(period.w1_start + timedelta(days=i), 0.0) for i in range(7))
+            w2_tot = sum(daily.get(period.w2_start + timedelta(days=i), 0.0) for i in range(7))
+            week_delta = abs(w2_tot - w1_tot)
+
+            for offset in range(7):
+                d1 = period.w1_start + timedelta(days=offset)
+                d2 = period.w2_start + timedelta(days=offset)
+                c1 = daily.get(d1, 0.0)
+                c2 = daily.get(d2, 0.0)
+                candidates: list[tuple[Literal[1, 2], Any, float, float, float]] = [
+                    (1, d1, c1, c2, w1_tot),
+                    (2, d2, c2, c1, w2_tot),
+                ]
+                for wk, dt, c_cur, c_oth, w_tot in candidates:
+                    if w_tot <= 0.0 or c_cur <= 0.0:
+                        continue
+                    week_share = (c_cur / w_tot) * 100.0
+                    rel_diff = (
+                        (abs(c_cur - c_oth) / c_oth) * 100.0
+                        if c_oth > 0.0
+                        else 100.0
+                    )
+                    abs_diff = abs(c_cur - c_oth)
+                    cond_a = week_share >= 25.0
+                    cond_b = rel_diff >= 50.0
+                    cond_c = (abs_diff >= 500.0) or (
+                        kpi.eligible_for_wow and week_delta > 0.0 and abs_diff >= 0.10 * week_delta
+                    )
+                    if cond_a and cond_b and cond_c:
+                        outliers.append(
+                            BoxOutlierRow(
+                                device=dev,
+                                box_id=box.box_id,
+                                display_name=box.display_name,
+                                date=dt.isoformat(),
+                                week_index=wk,
+                                weekday_vi=WEEKDAY_NAMES_VI[dt.weekday()],
+                                click_value=c_cur,
+                                other_week_same_weekday_click=c_oth,
+                                week_share_pct=week_share,
+                                rel_diff_pct=rel_diff,
+                                abs_diff_clicks=abs_diff,
+                                box_weekday_outlier=True,
+                            )
+                        )
+
+    outliers.sort(key=lambda o: (o.device, o.box_id, o.date))
+    return outliers
+
+
+def compute_btv_vs_alg(
+    kpi_rows: list[BoxKpiRow],
+    site_config: SiteConfig,
+) -> list[BtvVsAlgRow]:
+    """Compare related_btv vs related_alg per device with 10% UV exposure-match check."""
+    btv_box = next((b for b in site_config.registry.boxes if b.role == "related_btv"), None)
+    alg_box = next((b for b in site_config.registry.boxes if b.role == "related_alg"), None)
+    if btv_box is None or alg_box is None:
+        return []
+
+    kpi_map = {(r.device, r.box_id): r for r in kpi_rows}
+    max_diff_pct = float(site_config.thresholds.exposure_matched_max_diff_pct)
+    rows: list[BtvVsAlgRow] = []
+
+    for dev in _DEVICES:
+        btv = kpi_map[(dev, btv_box.box_id)]
+        alg = kpi_map[(dev, alg_box.box_id)]
+        ctr_ratio = (
+            safe_div(btv.ctr_pct, alg.ctr_pct)
+            if (btv.ctr_pct is not None and alg.ctr_pct is not None)
+            else None
+        )
+        ctp_ratio = (
+            safe_div(btv.ctp_pct, alg.ctp_pct)
+            if (btv.ctp_pct is not None and alg.ctp_pct is not None)
+            else None
+        )
+        max_uv = max(btv.user_box_days_view_per_day, alg.user_box_days_view_per_day)
+        uv_diff_pct = safe_div(
+            abs(btv.user_box_days_view_per_day - alg.user_box_days_view_per_day),
+            max_uv,
+            scale=100.0,
+        )
+        exposure_matched = bool(uv_diff_pct is not None and uv_diff_pct <= max_diff_pct)
+        rows.append(
+            BtvVsAlgRow(
+                device=dev,
+                btv_box_id=btv_box.box_id,
+                alg_box_id=alg_box.box_id,
+                btv_ctr_pct=btv.ctr_pct,
+                alg_ctr_pct=alg.ctr_pct,
+                ctr_ratio=ctr_ratio,
+                btv_ctp_pct=btv.ctp_pct,
+                alg_ctp_pct=alg.ctp_pct,
+                ctp_ratio=ctp_ratio,
+                btv_uv_per_day=btv.user_box_days_view_per_day,
+                alg_uv_per_day=alg.user_box_days_view_per_day,
+                uv_diff_pct=uv_diff_pct,
+                exposure_matched=exposure_matched,
+                btv_view_share_pct=btv.view_share_pct,
+                alg_view_share_pct=alg.view_share_pct,
+            )
+        )
+    return rows
+
+
+def compute_pc_funnel_retention(
+    kpi_rows: list[BoxKpiRow],
+    site_config: SiteConfig,
+) -> list[FunnelRetentionRow]:
+    """Compute UI funnel retention strictly for PC (Mobile UI is unknown -> disabled)."""
+    if site_config.ui_layout.pc.status != "verified":
+        return []
+
+    pc_map = {r.box_id: r for r in kpi_rows if r.device == "pc"}
+    rows: list[FunnelRetentionRow] = []
+    for pair in site_config.ui_layout.pc.funnel_pairs:
+        if not pair.expect_monotone:
+            continue
+        up = pc_map.get(pair.upstream_box)
+        down = pc_map.get(pair.downstream_box)
+        if up is None or down is None:
+            continue
+        drop_pct = safe_div(
+            down.user_box_days_view_per_day - up.user_box_days_view_per_day,
+            up.user_box_days_view_per_day,
+            scale=100.0,
+        )
+        retention_pct = safe_div(
+            down.user_box_days_view_per_day,
+            up.user_box_days_view_per_day,
+            scale=100.0,
+        )
+        rows.append(
+            FunnelRetentionRow(
+                device="pc",
+                upstream_box_id=pair.upstream_box,
+                downstream_box_id=pair.downstream_box,
+                upstream_uv_per_day=up.user_box_days_view_per_day,
+                downstream_uv_per_day=down.user_box_days_view_per_day,
+                upstream_view_share_pct=up.view_share_pct,
+                funnel_drop_pct=drop_pct,
+                retention_pct=retention_pct,
+                non_monotone=bool(drop_pct is not None and drop_pct > 0.0),
+                separated_by_ad_band=pair.separated_by_ad_band,
+            )
+        )
+    return rows
+
+
+def compute_growth_ratio(
+    traffic_summary: list[TrafficSummaryRow],
+    detail_overview: list[DetailOverviewRow],
+    site_config: SiteConfig,
+) -> dict[str, Optional[float]]:
+    """Compute Detail_Click_WoW / Site_PV_WoW, returning None when |Site_PV_WoW| < threshold."""
+    min_abs_pv = float(site_config.thresholds.growth_ratio_min_abs_pv_wow_pct)
+    tr_map = {r.device: r for r in traffic_summary}
+    det_map = {r.device: r for r in detail_overview}
+    out: dict[str, Optional[float]] = {}
+    for dev in _DEVICES:
+        tr = tr_map[dev]
+        det = det_map[dev]
+        if tr.pv_wow_pct is None or abs(tr.pv_wow_pct) < min_abs_pv or det.click_wow_pct is None:
+            out[dev] = None
+        else:
+            out[dev] = safe_div(det.click_wow_pct, tr.pv_wow_pct)
+    return out
+
+
+def compute_movers_and_waterfall(
+    box_df: pd.DataFrame,
+    kpi_rows: list[BoxKpiRow],
+    site_config: SiteConfig,
+) -> dict[str, DeviceMoversSummary]:
+    """Partition eligible boxes into neutral positive/negative/stable movers and verify waterfall sum."""
+    min_abs_pp = float(site_config.thresholds.mover_min_abs_contrib_pp)
+    main_ids = {b.box_id for b in site_config.registry.boxes}
+    summaries: dict[str, DeviceMoversSummary] = {}
+
+    for dev in _DEVICES:
+        det = _detail_df(box_df, dev)
+        tot_click_w1 = _col_sum(det[det["week_index"] == 1], "Total Click")
+        unm_df = det[det["table_bucket"] == "unmapped_detail"]
+        unm_w1 = _col_sum(unm_df[unm_df["week_index"] == 1], "Total Click")
+        unm_w2 = _col_sum(unm_df[unm_df["week_index"] == 2], "Total Click")
+        unmapped_contrib_pp = safe_div(unm_w2 - unm_w1, tot_click_w1, scale=100.0) or 0.0
+
+        dev_rows = [r for r in kpi_rows if r.device == dev]
+        cd_row = next((r for r in dev_rows if r.box_id == "cross_device_known"), None)
+        cd_contrib_pp = cd_row.contrib_pp if cd_row is not None else 0.0
+
+        positive: list[MoverGroupEntry] = []
+        negative: list[MoverGroupEntry] = []
+        stable: list[MoverGroupEntry] = []
+        main_contrib_sum = 0.0
+
+        for r in dev_rows:
+            if r.box_id not in main_ids:
+                continue
+            main_contrib_sum += r.contrib_pp
+            is_rob = bool(r.robust)
+            salience = abs(r.contrib_pp) * (1.0 if is_rob else 0.5)
+
+            if r.eligible_for_wow and r.contrib_pp >= min_abs_pp:
+                group: Literal["positive", "negative", "stable"] = "positive"
+            elif r.eligible_for_wow and r.contrib_pp <= -min_abs_pp:
+                group = "negative"
+            else:
+                group = "stable"
+
+            entry = MoverGroupEntry(
+                device=dev,
+                box_id=r.box_id,
+                display_name=r.display_name,
+                contrib_pp=r.contrib_pp,
+                click_wow_pct=r.click_wow_pct,
+                robust=is_rob,
+                salience=salience,
+                eligible_for_wow=r.eligible_for_wow,
+                caution_volume=r.is_caution_volume,
+                group=group,
+            )
+            if group == "positive":
+                positive.append(entry)
+            elif group == "negative":
+                negative.append(entry)
+            else:
+                stable.append(entry)
+
+        positive.sort(key=lambda e: (-e.salience, -abs(e.contrib_pp), e.box_id))
+        negative.sort(key=lambda e: (-e.salience, -abs(e.contrib_pp), e.box_id))
+        total_contrib_pp = main_contrib_sum + cd_contrib_pp + unmapped_contrib_pp
+
+        summaries[dev] = DeviceMoversSummary(
+            device=dev,
+            positive_movers=positive,
+            negative_movers=negative,
+            stable=stable,
+            positive_empty=(len(positive) == 0),
+            negative_empty=(len(negative) == 0),
+            cross_device_contrib_pp=cd_contrib_pp,
+            unmapped_contrib_pp=unmapped_contrib_pp,
+            total_contrib_pp=total_contrib_pp,
+        )
+
+    return summaries
+
+
+# ---------------------------------------------------------------------------
+# 7. Structured Fact Registry Generation
+# ---------------------------------------------------------------------------
+
+
+def _fact(
+    *,
+    fact_id: str,
+    entity: str,
+    metric: str,
+    device: str,
+    period: Literal["full", "w1", "w2", "wow"],
+    value: Optional[float],
+    formatted: str,
+    box_id: Optional[str] = None,
+    abs_formatted: Optional[str] = None,
+    signed_formatted: Optional[str] = None,
+    direction: Optional[Literal["up", "down", "flat"]] = None,
+    eligible: bool = True,
+    robust: Optional[bool] = None,
+    weekday_vi: Optional[str] = None,
+    caution_volume: bool = False,
+    metadata: Optional[dict[str, Any]] = None,
+) -> Fact:
+    return Fact(
+        fact_id=fact_id,
+        entity=entity,
+        metric=metric,
+        device=device,
+        box_id=box_id,
+        period=period,
+        value=to_py_float(value, allow_none=True),
+        formatted=formatted,
+        abs_formatted=abs_formatted,
+        signed_formatted=signed_formatted,
+        direction=direction,
+        eligible=eligible,
+        robust=robust,
+        weekday_vi=weekday_vi,
+        evidence_level="data",
+        caution_volume=caution_volume,
+        metadata=metadata or {},
+    )
+
+
+def generate_facts(
+    *,
+    web_df: pd.DataFrame,
+    traffic_summary: list[TrafficSummaryRow],
+    baseline_state: dict[str, Literal["flat", "up", "down"]],
+    detail_overview: list[DetailOverviewRow],
+    internal_share: list[InternalShareRow],
+    alg_comparison: list[AlgComparisonRow],
+    kpi_rows: list[BoxKpiRow],
+    robustness: list[BoxRobustnessRow],
+    outliers: list[BoxOutlierRow],
+    btv_vs_alg: list[BtvVsAlgRow],
+    funnel_retention: list[FunnelRetentionRow],
+    movers: dict[str, DeviceMoversSummary],
+    growth_ratio: dict[str, Optional[float]],
+    site_config: SiteConfig,
+) -> list[Fact]:
+    """Generate the complete deterministic Fact table with stable unique IDs."""
+    facts: list[Fact] = []
+
+    # 1. Traffic baseline & peak/trough days
+    for tr in traffic_summary:
+        dev = tr.device
+        for p_key, val in (("w1", tr.pv_per_day_w1), ("w2", tr.pv_per_day_w2), ("full", tr.pv_per_day_full)):
+            facts.append(_fact(
+                fact_id=f"traffic.{dev}.pv.{p_key}",
+                entity="traffic", metric="pv_per_day", device=dev, period=p_key,
+                value=val, formatted=format_int(val),
+            ))
+        facts.append(_fact(
+            fact_id=f"traffic.{dev}.pv.wow",
+            entity="traffic", metric="pv_wow_pct", device=dev, period="wow",
+            value=tr.pv_wow_pct, formatted=format_signed_pct(tr.pv_wow_pct),
+            abs_formatted=format_abs_pct(tr.pv_wow_pct),
+            signed_formatted=format_signed_pct(tr.pv_wow_pct),
+            direction=compute_direction(tr.pv_wow_pct),
+        ))
+        for p_key, val in (("w1", tr.user_per_day_w1), ("w2", tr.user_per_day_w2), ("full", tr.user_per_day_full)):
+            facts.append(_fact(
+                fact_id=f"traffic.{dev}.user.{p_key}",
+                entity="traffic", metric="user_per_day", device=dev, period=p_key,
+                value=val, formatted=format_int(val),
+            ))
+        facts.append(_fact(
+            fact_id=f"traffic.{dev}.user.wow",
+            entity="traffic", metric="user_wow_pct", device=dev, period="wow",
+            value=tr.user_wow_pct, formatted=format_signed_pct(tr.user_wow_pct),
+            abs_formatted=format_abs_pct(tr.user_wow_pct),
+            signed_formatted=format_signed_pct(tr.user_wow_pct),
+            direction=compute_direction(tr.user_wow_pct),
+        ))
+        for p_key, val in (("w1", tr.duration_w1_sec), ("w2", tr.duration_w2_sec), ("full", tr.duration_full_sec)):
+            facts.append(_fact(
+                fact_id=f"traffic.{dev}.duration.{p_key}",
+                entity="traffic", metric="duration_sec", device=dev, period=p_key,
+                value=val, formatted=format_duration_sec(val),
+            ))
+        facts.append(_fact(
+            fact_id=f"traffic.{dev}.duration.wow",
+            entity="traffic", metric="duration_wow_pct", device=dev, period="wow",
+            value=tr.duration_wow_pct, formatted=format_signed_pct(tr.duration_wow_pct),
+            abs_formatted=format_abs_pct(tr.duration_wow_pct),
+            signed_formatted=format_signed_pct(tr.duration_wow_pct),
+            direction=compute_direction(tr.duration_wow_pct),
+        ))
+        facts.append(_fact(
+            fact_id=f"traffic.{dev}.baseline_state",
+            entity="traffic", metric="baseline_state", device=dev, period="wow",
+            value=tr.pv_wow_pct, formatted=baseline_state[dev],
+            abs_formatted=format_abs_pct(tr.pv_wow_pct),
+            signed_formatted=format_signed_pct(tr.pv_wow_pct),
+            direction=compute_direction(tr.pv_wow_pct),
+            metadata={"baseline_state": baseline_state[dev]},
+        ))
+
+        wdev = web_df[web_df["Type"] == dev]
+        if not wdev.empty:
+            for kind, idx in (("peak_day", wdev["Pageview"].idxmax()), ("trough_day", wdev["Pageview"].idxmin())):
+                row = wdev.loc[idx]
+                dt = row["date_dt"]
+                pv = to_py_float(row["Pageview"], allow_none=False)
+                wday_vi = WEEKDAY_NAMES_VI[dt.weekday()]
+                facts.append(_fact(
+                    fact_id=f"traffic.{dev}.{kind}",
+                    entity="traffic", metric=kind, device=dev, period="full",
+                    value=pv, formatted=format_int(pv), weekday_vi=wday_vi,
+                    metadata={"date": dt.isoformat(), "date_ddmm": f"{dt:%d/%m}", "weekday_vi": wday_vi},
+                ))
+
+    # 2. Detail Overview & Growth Ratio
+    for det in detail_overview:
+        dev = det.device
+        for p_key, v_val, c_val, ctr_val, cpv_val in (
+            ("w1", det.view_per_day_w1, det.click_per_day_w1, det.ctr_w1_pct, det.click_per_site_pv_w1_pct),
+            ("w2", det.view_per_day_w2, det.click_per_day_w2, det.ctr_w2_pct, det.click_per_site_pv_w2_pct),
+            ("full", det.view_per_day_full, det.click_per_day_full, det.ctr_full_pct, det.click_per_site_pv_full_pct),
+        ):
+            facts.append(_fact(
+                fact_id=f"detail.{dev}.view.{p_key}", entity="detail", metric="view_per_day",
+                device=dev, period=p_key, value=v_val, formatted=format_int(v_val),
+            ))
+            facts.append(_fact(
+                fact_id=f"detail.{dev}.click.{p_key}", entity="detail", metric="click_per_day",
+                device=dev, period=p_key, value=c_val, formatted=format_int(c_val),
+            ))
+            facts.append(_fact(
+                fact_id=f"detail.{dev}.ctr.{p_key}", entity="detail", metric="ctr_pct",
+                device=dev, period=p_key, value=ctr_val, formatted=format_pct(ctr_val),
+            ))
+            facts.append(_fact(
+                fact_id=f"detail.{dev}.click_per_site_pv.{p_key}", entity="detail", metric="click_per_site_pv_pct",
+                device=dev, period=p_key, value=cpv_val, formatted=format_pct(cpv_val),
+            ))
+        for m_name, wow_val in (
+            ("view", det.view_wow_pct),
+            ("click", det.click_wow_pct),
+            ("ctr", det.ctr_wow_pct),
+        ):
+            facts.append(_fact(
+                fact_id=f"detail.{dev}.{m_name}.wow", entity="detail", metric=f"{m_name}_wow_pct",
+                device=dev, period="wow", value=wow_val, formatted=format_signed_pct(wow_val),
+                abs_formatted=format_abs_pct(wow_val), signed_formatted=format_signed_pct(wow_val),
+                direction=compute_direction(wow_val),
+            ))
+        gr = growth_ratio[dev]
+        facts.append(_fact(
+            fact_id=f"detail.{dev}.growth_ratio.wow", entity="detail", metric="growth_ratio",
+            device=dev, period="wow", value=gr, formatted=format_ratio_x(gr),
+            eligible=(gr is not None),
+            metadata={"suppressed_below_min_pv_wow": gr is None},
+        ))
+
+    # 3. Chart 3 internal navigation share
+    c3_slug_by_label = {label: slug for slug, label in site_config.registry.chart3_prefixes.labels.items()}
+    for c3 in internal_share:
+        slug = c3_slug_by_label[c3.chart3_group]
+        facts.append(_fact(
+            fact_id=f"chart3.{c3.device}.{slug}.click_share",
+            entity="chart3", metric="click_share_pct", device=c3.device, period="full",
+            value=c3.click_share_pct, formatted=format_pct(c3.click_share_pct),
+            metadata={"chart3_group": c3.chart3_group, "cols4_total_click_14d": c3.cols4_total_click_14d},
+        ))
+        facts.append(_fact(
+            fact_id=f"chart3.{c3.device}.{slug}.click_per_day",
+            entity="chart3", metric="click_per_day", device=c3.device, period="full",
+            value=c3.click_per_day, formatted=format_int(c3.click_per_day),
+            metadata={"chart3_group": c3.chart3_group},
+        ))
+
+    # 4. Clean ALG vs Non-ALG
+    for alg in alg_comparison:
+        for m_name, w_val in (("click", alg.click_wow_pct), ("ctp", alg.ctp_wow_pct)):
+            facts.append(_fact(
+                fact_id=f"alg.{alg.device}.{alg.group_key}.{m_name}.wow",
+                entity="alg_group", metric=f"{m_name}_wow_pct", device=alg.device, period="wow",
+                value=w_val, formatted=format_signed_pct(w_val),
+                abs_formatted=format_abs_pct(w_val), signed_formatted=format_signed_pct(w_val),
+                direction=compute_direction(w_val),
+                metadata={"group_label": alg.group_label},
+            ))
+
+    # 5. Box KPIs & Robustness
+    rob_map = {(r.device, r.box_id): r for r in robustness}
+    for r in kpi_rows:
+        dev = r.device
+        bid = r.box_id
+        full_metrics = [
+            ("view_per_day", r.view_per_day, format_int(r.view_per_day), True),
+            ("view_share", r.view_share_pct, format_pct(r.view_share_pct), True),
+            ("click_per_day", r.click_per_day, format_int(r.click_per_day), True),
+            ("click_share", r.click_share_pct, format_pct(r.click_share_pct), True),
+            ("efficiency_ratio", r.efficiency_ratio, format_ratio_x(r.efficiency_ratio), r.efficiency_ratio is not None),
+            ("ctr", r.ctr_pct, format_pct(r.ctr_pct), r.ctr_pct is not None),
+            ("ctp", r.ctp_pct, format_pct(r.ctp_pct), r.ctp_pct is not None),
+            ("exit_view", r.exit_view_pct, format_pct(r.exit_view_pct), r.exit_view_pct is not None),
+            ("click_depth", r.click_depth, format_decimal(r.click_depth), r.click_depth is not None),
+        ]
+        for m_name, m_val, m_fmt, m_elig in full_metrics:
+            facts.append(_fact(
+                fact_id=f"box.{dev}.{bid}.{m_name}.full",
+                entity="box", metric=m_name, device=dev, box_id=bid, period="full",
+                value=m_val, formatted=m_fmt, eligible=m_elig,
+                caution_volume=r.is_caution_volume,
+                metadata={"display_name": r.display_name, "tier": r.tier, "verdict": r.verdict},
+            ))
+
+        for m_name, w_val in (("click", r.click_wow_pct), ("ctp", r.ctp_wow_pct)):
+            eff_val = w_val if r.eligible_for_wow else None
+            facts.append(_fact(
+                fact_id=f"box.{dev}.{bid}.{m_name}.wow",
+                entity="box", metric=f"{m_name}_wow_pct", device=dev, box_id=bid, period="wow",
+                value=eff_val, formatted=format_signed_pct(eff_val),
+                abs_formatted=format_abs_pct(eff_val), signed_formatted=format_signed_pct(eff_val),
+                direction=compute_direction(eff_val),
+                eligible=r.eligible_for_wow, robust=r.robust, caution_volume=r.is_caution_volume,
+                metadata={"display_name": r.display_name},
+            ))
+
+        facts.append(_fact(
+            fact_id=f"box.{dev}.{bid}.contrib_pp.wow",
+            entity="box", metric="contrib_pp", device=dev, box_id=bid, period="wow",
+            value=r.contrib_pp, formatted=format_signed_pp(r.contrib_pp),
+            abs_formatted=format_abs_pp(r.contrib_pp), signed_formatted=format_signed_pp(r.contrib_pp),
+            direction=compute_direction(r.contrib_pp),
+            eligible=r.eligible_for_wow, robust=r.robust, caution_volume=r.is_caution_volume,
+            metadata={"display_name": r.display_name},
+        ))
+
+        rob_row = rob_map.get((dev, bid))
+        if rob_row is not None:
+            lopo = rob_row.leave_one_pair_out_wow_pct if r.eligible_for_wow else None
+            facts.append(_fact(
+                fact_id=f"box.{dev}.{bid}.leave_one_pair_out.wow",
+                entity="box", metric="leave_one_pair_out_wow_pct", device=dev, box_id=bid, period="wow",
+                value=lopo, formatted=format_signed_pct(lopo, 1),
+                abs_formatted=format_abs_pct(lopo, 1), signed_formatted=format_signed_pct(lopo, 1),
+                direction=compute_direction(lopo),
+                eligible=r.eligible_for_wow, robust=rob_row.robust,
+                weekday_vi=rob_row.dominant_weekday_vi, caution_volume=r.is_caution_volume,
+                metadata={
+                    "display_name": r.display_name,
+                    "days_up": rob_row.days_up,
+                    "days_down": rob_row.days_down,
+                    "dominant_day_label": rob_row.dominant_day_label,
+                    "dominant_click_diff": rob_row.dominant_click_diff,
+                },
+            ))
+
+    # 6. BTV vs ALG comparison
+    for ba in btv_vs_alg:
+        meta = {
+            "exposure_matched": ba.exposure_matched,
+            "uv_diff_pct": ba.uv_diff_pct,
+            "btv_box_id": ba.btv_box_id,
+            "alg_box_id": ba.alg_box_id,
+        }
+        facts.append(_fact(
+            fact_id=f"btv_vs_alg.{ba.device}.ctr_ratio.full",
+            entity="btv_vs_alg", metric="ctr_ratio", device=ba.device, period="full",
+            value=ba.ctr_ratio, formatted=format_ratio_x(ba.ctr_ratio),
+            eligible=ba.ctr_ratio is not None, metadata=meta,
+        ))
+        facts.append(_fact(
+            fact_id=f"btv_vs_alg.{ba.device}.ctp_ratio.full",
+            entity="btv_vs_alg", metric="ctp_ratio", device=ba.device, period="full",
+            value=ba.ctp_ratio, formatted=format_ratio_x(ba.ctp_ratio),
+            eligible=ba.ctp_ratio is not None, metadata=meta,
+        ))
+        facts.append(_fact(
+            fact_id=f"btv_vs_alg.{ba.device}.uv_diff.full",
+            entity="btv_vs_alg", metric="uv_diff_pct", device=ba.device, period="full",
+            value=ba.uv_diff_pct, formatted=format_pct(ba.uv_diff_pct, 1),
+            eligible=ba.uv_diff_pct is not None, metadata=meta,
+        ))
+
+    # 7. PC-Only Funnel Retention (never emitted for Mobile)
+    for fn in funnel_retention:
+        facts.append(_fact(
+            fact_id=f"funnel.pc.{fn.upstream_box_id}_to_{fn.downstream_box_id}.drop.full",
+            entity="funnel", metric="funnel_drop_pct", device="pc", period="full",
+            value=fn.funnel_drop_pct, formatted=format_signed_pct(fn.funnel_drop_pct, 1),
+            abs_formatted=format_abs_pct(fn.funnel_drop_pct, 1),
+            signed_formatted=format_signed_pct(fn.funnel_drop_pct, 1),
+            direction=compute_direction(fn.funnel_drop_pct),
+            eligible=fn.funnel_drop_pct is not None,
+            metadata={
+                "upstream_box_id": fn.upstream_box_id,
+                "downstream_box_id": fn.downstream_box_id,
+                "retention_pct": fn.retention_pct,
+                "non_monotone": fn.non_monotone,
+                "separated_by_ad_band": fn.separated_by_ad_band,
+            },
+        ))
+
+    # 8. Box Weekday Outliers (or explicit outlier.none when empty)
+    if outliers:
+        for out in outliers:
+            ymd = out.date.replace("-", "")
+            facts.append(_fact(
+                fact_id=f"outlier.{out.device}.{out.box_id}.{ymd}",
+                entity="outlier", metric="box_weekday_outlier_rel_diff_pct",
+                device=out.device, box_id=out.box_id, period="full",
+                value=out.rel_diff_pct, formatted=format_pct(out.rel_diff_pct, 1),
+                abs_formatted=format_pct(out.rel_diff_pct, 1),
+                weekday_vi=out.weekday_vi,
+                metadata={
+                    "display_name": out.display_name,
+                    "date": out.date,
+                    "week_index": out.week_index,
+                    "click_value": out.click_value,
+                    "other_week_same_weekday_click": out.other_week_same_weekday_click,
+                    "week_share_pct": out.week_share_pct,
+                    "abs_diff_clicks": out.abs_diff_clicks,
+                    "box_weekday_outlier": True,
+                },
+            ))
+    else:
+        facts.append(_fact(
+            fact_id="outlier.none",
+            entity="outlier", metric="outlier_none", device="all", period="full",
+            value=0.0, formatted="Không có ngày đột biến cấp box trong kỳ",
+            eligible=True,
+            metadata={"outlier_none": True, "allow_empty": True},
+        ))
+
+    # 9. Empty Movers Group Facts
+    for dev in _DEVICES:
+        ms = movers[dev]
+        if ms.positive_empty:
+            facts.append(_fact(
+                fact_id=f"movers.{dev}.positive.empty",
+                entity="movers", metric="empty_group", device=dev, period="wow",
+                value=0.0, formatted="Không có box nào đóng góp biến động vượt ngưỡng ±0.5 điểm phần trăm trong kỳ",
+                eligible=True, metadata={"group": "positive", "empty": True, "allow_empty": True},
+            ))
+        if ms.negative_empty:
+            facts.append(_fact(
+                fact_id=f"movers.{dev}.negative.empty",
+                entity="movers", metric="empty_group", device=dev, period="wow",
+                value=0.0, formatted="Không có box nào đóng góp biến động vượt ngưỡng ±0.5 điểm phần trăm trong kỳ",
+                eligible=True, metadata={"group": "negative", "empty": True, "allow_empty": True},
+            ))
+
+    facts.sort(key=lambda f: f.fact_id)
+    ids = [f.fact_id for f in facts]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Phát hiện trùng lặp fact_id khi sinh danh sách facts[].")
+    return facts
+
+
+# ---------------------------------------------------------------------------
+# 8. Salience, Findings & Slide 3 Quota Selection
+# ---------------------------------------------------------------------------
+
+
+def _resolve_lever_id(
+    finding_type: str,
+    device: str,
+    box_id: Optional[str],
+    site_config: SiteConfig,
+    *,
+    group: Optional[str] = None,
+) -> Optional[str]:
+    candidates = [
+        lr
+        for lr in site_config.lever_rules
+        if finding_type in lr.finding_types and lr.device_scope in (device, "both")
+    ]
+    if not candidates:
+        return None
+
+    filtered = []
+    for lr in candidates:
+        lid = lr.lever_id
+        if "foryou1" in lid and box_id != "foryou1":
+            continue
+        if "tindocnhieu" in lid and box_id != "tindocnhieu":
+            continue
+        if "boxcate" in lid and box_id != "boxcate_1_13":
+            continue
+        if lid == "mobile_alg_decline" and finding_type == "mover_contrib" and group == "positive":
+            continue
+        filtered.append(lr)
+
+    if not filtered:
+        return None
+    for lr in filtered:
+        if lr.device_scope == device:
+            return lr.lever_id
+    return filtered[0].lever_id
+
+
+def generate_findings_and_top_findings(
+    *,
+    traffic_summary: list[TrafficSummaryRow],
+    baseline_state: dict[str, Literal["flat", "up", "down"]],
+    detail_overview: list[DetailOverviewRow],
+    kpi_rows: list[BoxKpiRow],
+    btv_vs_alg: list[BtvVsAlgRow],
+    funnel_retention: list[FunnelRetentionRow],
+    movers: dict[str, DeviceMoversSummary],
+    outliers: list[BoxOutlierRow],
+    site_config: SiteConfig,
+    slide3_max_findings: int = 8,
+) -> tuple[list[Finding], list[Finding]]:
+    """Build salience-ranked findings[] and enforce Slide 3 category quota."""
+    findings: list[Finding] = []
+    tr_map = {r.device: r for r in traffic_summary}
+    det_map = {r.device: r for r in detail_overview}
+    box_cfg_map = {b.box_id: b for b in site_config.registry.boxes}
+
+    # 1. Traffic baseline vs Detail findings
+    for dev in _DEVICES:
+        tr = tr_map[dev]
+        det = det_map[dev]
+        sal = max(abs(tr.pv_wow_pct or 0.0), abs(det.click_wow_pct or 0.0))
+        findings.append(
+            Finding(
+                finding_id=f"finding.traffic_baseline.{dev}",
+                finding_type="detail_vs_baseline",
+                device=dev,
+                box_id=None,
+                category="traffic_baseline",
+                salience=float(sal),
+                fact_ids=[
+                    f"traffic.{dev}.pv.wow",
+                    f"traffic.{dev}.baseline_state",
+                    f"detail.{dev}.click.wow",
+                    f"detail.{dev}.ctr.wow",
+                ],
+                robust=None,
+                lever_id=_resolve_lever_id("detail_vs_baseline", dev, None, site_config),
+                metadata={"baseline_state": baseline_state[dev]},
+            )
+        )
+
+    # 2. Structural findings: BTV vs ALG, Waste View, PC Funnel
+    for ba in btv_vs_alg:
+        ratio = ba.ctr_ratio or 1.0
+        sal = ba.alg_view_share_pct * math.log(max(ratio, 1.0))
+        ftype = "btv_vs_alg_matched" if ba.exposure_matched else "btv_vs_alg_unmatched"
+        findings.append(
+            Finding(
+                finding_id=f"finding.btv_vs_alg.{ba.device}",
+                finding_type=ftype,
+                device=ba.device,
+                box_id=ba.alg_box_id,
+                category="structural",
+                salience=float(sal),
+                fact_ids=[
+                    f"btv_vs_alg.{ba.device}.ctr_ratio.full",
+                    f"btv_vs_alg.{ba.device}.ctp_ratio.full",
+                    f"btv_vs_alg.{ba.device}.uv_diff.full",
+                    f"box.{ba.device}.{ba.btv_box_id}.ctr.full",
+                    f"box.{ba.device}.{ba.alg_box_id}.ctr.full",
+                ],
+                robust=None,
+                lever_id=_resolve_lever_id(ftype, ba.device, ba.alg_box_id, site_config),
+                metadata={"exposure_matched": ba.exposure_matched},
+            )
+        )
+
+    for r in kpi_rows:
+        box_cfg = box_cfg_map.get(r.box_id)
+        if box_cfg is None or box_cfg.exit_semantics == "retention_proxy":
+            continue
+        if (
+            r.view_share_pct >= float(site_config.thresholds.waste_view_min_share_pct)
+            and r.efficiency_ratio is not None
+            and r.efficiency_ratio <= float(site_config.thresholds.waste_view_max_efficiency)
+        ):
+            sal = r.view_share_pct * (1.0 - r.efficiency_ratio)
+            findings.append(
+                Finding(
+                    finding_id=f"finding.waste_view.{r.device}.{r.box_id}",
+                    finding_type="waste_view",
+                    device=r.device,
+                    box_id=r.box_id,
+                    category="structural",
+                    salience=float(sal),
+                    fact_ids=[
+                        f"box.{r.device}.{r.box_id}.view_share.full",
+                        f"box.{r.device}.{r.box_id}.click_share.full",
+                        f"box.{r.device}.{r.box_id}.efficiency_ratio.full",
+                    ],
+                    robust=r.robust,
+                    lever_id=_resolve_lever_id("waste_view", r.device, r.box_id, site_config),
+                )
+            )
+
+    for fn in funnel_retention:
+        ratio_uv = safe_div(fn.upstream_uv_per_day, fn.downstream_uv_per_day) or 1.0
+        sal = fn.upstream_view_share_pct * math.log(max(ratio_uv, 1.0))
+        findings.append(
+            Finding(
+                finding_id=f"finding.pc_funnel.{fn.upstream_box_id}_to_{fn.downstream_box_id}",
+                finding_type="pc_funnel_drop",
+                device="pc",
+                box_id=fn.downstream_box_id,
+                category="structural",
+                salience=float(sal),
+                fact_ids=[
+                    f"funnel.pc.{fn.upstream_box_id}_to_{fn.downstream_box_id}.drop.full",
+                    f"box.pc.{fn.upstream_box_id}.view_per_day.full",
+                    f"box.pc.{fn.downstream_box_id}.view_per_day.full",
+                ],
+                robust=None,
+                lever_id=_resolve_lever_id("pc_funnel_drop", "pc", fn.downstream_box_id, site_config),
+                metadata={"non_monotone": fn.non_monotone},
+            )
+        )
+
+    # 3. Mover findings (positive & negative movers)
+    for dev in _DEVICES:
+        ms = movers[dev]
+        for entry in ms.positive_movers + ms.negative_movers:
+            ftype = "mover_contrib" if entry.robust else "mover_single_day_dominated"
+            findings.append(
+                Finding(
+                    finding_id=f"finding.mover.{dev}.{entry.box_id}",
+                    finding_type=ftype,
+                    device=dev,
+                    box_id=entry.box_id,
+                    category="mover",
+                    salience=float(entry.salience),
+                    fact_ids=[
+                        f"box.{dev}.{entry.box_id}.contrib_pp.wow",
+                        f"box.{dev}.{entry.box_id}.click.wow",
+                        f"box.{dev}.{entry.box_id}.leave_one_pair_out.wow",
+                    ],
+                    robust=entry.robust,
+                    lever_id=_resolve_lever_id(ftype, dev, entry.box_id, site_config, group=entry.group),
+                    metadata={"group": entry.group, "caution_volume": entry.caution_volume},
+                )
+            )
+
+    # 4. Outlier findings
+    for out in outliers:
+        ymd = out.date.replace("-", "")
+        findings.append(
+            Finding(
+                finding_id=f"finding.outlier.{out.device}.{out.box_id}.{ymd}",
+                finding_type="box_weekday_outlier",
+                device=out.device,
+                box_id=out.box_id,
+                category="outlier",
+                salience=float(out.week_share_pct / 10.0),
+                fact_ids=[f"outlier.{out.device}.{out.box_id}.{ymd}"],
+                robust=None,
+                lever_id=None,
+                metadata={"date": out.date, "weekday_vi": out.weekday_vi},
+            )
+        )
+
+    findings.sort(key=lambda f: (-f.salience, f.finding_id))
+
+    # Slide 3 quota: >= 1 traffic_baseline, >= 1 structural, plus top movers
+    baseline_pool = [f for f in findings if f.category == "traffic_baseline"]
+    structural_pool = [f for f in findings if f.category == "structural"]
+    mover_pool = [f for f in findings if f.category == "mover"]
+
+    selected: list[Finding] = []
+    seen_ids: set[str] = set()
+
+    def _add_from(pool: list[Finding], count: int) -> None:
+        added = 0
+        for item in pool:
+            if item.finding_id in seen_ids:
+                continue
+            selected.append(item)
+            seen_ids.add(item.finding_id)
+            added += 1
+            if added >= count or len(selected) >= slide3_max_findings:
+                break
+
+    _add_from(baseline_pool, 2)
+    _add_from(structural_pool, 2)
+    _add_from(mover_pool, slide3_max_findings - len(selected))
+    if len(selected) < slide3_max_findings:
+        _add_from(findings, slide3_max_findings - len(selected))
+
+    return findings, selected
+
+
+# ---------------------------------------------------------------------------
+# 9. Complete End-to-End Analytics Entrypoint (Day 2 + Day 3)
+# ---------------------------------------------------------------------------
+
+
+def run_analytics(
+    dataset: LoadedDataset,
+    site_config: SiteConfig,
+) -> MetricsBundle:
+    """Execute complete deterministic analytics (Part 1 + Part 2: robustness, facts, salience)."""
+    reconciliation = verify_partition_and_reconcile(dataset.box_df, site_config)
+    traffic_summary, baseline_state = compute_traffic_summary(dataset.web_df, site_config)
+    detail_overview = compute_detail_overview(dataset.box_df, traffic_summary)
+    internal_share = compute_internal_share(dataset.box_df, site_config)
+    alg_comparison = compute_alg_comparison(dataset.box_df, site_config)
+    user_click_audit = extract_user_click_audit(dataset.web_df, dataset.box_df)
+
+    robustness = compute_box_robustness(dataset.box_df, dataset.period, site_config)
+    robustness_map = {(r.device, r.box_id): r.robust for r in robustness}
+
+    kpi_rows, applied_overrides = compute_box_kpi_rows(
+        dataset.box_df,
+        site_config,
+        robustness_map=robustness_map,
+    )
+    outliers = detect_box_weekday_outliers(dataset.box_df, dataset.period, kpi_rows, site_config)
+    btv_vs_alg = compute_btv_vs_alg(kpi_rows, site_config)
+    funnel_retention = compute_pc_funnel_retention(kpi_rows, site_config)
+    growth_ratio = compute_growth_ratio(traffic_summary, detail_overview, site_config)
+    movers = compute_movers_and_waterfall(dataset.box_df, kpi_rows, site_config)
+
+    facts = generate_facts(
+        web_df=dataset.web_df,
+        traffic_summary=traffic_summary,
+        baseline_state=baseline_state,
+        detail_overview=detail_overview,
+        internal_share=internal_share,
+        alg_comparison=alg_comparison,
+        kpi_rows=kpi_rows,
+        robustness=robustness,
+        outliers=outliers,
+        btv_vs_alg=btv_vs_alg,
+        funnel_retention=funnel_retention,
+        movers=movers,
+        growth_ratio=growth_ratio,
+        site_config=site_config,
+    )
+    findings, top_findings = generate_findings_and_top_findings(
+        traffic_summary=traffic_summary,
+        baseline_state=baseline_state,
+        detail_overview=detail_overview,
+        kpi_rows=kpi_rows,
+        btv_vs_alg=btv_vs_alg,
+        funnel_retention=funnel_retention,
+        movers=movers,
+        outliers=outliers,
+        site_config=site_config,
+    )
+
+    return MetricsBundle(
+        site_id=dataset.site_id,
+        period=dataset.period,
+        baseline_state=baseline_state,
+        kpi_rows=kpi_rows,
+        facts=facts,
+        findings=findings,
+        reconciliation=reconciliation,
+        applied_overrides=applied_overrides,
+        traffic_summary=traffic_summary,
+        detail_overview=detail_overview,
+        internal_share=internal_share,
+        alg_comparison=alg_comparison,
+        user_click_audit=user_click_audit,
+        robustness=robustness,
+        outliers=outliers,
+        btv_vs_alg=btv_vs_alg,
+        funnel_retention=funnel_retention,
+        movers=movers,
+        growth_ratio=growth_ratio,
+        top_findings=top_findings,
     )
