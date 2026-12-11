@@ -604,6 +604,92 @@ class Finding(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class TrafficSummaryRow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    device: str
+    pv_per_day_w1: float
+    pv_per_day_w2: float
+    pv_per_day_full: float
+    pv_wow_pct: Optional[float] = None
+    user_per_day_w1: float
+    user_per_day_w2: float
+    user_per_day_full: float
+    user_wow_pct: Optional[float] = None
+    duration_w1_sec: float
+    duration_w2_sec: float
+    duration_full_sec: float
+    duration_wow_pct: Optional[float] = None
+
+
+class DetailOverviewRow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    device: str
+    view_per_day_w1: float
+    view_per_day_w2: float
+    view_per_day_full: float
+    view_wow_pct: Optional[float] = None
+    click_per_day_w1: float
+    click_per_day_w2: float
+    click_per_day_full: float
+    click_wow_pct: Optional[float] = None
+    ctr_w1_pct: Optional[float] = None
+    ctr_w2_pct: Optional[float] = None
+    ctr_full_pct: Optional[float] = None
+    ctr_wow_pct: Optional[float] = None
+    click_per_site_pv_w1_pct: Optional[float] = None
+    click_per_site_pv_w2_pct: Optional[float] = None
+    click_per_site_pv_full_pct: Optional[float] = None
+
+
+class InternalShareRow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    device: str
+    chart3_group: str
+    total_click_14d: float
+    click_per_day: float
+    click_share_pct: Optional[float] = None
+    cols4_total_click_14d: float
+
+
+class AlgComparisonRow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    device: str
+    group_key: Literal["alg", "non_alg"]
+    group_label: str
+    click_w1: float
+    click_w2: float
+    click_per_day_w1: float
+    click_per_day_w2: float
+    click_wow_pct: Optional[float] = None
+    ctr_w1_pct: Optional[float] = None
+    ctr_w2_pct: Optional[float] = None
+    ctr_wow_pct: Optional[float] = None
+    ctp_w1_pct: Optional[float] = None
+    ctp_w2_pct: Optional[float] = None
+    ctp_wow_pct: Optional[float] = None
+    click_w1_legacy: float
+    click_w2_legacy: float
+    click_wow_pct_legacy: Optional[float] = None
+    ctp_w1_pct_legacy: Optional[float] = None
+    ctp_w2_pct_legacy: Optional[float] = None
+    ctp_wow_pct_legacy: Optional[float] = None
+
+
+class UserClickAuditRow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    device: str
+    web_user_click_total_14d: Optional[float] = None
+    web_user_click_per_day: Optional[float] = None
+    box_user_click_any_rec_total_14d: Optional[float] = None
+    box_user_click_any_rec_per_day: Optional[float] = None
+    daily_records: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class BoxKpiRow(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -633,6 +719,13 @@ class BoxKpiRow(BaseModel):
     contrib_pp: float = 0.0
     efficiency_ratio: Optional[float] = None
     days_present: int = 14
+    click_share_pct: float = 0.0
+    total_view_14d: float = 0.0
+    total_click_14d: float = 0.0
+    click_w1: float = 0.0
+    click_w2: float = 0.0
+    show_in_kpi_table: bool = True
+    is_caution_volume: bool = False
 
 
 class MetricsBundle(BaseModel):
@@ -646,6 +739,11 @@ class MetricsBundle(BaseModel):
     findings: list[Finding] = Field(default_factory=list)
     reconciliation: dict[str, Any] = Field(default_factory=dict)
     applied_overrides: list[dict[str, Any]] = Field(default_factory=list)
+    traffic_summary: list[TrafficSummaryRow] = Field(default_factory=list)
+    detail_overview: list[DetailOverviewRow] = Field(default_factory=list)
+    internal_share: list[InternalShareRow] = Field(default_factory=list)
+    alg_comparison: list[AlgComparisonRow] = Field(default_factory=list)
+    user_click_audit: list[UserClickAuditRow] = Field(default_factory=list)
 
 
 class StructuredClaim(BaseModel):
