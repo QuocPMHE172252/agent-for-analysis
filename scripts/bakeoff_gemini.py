@@ -1,0 +1,148 @@
+"""30-minute Gemini Structured Output bake-off on a real golden facts[] slice."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from report_agent.analytics.engine import run_analytics
+from report_agent.data.local_provider import LocalDataProvider, load_site_config
+from report_agent.llm.client import GeminiClient, LlmClientError, MissingApiKeyError
+from report_agent.schemas import Fact, MetricsBundle, SiteConfig, StructuredSlideDraft
+
+_STATIC_WHITELIST_PATTERNS: tuple[str, ...] = (
+    r"\b\d{1,2}/\d{1,2}(?:/\d{4})?\b",
+    r"\bboxcate\s*1\s*[–\-]\s*13\b",
+    r"\b3\s*banner\s*QC\b",
+    r"\b7\s*ảnh\b",
+    r"\b5\s*tầng\b",
+    r"\bHình\s*[1-5]\b",
+    r"\b100%",
+    r"\b2\s*tuần\b",
+    r"\b14\s*ngày\b",
+)
+
+
+def build_bakeoff_slice(
+    bundle: MetricsBundle,
+    site_config: SiteConfig,
+) -> tuple[str, str, dict[str, Fact]]:
+    """Build a focused Slide 5-6 facts[] slice prompt for Gemini structured output bake-off."""
+    facts_map = {f.fact_id: f for f in bundle.facts}
+    slice_facts = [
+        f
+        for f in bundle.facts
+        if (f.fact_id.startswith("traffic.") or f.fact_id.startswith("detail.")) and f.eligible
+    ]
+    fact_lines = [
+        f"- {f.fact_id} | device={f.device} | period={f.period} | metric={f.metric} | "
+        f"direction={f.direction} | formatted={f.formatted}"
+        for f in slice_facts
+    ]
+
+    system_instruction = (
+        "Bạn là chuyên viên phân tích số liệu cho báo cáo PowerPoint nội bộ. "
+        "CHỈ được trả về JSON hợp lệ theo schema StructuredSlideDraft. "
+        "Mọi số liệu KPI phải tham chiếu bằng fact_id trong claims[]; TUYỆT ĐỐI KHÔNG tự viết chữ số KPI "
+        "trong free_commentary."
+    )
+
+    prompt = (
+        f"Site: {site_config.metadata.site_display_name} ({bundle.period.labels.full_label})\n"
+        f"Baseline state: {json.dumps(bundle.baseline_state, ensure_ascii=False)}\n\n"
+        "Hãy tạo StructuredSlideDraft với slide_id='slide_5_6_bakeoff', section_key='insights_body' "
+        "chọn 3-4 claims[] giải thích tương quan Traffic nền toàn site vs Hiệu quả Detail Page.\n"
+        "Các claim_type hợp lệ: traffic_baseline, detail_vs_baseline, growth_comparison.\n"
+        "Danh sách facts[] hợp lệ (eligible=True):\n"
+        + "\n".join(fact_lines)
+        + "\n\nYêu cầu bắt buộc:\n"
+        "1. Chỉ dùng fact_id có trong danh sách trên.\n"
+        "2. Không chọn fact có period='w2' nếu không cần thiết cho so sánh tổng.\n"
+        "3. free_commentary tối đa 1 câu ngắn diễn giải hành động/ngữ cảnh và KHÔNG chứa bất kỳ chữ số nào."
+    )
+    return system_instruction, prompt, facts_map
+
+
+def evaluate_bakeoff_draft(
+    draft: StructuredSlideDraft,
+    facts_map: dict[str, Fact],
+) -> dict[str, Any]:
+    """Validate fact_id integrity, eligibility, and zero unanchored KPI numbers in free_commentary."""
+    invalid_fact_ids: list[str] = []
+    ineligible_fact_ids: list[str] = []
+
+    for claim in draft.claims:
+        for fid in claim.fact_ids:
+            fact = facts_map.get(fid)
+            if fact is None:
+                invalid_fact_ids.append(fid)
+            elif not fact.eligible:
+                ineligible_fact_ids.append(fid)
+
+    unanchored_numbers: list[str] = []
+    if draft.free_commentary:
+        cleaned = draft.free_commentary
+        for pat in _STATIC_WHITELIST_PATTERNS:
+            cleaned = re.sub(pat, " ", cleaned, flags=re.IGNORECASE)
+        unanchored_numbers = re.findall(r"\d+(?:[.,]\d+)?%?", cleaned)
+
+    passed = (
+        len(draft.claims) > 0
+        and not invalid_fact_ids
+        and not ineligible_fact_ids
+        and not unanchored_numbers
+    )
+    return {
+        "passed": passed,
+        "claim_count": len(draft.claims),
+        "invalid_fact_ids": invalid_fact_ids,
+        "ineligible_fact_ids": ineligible_fact_ids,
+        "unanchored_numbers": unanchored_numbers,
+    }
+
+
+def main() -> int:
+    site_cfg = load_site_config(ROOT / "knowledge" / "sites" / "thanhnien.yaml")
+    dataset = LocalDataProvider(site_cfg, data_dir=ROOT / "data" / "golden").load(latest=True)
+    bundle = run_analytics(dataset, site_cfg)
+    system_instruction, prompt, facts_map = build_bakeoff_slice(bundle, site_cfg)
+
+    try:
+        client = GeminiClient(temperature=0.0)
+    except MissingApiKeyError as exc:
+        print(f"[SKIPPED BAKE-OFF] {exc}")
+        print("Hướng dẫn: copy `.env.example` thành `.env`, điền GEMINI_API_KEY và GEMINI_MODEL rồi chạy lại:")
+        print("  uv run python scripts/bakeoff_gemini.py")
+        return 0
+
+    try:
+        result = client.generate_structured(
+            prompt,
+            StructuredSlideDraft,
+            system_instruction=system_instruction,
+            temperature=0.0,
+        )
+    except LlmClientError as exc:
+        print(f"[BAKE-OFF ERROR] {exc}", file=sys.stderr)
+        return 1
+
+    evaluation = evaluate_bakeoff_draft(result.parsed, facts_map)
+    print(f"model_id: {result.trace.model_id}")
+    print(f"temperature: {result.trace.temperature}")
+    print(f"latency_ms: {result.trace.latency_ms:.1f}")
+    print("StructuredSlideDraft JSON:")
+    print(result.parsed.model_dump_json(indent=2))
+    print("Evaluation:", json.dumps(evaluation, ensure_ascii=False, indent=2))
+    return 0 if evaluation["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
