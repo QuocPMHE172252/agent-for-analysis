@@ -1,0 +1,198 @@
+"""End-to-end pipeline orchestrator connecting Data Gate, Analytics, Charts, Narrative/QA, Audit & Slides."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+from typing import Any, Callable, Literal, Optional, Sequence, Union
+
+from report_agent.agents.analyst import NarrativeAnalyst, NarrativeGenerationResult
+from report_agent.analytics.engine import run_analytics
+from report_agent.charts.generator import ChartGenerationResult, generate_all_charts
+from report_agent.data.base import LoadedDataset
+from report_agent.data.local_provider import LocalDataProvider, load_site_config, load_slide_spec
+from report_agent.llm.client import GeminiClient
+from report_agent.render.audit_exporter import AuditExportResult, export_audit_bundle
+from report_agent.render.claim_renderer import load_period_notes
+from report_agent.schemas import DeckSpec, MetricsBundle, SiteConfig
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+
+
+@dataclass
+class PipelineOptions:
+    """Configuration flags for a single pipeline execution."""
+
+    site_id: str = "thanhnien"
+    data_dir: Optional[Union[str, Path]] = None
+    web_files: Optional[Sequence[Union[str, Path]]] = None
+    box_files: Optional[Sequence[Union[str, Path]]] = None
+    date_from: Optional[Union[str, date]] = None
+    date_to: Optional[Union[str, date]] = None
+    latest: bool = False
+    charts_only: bool = False
+    no_llm: bool = False
+    skip_slides: bool = False
+    verify_strict: bool = False
+    legacy_notebook_compat: bool = False
+    dataset_tag: Literal["REAL", "SYNTHETIC"] = "REAL"
+    out_dir: Union[str, Path] = "out"
+    period_notes_path: Optional[Union[str, Path]] = None
+    knowledge_dir: Optional[Union[str, Path]] = None
+
+
+@dataclass
+class PipelineResult:
+    """Artifacts and structured state returned by run_pipeline."""
+
+    run_dir: Path
+    dataset: LoadedDataset
+    bundle: MetricsBundle
+    site_config: SiteConfig
+    deck_spec: DeckSpec
+    charts_result: ChartGenerationResult
+    narrative_result: Optional[NarrativeGenerationResult] = None
+    audit_result: Optional[AuditExportResult] = None
+    pptx_path: Optional[Path] = None
+    legacy_compat_rows: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _build_legacy_compat_rows(bundle: MetricsBundle) -> list[dict[str, Any]]:
+    """Build 1:1 notebook-compatible Exit/Depth (.mean()) & legacy ALG comparison rows for audit/rehearsal."""
+    rows: list[dict[str, Any]] = []
+    for r in bundle.kpi_rows:
+        rows.append(
+            {
+                "device": r.device,
+                "box_id": r.box_id,
+                "display_name": r.display_name,
+                "exit_view_pct_weighted": r.exit_view_pct,
+                "exit_view_pct_legacy": r.exit_view_pct_legacy,
+                "click_depth_weighted": r.click_depth,
+                "click_depth_legacy": r.click_depth_legacy,
+            }
+        )
+    return rows
+
+
+def run_pipeline(
+    options: PipelineOptions,
+    *,
+    llm_client: Optional[GeminiClient] = None,
+    slide_builder_hook: Optional[Callable[..., Path]] = None,
+) -> PipelineResult:
+    """Execute the complete reporting pipeline up to enabled output stages."""
+    knowledge_dir = Path(options.knowledge_dir) if options.knowledge_dir else (ROOT_DIR / "knowledge")
+    site_yaml = knowledge_dir / "sites" / f"{options.site_id}.yaml"
+    slide_spec_yaml = knowledge_dir / "slide_spec.yaml"
+    metric_dict_yaml = knowledge_dir / "metric_dictionary.yaml"
+
+    site_config = load_site_config(site_yaml)
+    deck_spec = load_slide_spec(slide_spec_yaml)
+
+    notes_path = (
+        Path(options.period_notes_path)
+        if options.period_notes_path is not None
+        else (ROOT_DIR / "context" / "period_notes.md")
+    )
+    period_notes = load_period_notes(notes_path)
+
+    if options.web_files or options.box_files:
+        if not (options.web_files and options.box_files):
+            raise ValueError("Khi truyền file trực tiếp cần truyền đủ cả web_files và box_files.")
+        provider = LocalDataProvider(site_config, web_files=options.web_files, box_files=options.box_files)
+    else:
+        data_dir = Path(options.data_dir) if options.data_dir else (ROOT_DIR / "data" / "golden")
+        provider = LocalDataProvider(site_config, data_dir=data_dir)
+
+    dataset = provider.load(
+        date_from=options.date_from,
+        date_to=options.date_to,
+        latest=options.latest,
+        verify_strict=options.verify_strict,
+    )
+    bundle = run_analytics(dataset, site_config)
+
+    out_base = Path(options.out_dir)
+    if not out_base.is_absolute():
+        out_base = ROOT_DIR / out_base
+    run_dir = out_base / f"{options.site_id}_{dataset.period.labels.slug}"
+    charts_dir = run_dir / "charts"
+    charts_result = generate_all_charts(dataset, bundle, site_config, charts_dir)
+
+    legacy_compat_rows = _build_legacy_compat_rows(bundle) if options.legacy_notebook_compat else []
+
+    if options.charts_only:
+        return PipelineResult(
+            run_dir=run_dir,
+            dataset=dataset,
+            bundle=bundle,
+            site_config=site_config,
+            deck_spec=deck_spec,
+            charts_result=charts_result,
+            legacy_compat_rows=legacy_compat_rows,
+        )
+
+    # Narrative stage (Gemini + QA retry<=2 + Fallback, or direct Fallback with --no-llm)
+    active_llm: Optional[GeminiClient] = None
+    if not options.no_llm:
+        active_llm = llm_client if llm_client is not None else GeminiClient(temperature=0.0)
+
+    audit_dir = run_dir / "audit"
+    manifest_summary = {
+        "quality_warning_count": len([i for i in dataset.quality_report.issues if i.severity == "WARN"]),
+        "audit_dir": str(audit_dir),
+    }
+
+    analyst = NarrativeAnalyst(llm_client=active_llm, max_retries=2)
+    narrative_result = analyst.generate_deck(
+        bundle,
+        site_config,
+        deck_spec,
+        use_llm=(not options.no_llm),
+        period_notes=period_notes,
+        manifest_summary=manifest_summary,
+    )
+
+    audit_result = export_audit_bundle(
+        dataset=dataset,
+        bundle=bundle,
+        site_config=site_config,
+        audit_dir=audit_dir,
+        narrative_source=narrative_result.narrative_source,  # type: ignore[arg-type]
+        model_id=narrative_result.model_id,
+        llm_traces=narrative_result.llm_traces,
+        dataset_tag=options.dataset_tag,
+        config_paths={
+            "site_yaml": site_yaml,
+            "slide_spec_yaml": slide_spec_yaml,
+            "metric_dictionary_yaml": metric_dict_yaml,
+        },
+    )
+
+    pptx_path: Optional[Path] = None
+    if not options.skip_slides and slide_builder_hook is not None:
+        pptx_path = slide_builder_hook(
+            dataset=dataset,
+            bundle=bundle,
+            site_config=site_config,
+            deck_spec=deck_spec,
+            charts_result=charts_result,
+            narrative_result=narrative_result,
+            audit_result=audit_result,
+            output_path=run_dir / "report.pptx",
+        )
+
+    return PipelineResult(
+        run_dir=run_dir,
+        dataset=dataset,
+        bundle=bundle,
+        site_config=site_config,
+        deck_spec=deck_spec,
+        charts_result=charts_result,
+        narrative_result=narrative_result,
+        audit_result=audit_result,
+        pptx_path=pptx_path,
+        legacy_compat_rows=legacy_compat_rows,
+    )
