@@ -15,6 +15,8 @@ from report_agent.data.local_provider import LocalDataProvider, load_site_config
 from report_agent.llm.client import GeminiClient
 from report_agent.render.audit_exporter import AuditExportResult, export_audit_bundle
 from report_agent.render.claim_renderer import load_period_notes
+from report_agent.render.slide_builder import build_presentation
+from report_agent.render.template_generator import ensure_template
 from report_agent.schemas import DeckSpec, MetricsBundle, SiteConfig
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
@@ -40,6 +42,7 @@ class PipelineOptions:
     out_dir: Union[str, Path] = "out"
     period_notes_path: Optional[Union[str, Path]] = None
     knowledge_dir: Optional[Union[str, Path]] = None
+    template_path: Optional[Union[str, Path]] = None
 
 
 @dataclass
@@ -172,17 +175,40 @@ def run_pipeline(
     )
 
     pptx_path: Optional[Path] = None
-    if not options.skip_slides and slide_builder_hook is not None:
-        pptx_path = slide_builder_hook(
-            dataset=dataset,
-            bundle=bundle,
-            site_config=site_config,
-            deck_spec=deck_spec,
-            charts_result=charts_result,
-            narrative_result=narrative_result,
-            audit_result=audit_result,
-            output_path=run_dir / "report.pptx",
-        )
+    if not options.skip_slides:
+        if slide_builder_hook is not None:
+            pptx_path = slide_builder_hook(
+                dataset=dataset,
+                bundle=bundle,
+                site_config=site_config,
+                deck_spec=deck_spec,
+                charts_result=charts_result,
+                narrative_result=narrative_result,
+                audit_result=audit_result,
+                output_path=run_dir / "report.pptx",
+            )
+        else:
+            tpl_path = (
+                Path(options.template_path)
+                if options.template_path is not None
+                else (ROOT_DIR / "templates" / "template.pptx")
+            )
+            ensure_template(
+                deck_spec=deck_spec,
+                slide_spec_path=slide_spec_yaml,
+                output_path=tpl_path,
+            )
+            pptx_path = build_presentation(
+                dataset=dataset,
+                bundle=bundle,
+                site_config=site_config,
+                deck_spec=deck_spec,
+                charts_result=charts_result,
+                narrative_result=narrative_result,
+                audit_result=audit_result,
+                template_path=tpl_path,
+                output_path=run_dir / "report.pptx",
+            )
 
     return PipelineResult(
         run_dir=run_dir,

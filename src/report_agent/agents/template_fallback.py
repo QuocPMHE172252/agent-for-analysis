@@ -484,13 +484,21 @@ def build_fallback_section(
         elif "outlier.none" in fmap:
             claims.append(StructuredClaim(claim_type="outlier_note", fact_ids=["outlier.none"]))
 
-        # Add strongest robust Mobile mover or ALG comparison
-        mob_neg = bundle.movers["mob"].negative_movers
-        robust_neg = next((e for e in mob_neg if e.robust), None)
-        if robust_neg is not None:
-            claims.append(_mover_claim_for_box("mob", robust_neg.box_id, bundle))
-        else:
+        # Add strongest robust Mobile mover (excluding foryou1) or empty-group fallback
+        mob_movers = bundle.movers["mob"]
+        robust_cand = next(
+            (e for e in mob_movers.negative_movers if e.robust and e.box_id != "foryou1"),
+            None,
+        ) or next(
+            (e for e in mob_movers.positive_movers if e.robust and e.box_id != "foryou1"),
+            None,
+        )
+        if robust_cand is not None:
+            claims.append(_mover_claim_for_box("mob", robust_cand.box_id, bundle))
+        elif "movers.mob.negative.empty" in fmap:
             claims.append(StructuredClaim(claim_type="empty_group", fact_ids=["movers.mob.negative.empty"]))
+        elif "movers.mob.positive.empty" in fmap:
+            claims.append(StructuredClaim(claim_type="empty_group", fact_ids=["movers.mob.positive.empty"]))
 
         claims.append(
             StructuredClaim(
