@@ -8,6 +8,7 @@ from report_agent.render.claim_renderer import (
     load_period_notes,
     render_slide_draft,
 )
+from report_agent.render.docx_builder import build_docx_report
 from report_agent.render.slide_builder import (
     build_presentation,
     estimate_row_lines,
@@ -21,6 +22,7 @@ __all__ = [
     "DEFAULT_EMPTY_PERIOD_NOTES",
     "RenderedDraft",
     "SUPPORTED_CLAIM_TYPES",
+    "build_docx_report",
     "build_presentation",
     "ensure_template",
     "estimate_row_lines",

@@ -15,6 +15,7 @@ from report_agent.data.local_provider import LocalDataProvider, load_site_config
 from report_agent.llm.client import GeminiClient
 from report_agent.render.audit_exporter import AuditExportResult, export_audit_bundle
 from report_agent.render.claim_renderer import load_period_notes
+from report_agent.render.docx_builder import build_docx_report
 from report_agent.render.slide_builder import build_presentation
 from report_agent.render.template_generator import ensure_template
 from report_agent.schemas import DeckSpec, MetricsBundle, SiteConfig
@@ -36,6 +37,7 @@ class PipelineOptions:
     charts_only: bool = False
     no_llm: bool = False
     skip_slides: bool = False
+    output_format: Literal["both", "docx", "pptx"] = "both"
     verify_strict: bool = False
     legacy_notebook_compat: bool = False
     dataset_tag: Literal["REAL", "SYNTHETIC"] = "REAL"
@@ -58,6 +60,7 @@ class PipelineResult:
     narrative_result: Optional[NarrativeGenerationResult] = None
     audit_result: Optional[AuditExportResult] = None
     pptx_path: Optional[Path] = None
+    docx_path: Optional[Path] = None
     legacy_compat_rows: list[dict[str, Any]] = field(default_factory=list)
     legacy_alg_rows: list[dict[str, Any]] = field(default_factory=list)
 
@@ -103,6 +106,7 @@ def run_pipeline(
     *,
     llm_client: Optional[GeminiClient] = None,
     slide_builder_hook: Optional[Callable[..., Path]] = None,
+    docx_builder_hook: Optional[Callable[..., Path]] = None,
 ) -> PipelineResult:
     """Execute the complete reporting pipeline up to enabled output stages."""
     knowledge_dir = Path(options.knowledge_dir) if options.knowledge_dir else (ROOT_DIR / "knowledge")
@@ -196,40 +200,66 @@ def run_pipeline(
     )
 
     pptx_path: Optional[Path] = None
+    docx_path: Optional[Path] = None
     if not options.skip_slides:
-        if slide_builder_hook is not None:
-            pptx_path = slide_builder_hook(
-                dataset=dataset,
-                bundle=bundle,
-                site_config=site_config,
-                deck_spec=deck_spec,
-                charts_result=charts_result,
-                narrative_result=narrative_result,
-                audit_result=audit_result,
-                output_path=run_dir / "report.pptx",
-            )
-        else:
-            tpl_path = (
-                Path(options.template_path)
-                if options.template_path is not None
-                else (ROOT_DIR / "templates" / "template.pptx")
-            )
-            ensure_template(
-                deck_spec=deck_spec,
-                slide_spec_path=slide_spec_yaml,
-                output_path=tpl_path,
-            )
-            pptx_path = build_presentation(
-                dataset=dataset,
-                bundle=bundle,
-                site_config=site_config,
-                deck_spec=deck_spec,
-                charts_result=charts_result,
-                narrative_result=narrative_result,
-                audit_result=audit_result,
-                template_path=tpl_path,
-                output_path=run_dir / "report.pptx",
-            )
+        if options.output_format in {"both", "pptx"}:
+            if slide_builder_hook is not None:
+                pptx_path = slide_builder_hook(
+                    dataset=dataset,
+                    bundle=bundle,
+                    site_config=site_config,
+                    deck_spec=deck_spec,
+                    charts_result=charts_result,
+                    narrative_result=narrative_result,
+                    audit_result=audit_result,
+                    output_path=run_dir / "report.pptx",
+                )
+            else:
+                tpl_path = (
+                    Path(options.template_path)
+                    if options.template_path is not None
+                    else (ROOT_DIR / "templates" / "template.pptx")
+                )
+                ensure_template(
+                    deck_spec=deck_spec,
+                    slide_spec_path=slide_spec_yaml,
+                    output_path=tpl_path,
+                )
+                pptx_path = build_presentation(
+                    dataset=dataset,
+                    bundle=bundle,
+                    site_config=site_config,
+                    deck_spec=deck_spec,
+                    charts_result=charts_result,
+                    narrative_result=narrative_result,
+                    audit_result=audit_result,
+                    template_path=tpl_path,
+                    output_path=run_dir / "report.pptx",
+                )
+
+        if options.output_format in {"both", "docx"}:
+            if docx_builder_hook is not None:
+                docx_path = docx_builder_hook(
+                    dataset=dataset,
+                    bundle=bundle,
+                    site_config=site_config,
+                    deck_spec=deck_spec,
+                    charts_result=charts_result,
+                    narrative_result=narrative_result,
+                    audit_result=audit_result,
+                    output_path=run_dir / "report.docx",
+                )
+            else:
+                docx_path = build_docx_report(
+                    dataset=dataset,
+                    bundle=bundle,
+                    site_config=site_config,
+                    deck_spec=deck_spec,
+                    charts_result=charts_result,
+                    narrative_result=narrative_result,
+                    audit_result=audit_result,
+                    output_path=run_dir / "report.docx",
+                )
 
     return PipelineResult(
         run_dir=run_dir,
@@ -241,6 +271,7 @@ def run_pipeline(
         narrative_result=narrative_result,
         audit_result=audit_result,
         pptx_path=pptx_path,
+        docx_path=docx_path,
         legacy_compat_rows=legacy_compat_rows,
         legacy_alg_rows=legacy_alg_rows,
     )

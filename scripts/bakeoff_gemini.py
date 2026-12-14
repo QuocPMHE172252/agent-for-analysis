@@ -16,6 +16,7 @@ if str(SRC_DIR) not in sys.path:
 from report_agent.analytics.engine import run_analytics
 from report_agent.data.local_provider import LocalDataProvider, load_site_config
 from report_agent.llm.client import GeminiClient, LlmClientError, MissingApiKeyError
+from report_agent.render.claim_renderer import SUPPORTED_CLAIM_TYPES
 from report_agent.schemas import Fact, MetricsBundle, SiteConfig, StructuredSlideDraft
 
 _STATIC_WHITELIST_PATTERNS: tuple[str, ...] = (
@@ -60,7 +61,7 @@ def build_bakeoff_slice(
         f"Baseline state: {json.dumps(bundle.baseline_state, ensure_ascii=False)}\n\n"
         "Hãy tạo StructuredSlideDraft với slide_id='slide_5_6_bakeoff', section_key='insights_body' "
         "chọn 3-4 claims[] giải thích tương quan Traffic nền toàn site vs Hiệu quả Detail Page.\n"
-        "Các claim_type hợp lệ: traffic_baseline, detail_vs_baseline, growth_comparison.\n"
+        "Các claim_type hợp lệ: traffic_baseline, detail_vs_baseline.\n"
         "Danh sách facts[] hợp lệ (eligible=True):\n"
         + "\n".join(fact_lines)
         + "\n\nYêu cầu bắt buộc:\n"
@@ -76,10 +77,13 @@ def evaluate_bakeoff_draft(
     facts_map: dict[str, Fact],
 ) -> dict[str, Any]:
     """Validate fact_id integrity, eligibility, and zero unanchored KPI numbers in free_commentary."""
+    invalid_claim_types: list[str] = []
     invalid_fact_ids: list[str] = []
     ineligible_fact_ids: list[str] = []
 
     for claim in draft.claims:
+        if claim.claim_type not in SUPPORTED_CLAIM_TYPES or claim.claim_type == "static_note":
+            invalid_claim_types.append(claim.claim_type)
         for fid in claim.fact_ids:
             fact = facts_map.get(fid)
             if fact is None:
@@ -96,6 +100,7 @@ def evaluate_bakeoff_draft(
 
     passed = (
         len(draft.claims) > 0
+        and not invalid_claim_types
         and not invalid_fact_ids
         and not ineligible_fact_ids
         and not unanchored_numbers
@@ -103,6 +108,7 @@ def evaluate_bakeoff_draft(
     return {
         "passed": passed,
         "claim_count": len(draft.claims),
+        "invalid_claim_types": invalid_claim_types,
         "invalid_fact_ids": invalid_fact_ids,
         "ineligible_fact_ids": ineligible_fact_ids,
         "unanchored_numbers": unanchored_numbers,

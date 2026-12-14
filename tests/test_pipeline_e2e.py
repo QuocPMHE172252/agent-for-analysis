@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 import pytest
+from docx import Document
 from pptx import Presentation
 
 import cli
@@ -36,6 +37,17 @@ def _all_pptx_text(pptx_path: Path) -> str:
     return "\n".join(parts)
 
 
+def _all_docx_text(docx_path: Path) -> str:
+    doc = Document(str(docx_path))
+    parts: list[str] = [p.text for p in doc.paragraphs if p.text]
+    for tbl in doc.tables:
+        for row in tbl.rows:
+            for cell in row.cells:
+                if cell.text:
+                    parts.append(cell.text)
+    return "\n".join(parts)
+
+
 def test_e2e_cli_golden_no_llm_and_mock_gemini(tmp_path, monkeypatch):
     # 1. Golden --no-llm --verify-strict
     out_fb = tmp_path / "out_fallback"
@@ -54,9 +66,13 @@ def test_e2e_cli_golden_no_llm_and_mock_gemini(tmp_path, monkeypatch):
 
     run_dir_fb = out_fb / "thanhnien_20261102_20261115"
     pptx_fb = run_dir_fb / "report.pptx"
+    docx_fb = run_dir_fb / "report.docx"
     assert pptx_fb.exists()
+    assert docx_fb.exists()
     prs_fb = Presentation(str(pptx_fb))
     assert len(prs_fb.slides) == 14
+    doc_fb = Document(str(docx_fb))
+    assert len(doc_fb.inline_shapes) == 5
 
     for fig in (
         "fig1_traffic.png",
@@ -189,6 +205,7 @@ def test_e2e_cli_golden_no_llm_and_mock_gemini(tmp_path, monkeypatch):
 
     run_dir_llm = out_llm / "thanhnien_20261102_20261115"
     assert (run_dir_llm / "report.pptx").exists()
+    assert (run_dir_llm / "report.docx").exists()
     assert (run_dir_llm / "audit" / "llm_trace.json").exists()
     llm_traces = json.loads((run_dir_llm / "audit" / "llm_trace.json").read_text(encoding="utf-8"))
     assert len(llm_traces) == len(LLM_TARGET_SECTIONS)
@@ -197,6 +214,7 @@ def test_e2e_cli_golden_no_llm_and_mock_gemini(tmp_path, monkeypatch):
     assert manifest_llm["narrative_source"] == "gemini"
     assert manifest_llm["model_id"] == "gemini-2.5-flash-mock"
     assert "gemini-2.5-flash-mock" in _all_pptx_text(run_dir_llm / "report.pptx")
+    assert "gemini-2.5-flash-mock" in _all_docx_text(run_dir_llm / "report.docx")
 
 
 def test_e2e_cli_synthetic_swapped_w1_w2_shifted_14_days(tmp_path):
@@ -239,9 +257,13 @@ def test_e2e_cli_synthetic_swapped_w1_w2_shifted_14_days(tmp_path):
 
     run_dir = out_synth / "thanhnien_20261116_20261129"
     pptx_path = run_dir / "report.pptx"
+    docx_path = run_dir / "report.docx"
     assert pptx_path.exists()
+    assert docx_path.exists()
     prs = Presentation(str(pptx_path))
     assert len(prs.slides) == 14
+    doc_synth = Document(str(docx_path))
+    assert len(doc_synth.inline_shapes) == 5
 
     for fig in (
         "fig1_traffic.png",
@@ -262,6 +284,11 @@ def test_e2e_cli_synthetic_swapped_w1_w2_shifted_14_days(tmp_path):
     assert "16/11 – 29/11/2026" in full_txt
     assert "SYNTHETIC" in full_txt
     assert "{{" not in full_txt and "}}" not in full_txt and "TODO" not in full_txt
+
+    full_docx_txt = _all_docx_text(docx_path)
+    assert "16/11 – 29/11/2026" in full_docx_txt
+    assert "SYNTHETIC" in full_docx_txt
+    assert "{{" not in full_docx_txt and "}}" not in full_docx_txt and "TODO" not in full_docx_txt
 
 
 def test_e2e_cli_error_paths(tmp_path, capsys, monkeypatch):
@@ -357,3 +384,39 @@ def test_e2e_cli_legacy_notebook_compat_prints_exit_depth_and_alg(tmp_path, caps
     assert "Đối soát Legacy Notebook (Nhóm ALG/Phi-thuật toán _per cũ vs Định nghĩa sạch):" in out_txt
     assert "-5.10% vs -5.03%" in out_txt
     assert "+5.39% vs +5.42%" in out_txt
+
+
+def test_e2e_cli_format_flags_docx_and_pptx_only(tmp_path):
+    # 1. --format docx: only report.docx created
+    out_docx = tmp_path / "out_docx"
+    c_docx = cli.main(
+        ["--site", "thanhnien", "--latest", "--no-llm", "--format", "docx", "--out-dir", str(out_docx)]
+    )
+    assert c_docx == 0
+    dir_docx = out_docx / "thanhnien_20261102_20261115"
+    assert (dir_docx / "report.docx").exists()
+    assert not (dir_docx / "report.pptx").exists()
+    assert len(Document(str(dir_docx / "report.docx")).inline_shapes) == 5
+
+    # 2. --format pptx: only report.pptx created
+    out_pptx = tmp_path / "out_pptx"
+    c_pptx = cli.main(
+        ["--site", "thanhnien", "--latest", "--no-llm", "--format", "pptx", "--out-dir", str(out_pptx)]
+    )
+    assert c_pptx == 0
+    dir_pptx = out_pptx / "thanhnien_20261102_20261115"
+    assert (dir_pptx / "report.pptx").exists()
+    assert not (dir_pptx / "report.docx").exists()
+    assert len(Presentation(str(dir_pptx / "report.pptx")).slides) == 14
+
+    # 3. --skip-doc: neither report.docx nor report.pptx created, charts & audit intact
+    out_skip = tmp_path / "out_skip"
+    c_skip = cli.main(
+        ["--site", "thanhnien", "--latest", "--no-llm", "--skip-doc", "--out-dir", str(out_skip)]
+    )
+    assert c_skip == 0
+    dir_skip = out_skip / "thanhnien_20261102_20261115"
+    assert not (dir_skip / "report.docx").exists()
+    assert not (dir_skip / "report.pptx").exists()
+    assert (dir_skip / "charts" / "fig1_traffic.png").exists()
+    assert (dir_skip / "audit" / "run_manifest.json").exists()
