@@ -259,7 +259,12 @@ def slice_context_for_section(
         f"Quy tắc bullet bắt buộc: tổng số bullet = len(claims) + (1 nếu free_commentary khác null) <= {tb_spec.max_bullets}; "
         "ưu tiên để free_commentary=null và MỌI claim bắt buộc có ít nhất 1 fact_id hợp lệ.\n"
     )
-    if tb_spec.max_chars <= 350:
+    if section_key in {"rec_priority_1", "rec_priority_2"}:
+        bullet_rule += (
+            f"Khung đề xuất ưu tiên (max_chars={tb_spec.max_chars}): CHỈ chọn đúng 1 claim "
+            "lever_action và bắt buộc để free_commentary=null để không vượt ngân sách ký tự.\n"
+        )
+    elif tb_spec.max_chars <= 350:
         bullet_rule += (
             f"Khung hẹp (max_chars={tb_spec.max_chars}): chỉ chọn tối đa 2 claims và bắt buộc để "
             "free_commentary=null để tránh vượt ngân sách ký tự.\n"

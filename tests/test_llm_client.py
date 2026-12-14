@@ -374,6 +374,12 @@ def test_slice_context_prompt_guards_bullet_budget_and_lever_action(golden_bundl
     assert "tối đa 2 claims" in prompt_weak
     assert "free_commentary=null" in prompt_weak
 
+    _, prompt_rec1 = slice_context_for_section(
+        "executive_summary", "rec_priority_1", golden_bundle, site_cfg, deck_spec
+    )
+    assert "CHỈ chọn đúng 1 claim lever_action" in prompt_rec1
+    assert "free_commentary=null" in prompt_rec1
+
     _, prompt_div = slice_context_for_section(
         "pc_mob_divergence", "insights_body", golden_bundle, site_cfg, deck_spec
     )
