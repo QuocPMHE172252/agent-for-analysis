@@ -252,8 +252,18 @@ def slice_context_for_section(
         else ("lever_action" if section_key in {"rec_priority_1", "rec_priority_2"} else
               "traffic_baseline, detail_vs_baseline, internal_share, mover_contrib, "
               "mover_single_day_dominated, btv_vs_alg_matched, btv_vs_alg_unmatched, "
-              "pc_funnel_drop, waste_view, empty_group, outlier_note, lever_action")
+              "pc_funnel_drop, waste_view, empty_group, outlier_note")
     )
+
+    bullet_rule = (
+        f"Quy tắc bullet bắt buộc: tổng số bullet = len(claims) + (1 nếu free_commentary khác null) <= {tb_spec.max_bullets}; "
+        "ưu tiên để free_commentary=null và MỌI claim bắt buộc có ít nhất 1 fact_id hợp lệ.\n"
+    )
+    if tb_spec.max_chars <= 350:
+        bullet_rule += (
+            f"Khung hẹp (max_chars={tb_spec.max_chars}): chỉ chọn tối đa 2 claims và bắt buộc để "
+            "free_commentary=null để tránh vượt ngân sách ký tự.\n"
+        )
 
     prompt = (
         f"Target: slide_id={slide_id!r}, section_key={section_key!r}\n"
@@ -263,6 +273,7 @@ def slice_context_for_section(
         f"Ngân sách hiển thị: tối đa {tb_spec.max_bullets} bullets, "
         f"tổng ký tự sau render <= {tb_spec.max_chars} "
         f"(đã tính sẵn hệ số bảo thủ tiếng Việt {deck_spec.budget_formula.vi_diacritic_factor}x).\n"
+        f"{bullet_rule}"
         f"claim_type phù hợp: {allowed_claims_note}.\n\n"
         f"Facts hợp lệ (eligible=True):\n" + "\n".join(fact_lines) + "\n\n"
         f"Findings liên quan:\n" + ("\n".join(finding_lines) if finding_lines else "(không có)") + "\n\n"

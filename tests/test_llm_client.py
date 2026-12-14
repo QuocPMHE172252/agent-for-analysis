@@ -10,7 +10,7 @@ import pytest
 from google.genai import errors as genai_errors
 
 import cli
-from report_agent.agents.analyst import LLM_TARGET_SECTIONS, NarrativeAnalyst
+from report_agent.agents.analyst import LLM_TARGET_SECTIONS, NarrativeAnalyst, slice_context_for_section
 from report_agent.analytics.engine import run_analytics
 from report_agent.data.local_provider import LocalDataProvider, load_site_config, load_slide_spec
 from report_agent.llm import (
@@ -90,7 +90,9 @@ def test_gemini_client_configures_http_retry_base_url_and_vertexai(monkeypatch):
     assert v_call["location"] == "asia-southeast1"
 
 
-def test_thinking_config_and_markdown_fence_json_stripping():
+def test_thinking_config_and_markdown_fence_json_stripping(monkeypatch):
+    monkeypatch.delenv("GEMINI_THINKING_BUDGET", raising=False)
+    monkeypatch.delenv("GEMINI_MAX_OUTPUT_TOKENS", raising=False)
     seen_configs: list = []
     valid_draft = StructuredSlideDraft(
         slide_id="site_traffic_overview",
@@ -244,6 +246,7 @@ def test_analyst_parse_error_retries_and_pacing(golden_bundle, site_cfg, deck_sp
 
 
 def test_partial_fallback_manifest_tokens_and_cli_check_api(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("cli.load_dotenv", lambda **kw: False)
     # Partial LLM run: only 1/12 sections succeeds, rest fail with 429; manifest & CLI report honestly
     good_s5 = StructuredSlideDraft(
         slide_id="site_traffic_overview",
@@ -361,3 +364,19 @@ def test_partial_fallback_manifest_tokens_and_cli_check_api(tmp_path, monkeypatc
     )
     err_run = cli.main(["--site", "thanhnien", "--latest", "--skip-doc", "--out-dir", str(tmp_path / "auth_fail")])
     assert err_run == 1
+
+
+def test_slice_context_prompt_guards_bullet_budget_and_lever_action(golden_bundle, site_cfg, deck_spec):
+    _, prompt_weak = slice_context_for_section(
+        "executive_summary", "tier_weak", golden_bundle, site_cfg, deck_spec
+    )
+    assert "Khung hẹp (max_chars=300)" in prompt_weak
+    assert "tối đa 2 claims" in prompt_weak
+    assert "free_commentary=null" in prompt_weak
+
+    _, prompt_div = slice_context_for_section(
+        "pc_mob_divergence", "insights_body", golden_bundle, site_cfg, deck_spec
+    )
+    assert "len(claims) + (1 nếu free_commentary khác null)" in prompt_div
+    claim_line = next(line for line in prompt_div.splitlines() if line.startswith("claim_type phù hợp:"))
+    assert "lever_action" not in claim_line

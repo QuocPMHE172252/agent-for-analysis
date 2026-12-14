@@ -549,7 +549,9 @@ def test_audit_exporter_orchestrator_and_cli_no_llm_skip_slides(
     assert (run_dir / "charts" / "fig5_divergence.png").exists()
 
     # Missing GEMINI_API_KEY without --no-llm must exit != 0 cleanly
+    monkeypatch.setattr("cli.load_dotenv", lambda **kw: False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_USE_VERTEXAI", raising=False)
     monkeypatch.setattr("report_agent.orchestrator.GeminiClient", lambda **kw: GeminiClient(load_env=False, **kw))
     err_code = cli.main(
         ["--site", "thanhnien", "--latest", "--skip-slides", "--out-dir", str(tmp_path / "err_out")]

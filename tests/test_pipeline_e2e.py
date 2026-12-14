@@ -349,7 +349,9 @@ def test_e2e_cli_error_paths(tmp_path, capsys, monkeypatch):
     assert "Thứ 2" in err3
 
     # 4. Missing GEMINI_API_KEY without --no-llm
+    monkeypatch.setattr("cli.load_dotenv", lambda **kw: False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_USE_VERTEXAI", raising=False)
     monkeypatch.setattr("report_agent.orchestrator.GeminiClient", lambda **kw: GeminiClient(load_env=False, **kw))
     c4 = cli.main(
         [
