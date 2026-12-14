@@ -1,12 +1,20 @@
-﻿# Python & uv
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Virtual environments & caches
 .venv/
+venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
-*.egg-info/
-dist/
-build/
+.mypy_cache/
+.ruff_cache/
 
-# Secrets & outputs
-.env
+# Generated report outputs
 out/
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db

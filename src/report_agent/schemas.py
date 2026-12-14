@@ -916,3 +916,7 @@ class RunManifest(BaseModel):
     nm_fact_count: int = 0
     quality_warnings: list[QualityIssue] = Field(default_factory=list)
     audit_dir: str
+    llm_sections_succeeded: int = 0
+    llm_sections_total: int = 0
+    fallback_sections: list[str] = Field(default_factory=list)
+    token_usage: dict[str, int] = Field(default_factory=dict)

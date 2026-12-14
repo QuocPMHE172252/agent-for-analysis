@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional, Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = ROOT / "src"
@@ -115,18 +116,31 @@ def evaluate_bakeoff_draft(
     }
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Gemini Structured Output bake-off on golden slice.")
+    parser.add_argument("--model", default=None, help="Ghi đè GEMINI_MODEL cho lần bake-off này.")
+    parser.add_argument("--thinking-budget", type=int, default=None, help="Ghi đè GEMINI_THINKING_BUDGET.")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
     site_cfg = load_site_config(ROOT / "knowledge" / "sites" / "thanhnien.yaml")
     dataset = LocalDataProvider(site_cfg, data_dir=ROOT / "data" / "golden").load(latest=True)
     bundle = run_analytics(dataset, site_cfg)
     system_instruction, prompt, facts_map = build_bakeoff_slice(bundle, site_cfg)
 
     try:
-        client = GeminiClient(temperature=0.0)
+        llm_kwargs: dict[str, Any] = {"temperature": 0.0}
+        if args.model is not None:
+            llm_kwargs["model_id"] = args.model
+        if args.thinking_budget is not None:
+            llm_kwargs["thinking_budget"] = args.thinking_budget
+        client = GeminiClient(**llm_kwargs)
     except MissingApiKeyError as exc:
         print(f"[SKIPPED BAKE-OFF] {exc}")
         print("Hướng dẫn: copy `.env.example` thành `.env`, điền GEMINI_API_KEY và GEMINI_MODEL rồi chạy lại:")
-        print("  uv run python scripts/bakeoff_gemini.py")
+        print("  .\\.venv\\Scripts\\python.exe scripts/bakeoff_gemini.py")
         return 0
 
     try:
@@ -144,6 +158,15 @@ def main() -> int:
     print(f"model_id: {result.trace.model_id}")
     print(f"temperature: {result.trace.temperature}")
     print(f"latency_ms: {result.trace.latency_ms:.1f}")
+    print(f"finish_reason: {result.trace.finish_reason or 'n/a'}")
+    if result.trace.total_tokens is not None:
+        print(
+            "token_usage: "
+            f"prompt={result.trace.prompt_tokens}, "
+            f"output={result.trace.output_tokens}, "
+            f"thinking={result.trace.thinking_tokens}, "
+            f"total={result.trace.total_tokens}"
+        )
     print("StructuredSlideDraft JSON:")
     print(result.parsed.model_dump_json(indent=2))
     print("Evaluation:", json.dumps(evaluation, ensure_ascii=False, indent=2))

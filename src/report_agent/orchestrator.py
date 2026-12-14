@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date
+import os
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional, Sequence, Union
 
@@ -45,6 +46,10 @@ class PipelineOptions:
     period_notes_path: Optional[Union[str, Path]] = None
     knowledge_dir: Optional[Union[str, Path]] = None
     template_path: Optional[Union[str, Path]] = None
+    llm_model: Optional[str] = None
+    llm_timeout_sec: Optional[float] = None
+    llm_delay_sec: Optional[float] = None
+    llm_thinking_budget: Optional[int] = None
 
 
 @dataclass
@@ -165,7 +170,28 @@ def run_pipeline(
     # Narrative stage (Gemini + QA retry<=2 + Fallback, or direct Fallback with --no-llm)
     active_llm: Optional[GeminiClient] = None
     if not options.no_llm:
-        active_llm = llm_client if llm_client is not None else GeminiClient(temperature=0.0)
+        if llm_client is not None:
+            active_llm = llm_client
+        else:
+            llm_kwargs: dict[str, Any] = {"temperature": 0.0}
+            if options.llm_model is not None:
+                llm_kwargs["model_id"] = options.llm_model
+            if options.llm_timeout_sec is not None:
+                llm_kwargs["timeout_sec"] = options.llm_timeout_sec
+            if options.llm_thinking_budget is not None:
+                llm_kwargs["thinking_budget"] = options.llm_thinking_budget
+            active_llm = GeminiClient(**llm_kwargs)
+
+    if options.llm_delay_sec is not None:
+        request_delay = max(0.0, float(options.llm_delay_sec))
+    elif llm_client is not None or (active_llm is not None and getattr(active_llm, "is_mock", False)):
+        request_delay = 0.0
+    else:
+        raw_delay = os.getenv("GEMINI_REQUEST_DELAY_SEC", "1.0").strip()
+        try:
+            request_delay = max(0.0, float(raw_delay)) if raw_delay else 1.0
+        except ValueError:
+            request_delay = 1.0
 
     audit_dir = run_dir / "audit"
     manifest_summary = {
@@ -173,7 +199,7 @@ def run_pipeline(
         "audit_dir": str(audit_dir),
     }
 
-    analyst = NarrativeAnalyst(llm_client=active_llm, max_retries=2)
+    analyst = NarrativeAnalyst(llm_client=active_llm, max_retries=2, request_delay_sec=request_delay)
     narrative_result = analyst.generate_deck(
         bundle,
         site_config,
@@ -197,6 +223,10 @@ def run_pipeline(
             "slide_spec_yaml": slide_spec_yaml,
             "metric_dictionary_yaml": metric_dict_yaml,
         },
+        llm_sections_succeeded=narrative_result.llm_sections_succeeded,
+        llm_sections_total=narrative_result.llm_sections_total,
+        fallback_sections=narrative_result.fallback_sections,
+        token_usage=narrative_result.token_usage,
     )
 
     pptx_path: Optional[Path] = None

@@ -147,6 +147,10 @@ def export_audit_bundle(
     llm_traces: Optional[list[dict[str, Any]]] = None,
     dataset_tag: Literal["REAL", "SYNTHETIC"] = "REAL",
     config_paths: Optional[dict[str, Path]] = None,
+    llm_sections_succeeded: int = 0,
+    llm_sections_total: int = 0,
+    fallback_sections: Optional[list[str]] = None,
+    token_usage: Optional[dict[str, int]] = None,
 ) -> AuditExportResult:
     """Write all strict JSON audit artifacts, 7 CSV tables, and run_manifest.json."""
     out_audit = Path(audit_dir)
@@ -177,6 +181,10 @@ def export_audit_bundle(
         nm_fact_count=nm_fact_count,
         quality_warnings=quality_warnings,
         audit_dir=str(out_audit),
+        llm_sections_succeeded=llm_sections_succeeded,
+        llm_sections_total=llm_sections_total,
+        fallback_sections=list(fallback_sections or []),
+        token_usage=dict(token_usage or {}),
     )
 
     json_files: dict[str, Path] = {

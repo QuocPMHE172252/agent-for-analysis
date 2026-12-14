@@ -2,8 +2,11 @@
 
 from report_agent.llm.client import (
     GeminiClient,
+    LlmAuthError,
     LlmCallTrace,
     LlmClientError,
+    LlmModelNotFoundError,
+    LlmRateLimitError,
     LlmResponseParseError,
     LlmTimeoutError,
     MissingApiKeyError,
@@ -12,8 +15,11 @@ from report_agent.llm.client import (
 
 __all__ = [
     "GeminiClient",
+    "LlmAuthError",
     "LlmCallTrace",
     "LlmClientError",
+    "LlmModelNotFoundError",
+    "LlmRateLimitError",
     "LlmResponseParseError",
     "LlmTimeoutError",
     "MissingApiKeyError",

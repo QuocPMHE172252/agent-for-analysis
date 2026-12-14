@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from report_agent.agents.qa_validator import validate_slide_draft
 from report_agent.agents.template_fallback import build_fallback_deck, build_fallback_section
-from report_agent.llm.client import GeminiClient, LlmCallTrace, LlmClientError
+from report_agent.llm.client import (
+    GeminiClient,
+    LlmAuthError,
+    LlmCallTrace,
+    LlmClientError,
+    LlmModelNotFoundError,
+    LlmResponseParseError,
+)
 from report_agent.render.claim_renderer import DEFAULT_EMPTY_PERIOD_NOTES, RenderedDraft, render_slide_draft
 from report_agent.schemas import (
     DeckSpec,
@@ -48,6 +56,9 @@ class NarrativeGenerationResult:
     model_id: Optional[str] = None
     llm_traces: list[dict[str, Any]] = field(default_factory=list)
     fallback_sections: list[str] = field(default_factory=list)
+    llm_sections_succeeded: int = 0
+    llm_sections_total: int = 0
+    token_usage: dict[str, int] = field(default_factory=dict)
 
 
 _KPI_SUMMARY_BOX_METRICS: set[str] = {
@@ -263,9 +274,18 @@ def slice_context_for_section(
 class NarrativeAnalyst:
     """Orchestrates Gemini StructuredSlideDraft generation, QA validation (retry<=2), and fallback."""
 
-    def __init__(self, llm_client: Optional[GeminiClient] = None, *, max_retries: int = 2) -> None:
+    def __init__(
+        self,
+        llm_client: Optional[GeminiClient] = None,
+        *,
+        max_retries: int = 2,
+        request_delay_sec: float = 0.0,
+        fail_fast_on_auth_error: bool = True,
+    ) -> None:
         self.llm_client = llm_client
         self.max_retries = int(max_retries)
+        self.request_delay_sec = max(0.0, float(request_delay_sec))
+        self.fail_fast_on_auth_error = bool(fail_fast_on_auth_error)
 
     def generate_section(
         self,
@@ -303,6 +323,7 @@ class NarrativeAnalyst:
         )
         section_traces: list[dict[str, Any]] = []
         last_issues: list[QaIssue] = []
+        last_parse_error: Optional[str] = None
 
         for attempt in range(self.max_retries + 1):
             prompt = base_prompt
@@ -312,6 +333,12 @@ class NarrativeAnalyst:
                     f"{base_prompt}\n\n"
                     f"LẦN THỬ TRƯỚC BỊ QA TỪ CHỐI VÌ CÁC LỖI SAU (hãy sửa triệt để):\n{err_txt}"
                 )
+            elif last_parse_error:
+                prompt = (
+                    f"{base_prompt}\n\n"
+                    f"LẦN THỬ TRƯỚC TRẢ VỀ JSON KHÔNG HỢP LỆ ({last_parse_error}). "
+                    "Hãy chỉ trả về JSON hợp lệ đúng schema StructuredSlideDraft."
+                )
 
             try:
                 res = self.llm_client.generate_structured(
@@ -320,7 +347,9 @@ class NarrativeAnalyst:
                     system_instruction=sys_inst,
                     temperature=0.0,
                 )
-            except LlmClientError as exc:
+            except (LlmAuthError, LlmModelNotFoundError) as exc:
+                if self.fail_fast_on_auth_error:
+                    raise
                 trace_entry: dict[str, Any] = {
                     "slide_id": slide_id,
                     "section_key": section_key,
@@ -332,7 +361,34 @@ class NarrativeAnalyst:
                     trace_entry["llm_trace"] = self.llm_client.traces[-1].model_dump()
                 section_traces.append(trace_entry)
                 break
+            except LlmResponseParseError as exc:
+                trace_entry = {
+                    "slide_id": slide_id,
+                    "section_key": section_key,
+                    "attempt": attempt + 1,
+                    "qa_passed": False,
+                    "error": str(exc),
+                }
+                if self.llm_client.traces:
+                    trace_entry["llm_trace"] = self.llm_client.traces[-1].model_dump()
+                section_traces.append(trace_entry)
+                last_parse_error = str(exc)
+                last_issues = []
+                continue
+            except LlmClientError as exc:
+                trace_entry = {
+                    "slide_id": slide_id,
+                    "section_key": section_key,
+                    "attempt": attempt + 1,
+                    "qa_passed": False,
+                    "error": str(exc),
+                }
+                if self.llm_client.traces:
+                    trace_entry["llm_trace"] = self.llm_client.traces[-1].model_dump()
+                section_traces.append(trace_entry)
+                break
 
+            last_parse_error = None
             draft = res.parsed.model_copy(update={"slide_id": slide_id, "section_key": section_key})
             rendered = render_slide_draft(draft, bundle, site_config)
             qa_res = validate_slide_draft(draft, bundle, site_config, deck_spec, rendered=rendered)
@@ -390,8 +446,11 @@ class NarrativeAnalyst:
         fallback_sections: list[str] = []
         llm_success_count = 0
 
+        llm_sections_total = 0
+
         if use_llm and self.llm_client is not None:
-            for slide_id, section_key in LLM_TARGET_SECTIONS:
+            llm_sections_total = len(LLM_TARGET_SECTIONS)
+            for idx, (slide_id, section_key) in enumerate(LLM_TARGET_SECTIONS):
                 draft, rendered, qa_res, used_fb, sec_traces = self.generate_section(
                     slide_id,
                     section_key,
@@ -410,6 +469,8 @@ class NarrativeAnalyst:
                     fallback_sections.append(f"{slide_id}.{section_key}")
                 else:
                     llm_success_count += 1
+                if self.request_delay_sec > 0.0 and idx < llm_sections_total - 1:
+                    time.sleep(self.request_delay_sec)
 
         # Render & QA every remaining (or fallback-only) section across all 14 slides
         for key, draft in drafts.items():
@@ -421,6 +482,23 @@ class NarrativeAnalyst:
                 if not use_llm:
                     fallback_sections.append(f"{key[0]}.{key[1]}")
 
+        token_totals: dict[str, int] = {
+            "prompt_tokens": 0,
+            "output_tokens": 0,
+            "thinking_tokens": 0,
+            "total_tokens": 0,
+        }
+        has_token_usage = False
+        for tr in all_traces:
+            lt = tr.get("llm_trace")
+            if not isinstance(lt, dict):
+                continue
+            for k in token_totals:
+                val = lt.get(k)
+                if isinstance(val, int):
+                    token_totals[k] += val
+                    has_token_usage = True
+
         narrative_source = "gemini" if (use_llm and llm_success_count > 0) else "fallback"
         model_id = self.llm_client.model_id if (narrative_source == "gemini" and self.llm_client is not None) else None
         return NarrativeGenerationResult(
@@ -431,4 +509,7 @@ class NarrativeAnalyst:
             model_id=model_id,
             llm_traces=all_traces,
             fallback_sections=fallback_sections,
+            llm_sections_succeeded=llm_success_count,
+            llm_sections_total=llm_sections_total,
+            token_usage=(token_totals if has_token_usage else {}),
         )
