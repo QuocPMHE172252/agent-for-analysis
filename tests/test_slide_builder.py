@@ -14,6 +14,7 @@ from pptx.util import Inches
 from report_agent.data.local_provider import load_site_config, load_slide_spec
 from report_agent.orchestrator import PipelineOptions, run_pipeline
 from report_agent.render.slide_builder import (
+    _resolve_slide_title,
     estimate_table_height_in,
     resolve_kpi_cell_color,
 )
@@ -162,7 +163,7 @@ def test_slide_builder_14_slides_structure_tables_colors_charts_and_manifest(tmp
     # Global geometry & placeholder sweep across all 14 slides
     for s_idx, slide in enumerate(prs.slides, start=1):
         all_txt = _collect_all_text(slide)
-        for forbidden in ("{{", "}}", "TODO", "{full_label}", "{baseline_headline}", "{detail_headline}", "{share_headline}", ".ipynb"):
+        for forbidden in ("{{", "}}", "TODO", "{full_label}", "{baseline_headline}", "{detail_headline}", "{share_headline}", "{divergence_headline}", ".ipynb"):
             assert forbidden not in all_txt, f"Slide {s_idx} contains forbidden token {forbidden!r}"
 
         for shape in slide.shapes:
@@ -293,3 +294,17 @@ def test_slide_builder_14_slides_structure_tables_colors_charts_and_manifest(tmp
     assert "cross_device_known" in s13_txt
     assert "unmapped_detail" in s13_txt
     assert "Other_Site" in s13_txt
+
+    # Slide 12 dynamic title adapts to divergent vs sync_up vs sync_down
+    s12_spec = next(s for s in deck_spec.slides if s.id == "pc_mob_divergence")
+    assert "Lệch pha PC vs Mobile" in _resolve_slide_title(s12_spec, result.bundle, site_cfg)
+
+    sync_up_b = result.bundle.model_copy(deep=True)
+    for row in sync_up_b.detail_overview:
+        row.click_wow_pct = 3.5 if row.device == "pc" else 5.2
+    assert "Đồng pha Tăng PC & Mobile" in _resolve_slide_title(s12_spec, sync_up_b, site_cfg)
+
+    sync_down_b = result.bundle.model_copy(deep=True)
+    for row in sync_down_b.detail_overview:
+        row.click_wow_pct = -2.4 if row.device == "pc" else -5.1
+    assert "Đồng pha Giảm PC & Mobile" in _resolve_slide_title(s12_spec, sync_down_b, site_cfg)

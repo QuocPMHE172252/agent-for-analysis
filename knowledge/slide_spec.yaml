@@ -132,24 +132,24 @@ slides:
         left_in: 6.85
         top_in: 1.25
         width_in: 6.05
-        height_in: 1.22
+        height_in: 2.02
         font_pt: 11.0
         bold: false
         color_hex: "#1F2937"
         align: left
         max_bullets: 3
-        max_chars: 305
+        max_chars: 330
       - name: rec_priority_2
         left_in: 6.85
-        top_in: 3.55
+        top_in: 3.83
         width_in: 6.05
-        height_in: 1.22
+        height_in: 2.02
         font_pt: 11.0
         bold: false
         color_hex: "#1F2937"
         align: left
         max_bullets: 3
-        max_chars: 305
+        max_chars: 330
 
   - slide_number: 4
     id: agenda
@@ -442,7 +442,7 @@ slides:
 
   - slide_number: 12
     id: pc_mob_divergence
-    title_template: "Lệch pha PC vs Mobile & Độ bền Biến động ({full_label})"
+    title_template: "{divergence_headline} & Độ bền Biến động ({full_label})"
     layout_type: chart_top_insights_bottom
     charts:
       - name: chart_fig5

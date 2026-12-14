@@ -197,7 +197,7 @@ def _render_detail_vs_baseline(
     ctr_w1 = facts_map.get(f"detail.{dev}.ctr.w1")
     ctr_w2 = facts_map.get(f"detail.{dev}.ctr.w2")
     gr_fact = _first_fact(facts, metric="growth_ratio", device=dev)
-    pv_wow = facts_map.get(f"traffic.{dev}.pv.wow")
+    pv_wow = _first_fact(facts, metric="pv_wow_pct", device=dev) or facts_map.get(f"traffic.{dev}.pv.wow")
     b_state = bundle.baseline_state.get(dev, "flat")
 
     parts: list[str] = []
@@ -219,17 +219,68 @@ def _render_detail_vs_baseline(
         else:
             parts.append(f"CTR {ctr_verb} {ctr_mag}.")
 
-    if gr_fact is not None and gr_fact.eligible and gr_fact.value is not None and pv_wow is not None:
-        pv_verb = _dir_verb(pv_wow.direction)
+    if pv_wow is not None:
         pv_mag = pv_wow.abs_formatted or format_abs_pct(pv_wow.value)
-        parts.append(
-            f"Biến động Click gấp {gr_fact.formatted} mức {pv_verb} traffic nền ({pv_mag})."
+        click_val = click_wow.value if click_wow is not None else None
+        ctr_ref = ctr_wow or facts_map.get(f"detail.{dev}.ctr.wow")
+        ctr_val = ctr_ref.value if ctr_ref is not None else None
+        pv_val = pv_wow.value
+        gr_positive = (
+            gr_fact is not None
+            and gr_fact.eligible
+            and gr_fact.value is not None
+            and gr_fact.value > 0.0
         )
-    elif b_state == "flat" and pv_wow is not None:
-        parts.append("Traffic nền đi ngang nên biến động phản ánh hiệu quả nội tại hệ thống box.")
-    elif b_state == "up" and pv_wow is not None:
-        pv_mag = pv_wow.abs_formatted or format_abs_pct(pv_wow.value)
-        parts.append(f"Cần tách bạch phần cộng hưởng từ traffic nền tăng {pv_mag}.")
+
+        if b_state == "flat":
+            parts.append("Traffic nền đi ngang nên biến động phản ánh hiệu quả nội tại hệ thống box.")
+        elif b_state == "up":
+            if click_val is not None and click_val < 0.0:
+                parts.append(
+                    f"Click Detail giảm ngược chiều so với traffic nền tăng {pv_mag}, "
+                    "phản ánh suy giảm hiệu quả nội tại."
+                )
+            else:
+                intrinsic_gain = (ctr_val is not None and ctr_val > 0.0) or (
+                    click_val is not None and pv_val is not None and click_val > pv_val + 1.0
+                )
+                if intrinsic_gain:
+                    if gr_positive:
+                        parts.append(
+                            f"Mức tăng Click gấp {gr_fact.formatted} traffic nền tăng ({pv_mag}), "
+                            "phản ánh cải thiện hiệu quả nội tại."
+                        )
+                    else:
+                        parts.append(
+                            f"Biến động vượt mức traffic nền tăng {pv_mag}, phản ánh cải thiện hiệu quả nội tại."
+                        )
+                else:
+                    parts.append(
+                        f"Cần tách bạch phần cộng hưởng từ traffic nền tăng {pv_mag} "
+                        "trước khi quy kết cải thiện nội tại."
+                    )
+        elif b_state == "down":
+            if click_val is not None and click_val > 0.0:
+                parts.append(
+                    f"Click Detail tăng ngược chiều so với traffic nền giảm {pv_mag}, "
+                    "phản ánh hiệu quả nội tại tích cực."
+                )
+            else:
+                deeper_than_baseline = (
+                    click_val is not None and pv_val is not None and click_val < pv_val - 1.0
+                )
+                if deeper_than_baseline:
+                    if gr_positive:
+                        parts.append(
+                            f"Mức sụt Click sâu hơn traffic nền (giảm {pv_mag}, gấp {gr_fact.formatted})."
+                        )
+                    else:
+                        parts.append(f"Mức sụt Click sâu hơn mức giảm traffic nền ({pv_mag}).")
+                else:
+                    parts.append(
+                        f"Mức giảm Click tương đương hoặc nhẹ hơn mức giảm traffic nền ({pv_mag}), "
+                        "chưa đủ cơ sở kết luận sụt sâu hơn nền."
+                    )
 
     return " ".join(parts) if parts else f"{dev_lbl}: biến động Detail {facts[0].formatted}."
 

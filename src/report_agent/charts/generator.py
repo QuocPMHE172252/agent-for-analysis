@@ -22,6 +22,7 @@ from report_agent.formatting import (
     format_pct,
     format_ratio_x,
     format_signed_pct,
+    resolve_pc_mob_phase,
     safe_div,
     to_py_float,
 )
@@ -305,7 +306,13 @@ def generate_fig2_detail(
         trough_i = int(np.argmin(clicks))
         key_indices = list(dict.fromkeys([0, peak_i, trough_i, len(days) - 1]))
         for ki in key_indices:
-            y_off = -13 if ki == trough_i and ki != peak_i else 8
+            place_below = (ki == trough_i and ki != peak_i) or (
+                ki == len(days) - 1
+                and ki != peak_i
+                and len(clicks) >= 2
+                and clicks[ki - 1] > clicks[ki]
+            )
+            y_off = -13 if place_below else 8
             va = "top" if y_off < 0 else "bottom"
             ha = "left" if ki == 0 else ("right" if ki == len(days) - 1 else "center")
             ax_l2.annotate(
@@ -734,8 +741,15 @@ def generate_fig5_divergence(
         else:
             excluded_rec.append(box.box_id)
 
+    det_map = {r.device: r for r in bundle.detail_overview}
+    pc_det = det_map.get("pc")
+    mob_det = det_map.get("mob")
+    phase_code, phase_label = resolve_pc_mob_phase(
+        pc_det.click_wow_pct if pc_det else None,
+        mob_det.click_wow_pct if mob_det else None,
+    )
     title = (
-        f"Lệch pha Biến động WoW giữa PC và Mobile ({len(included)} Box Gợi ý Chính — "
+        f"{phase_label} — Biến động WoW ({len(included)} Box Gợi ý Chính — "
         f"{bundle.period.labels.full_label})"
     )
 
@@ -816,6 +830,7 @@ def generate_fig5_divergence(
             "included_box_ids": [bid for bid, _ in included],
             "excluded_rec_box_ids": excluded_rec,
             "footnote": FIG5_SCOPE_FOOTNOTE,
+            "phase_code": phase_code,
         },
     )
 

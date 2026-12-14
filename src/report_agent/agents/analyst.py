@@ -50,6 +50,16 @@ class NarrativeGenerationResult:
     fallback_sections: list[str] = field(default_factory=list)
 
 
+_KPI_SUMMARY_BOX_METRICS: set[str] = {
+    "contrib_pp",
+    "click_wow_pct",
+    "leave_one_pair_out_wow_pct",
+    "view_share",
+    "click_share",
+    "efficiency_ratio",
+}
+
+
 def _section_fact_filter(slide_id: str, section_key: str, fact: Fact) -> bool:
     if not fact.eligible:
         return False
@@ -57,8 +67,26 @@ def _section_fact_filter(slide_id: str, section_key: str, fact: Fact) -> bool:
         if fact.period not in {"full", "wow"}:
             return False
         if section_key in {"tier_good", "tier_neutral", "tier_weak"}:
-            return fact.entity == "box" and fact.metric in {"ctr_pct", "ctp_pct"} and fact.period == "full"
-        return fact.entity in {"box", "btv_vs_alg", "detail", "traffic", "funnel"}
+            return (
+                fact.entity == "box"
+                and fact.box_id != "cross_device_known"
+                and fact.metric in {"ctr", "ctp"}
+                and fact.period == "full"
+            )
+        return fact.entity in {"btv_vs_alg", "detail", "traffic", "funnel"} or (
+            fact.entity == "box"
+            and fact.box_id != "cross_device_known"
+            and fact.metric
+            in {
+                "contrib_pp",
+                "click_wow_pct",
+                "leave_one_pair_out_wow_pct",
+                "view_share",
+                "click_share",
+                "efficiency_ratio",
+                "exit_view",
+            }
+        )
     if slide_id == "site_traffic_overview":
         return fact.entity == "traffic"
     if slide_id == "detail_overview":
@@ -74,17 +102,38 @@ def _section_fact_filter(slide_id: str, section_key: str, fact: Fact) -> bool:
     if slide_id == "internal_navigation_share":
         return fact.entity == "chart3"
     if slide_id == "pc_kpi_table":
-        return (fact.device == "pc" and fact.entity in {"box", "movers"}) or fact.fact_id == "movers.pc.negative.empty"
+        return (
+            fact.device == "pc"
+            and (
+                fact.entity == "movers"
+                or (
+                    fact.entity == "box"
+                    and fact.box_id != "cross_device_known"
+                    and fact.metric in _KPI_SUMMARY_BOX_METRICS
+                )
+            )
+        ) or fact.fact_id == "movers.pc.negative.empty"
     if slide_id == "mob_kpi_table":
-        return fact.device == "mob" and fact.entity in {"box", "movers"}
+        return fact.device == "mob" and (
+            fact.entity == "movers"
+            or (
+                fact.entity == "box"
+                and fact.box_id != "cross_device_known"
+                and fact.metric in _KPI_SUMMARY_BOX_METRICS
+            )
+        )
     if slide_id == "btv_vs_alg":
         return fact.entity in {"btv_vs_alg", "funnel"} or (
-            fact.box_id in {"related_btv", "related_alg"} and fact.metric in {"ctr_pct", "ctp_pct"}
+            fact.box_id in {"related_btv", "related_alg"} and fact.metric in {"ctr", "ctp"}
         )
     if slide_id == "pc_mob_divergence":
         return (
             fact.entity in {"outlier", "movers"}
-            or (fact.entity == "box" and fact.period == "wow")
+            or (
+                fact.entity == "box"
+                and fact.box_id != "cross_device_known"
+                and fact.metric in {"contrib_pp", "click_wow_pct", "leave_one_pair_out_wow_pct"}
+            )
             or fact.fact_id == "box.pc.foryou1.exit_view.full"
         )
     return True
@@ -119,15 +168,49 @@ def slice_context_for_section(
     slide_spec = next(s for s in deck_spec.slides if s.id == slide_id)
     tb_spec = next(tb for tb in slide_spec.text_boxes if tb.name == section_key)
 
-    facts_slice = [f for f in bundle.facts if _section_fact_filter(slide_id, section_key, f)]
-    findings_pool = bundle.top_findings if slide_id == "executive_summary" else bundle.findings
+    facts_raw = [f for f in bundle.facts if _section_fact_filter(slide_id, section_key, f)]
+    if slide_id == "executive_summary" and section_key in {"rec_priority_1", "rec_priority_2"}:
+        top_ids = {fn.finding_id for fn in bundle.top_findings}
+        findings_pool = list(bundle.top_findings) + [
+            fn for fn in bundle.findings if fn.finding_id not in top_ids
+        ]
+    elif slide_id == "executive_summary":
+        findings_pool = bundle.top_findings
+    else:
+        findings_pool = bundle.findings
     findings_slice = [f for f in findings_pool if _section_finding_filter(slide_id, f)]
 
-    fact_lines = [
-        f"- {f.fact_id} | dev={f.device} | box={f.box_id} | period={f.period} | "
-        f"dir={f.direction} | robust={f.robust} | val={f.formatted}"
-        for f in facts_slice[:60]
-    ]
+    # Prioritize finding-referenced and high-signal facts before [:60] truncation
+    finding_fids = {fid for fn in findings_slice for fid in fn.fact_ids}
+    all_finding_fids = {fid for fn in bundle.findings for fid in fn.fact_ids}
+    prioritized_facts: list[Fact] = []
+    seen_fids: set[str] = set()
+    for bucket in (
+        [f for f in facts_raw if f.fact_id in finding_fids],
+        [f for f in facts_raw if f.fact_id in all_finding_fids],
+        [f for f in facts_raw if f.entity in {"movers", "outlier", "btv_vs_alg", "funnel"}],
+        facts_raw,
+    ):
+        for f in bucket:
+            if f.fact_id not in seen_fids:
+                prioritized_facts.append(f)
+                seen_fids.add(f.fact_id)
+    facts_slice = prioritized_facts[:60]
+
+    fact_lines: list[str] = []
+    for f in facts_slice:
+        line = (
+            f"- {f.fact_id} | dev={f.device} | box={f.box_id} | period={f.period} | "
+            f"dir={f.direction} | robust={f.robust} | val={f.formatted}"
+        )
+        if f.entity == "box":
+            tier = f.metadata.get("tier")
+            verdict = f.metadata.get("verdict")
+            if tier is not None:
+                line += f" | tier={tier}"
+            if verdict is not None:
+                line += f" | verdict={verdict}"
+        fact_lines.append(line)
     finding_lines = [
         f"- {fn.finding_id} | type={fn.finding_type} | dev={fn.device} | box={fn.box_id} | "
         f"salience={fn.salience:.2f} | robust={fn.robust} | lever={fn.lever_id} | facts={fn.fact_ids}"
@@ -167,7 +250,8 @@ def slice_context_for_section(
         f"UI Layout Policy: {json.dumps(ui_summary, ensure_ascii=False)}\n"
         f"Ghi chú kỳ chạy: {notes_txt}\n"
         f"Ngân sách hiển thị: tối đa {tb_spec.max_bullets} bullets, "
-        f"tổng ký tự sau render * 1.15 <= {tb_spec.max_chars}.\n"
+        f"tổng ký tự sau render <= {tb_spec.max_chars} "
+        f"(đã tính sẵn hệ số bảo thủ tiếng Việt {deck_spec.budget_formula.vi_diacritic_factor}x).\n"
         f"claim_type phù hợp: {allowed_claims_note}.\n\n"
         f"Facts hợp lệ (eligible=True):\n" + "\n".join(fact_lines) + "\n\n"
         f"Findings liên quan:\n" + ("\n".join(finding_lines) if finding_lines else "(không có)") + "\n\n"

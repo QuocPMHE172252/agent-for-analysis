@@ -295,15 +295,16 @@ def validate_slide_draft(
                     ),
                 )
             )
-        weighted_len = len(rendered_draft.full_text) * float(deck_spec.budget_formula.vi_diacritic_factor)
-        if weighted_len > float(tb_spec.max_chars):
+        actual_len = len(rendered_draft.full_text)
+        if actual_len > int(tb_spec.max_chars):
             issues.append(
                 QaIssue(
                     gate="layout_budget",
                     slide_id=draft.slide_id,
                     message=(
                         f"Khung ({draft.slide_id}, {draft.section_key}) vượt ngân sách ký tự: "
-                        f"len={len(rendered_draft.full_text)} * 1.15 = {weighted_len:.1f} > max_chars={tb_spec.max_chars}."
+                        f"len={actual_len} > max_chars={tb_spec.max_chars} "
+                        f"(đã tính sẵn hệ số tiếng Việt {deck_spec.budget_formula.vi_diacritic_factor}x)."
                     ),
                 )
             )

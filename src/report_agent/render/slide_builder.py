@@ -24,6 +24,7 @@ from report_agent.formatting import (
     format_int,
     format_pct,
     format_signed_pct,
+    resolve_pc_mob_phase,
 )
 from report_agent.render.audit_exporter import AuditExportResult
 from report_agent.render.template_generator import ensure_template, parse_hex_color
@@ -228,6 +229,10 @@ def _resolve_slide_title(
         f"PC Click {format_signed_pct(pc_det.click_wow_pct if pc_det else None)} vs "
         f"Mobile {format_signed_pct(mob_det.click_wow_pct if mob_det else None)}"
     )
+    _, divergence_headline = resolve_pc_mob_phase(
+        pc_det.click_wow_pct if pc_det else None,
+        mob_det.click_wow_pct if mob_det else None,
+    )
 
     rec_lbl = site_config.registry.chart3_prefixes.labels["detail_rec"]
     shares = [
@@ -248,6 +253,7 @@ def _resolve_slide_title(
         baseline_headline=baseline_headline,
         detail_headline=detail_headline,
         share_headline=share_headline,
+        divergence_headline=divergence_headline,
     )
 
 

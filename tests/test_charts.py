@@ -147,6 +147,23 @@ def test_fig5_fixed_seven_rec_boxes_and_exclusion_footnote(golden_bundle, site_c
     assert art.metadata["footnote"] == FIG5_SCOPE_FOOTNOTE
     assert "boxcate1–13" in art.metadata["footnote"]
     assert "Dòng sự kiện" in art.metadata["footnote"]
+    assert art.metadata["phase_code"] == "divergent"
+    assert "Lệch pha PC vs Mobile" in art.title
+
+    # Dynamic Fig 5 title adapts when PC & Mobile move in the same direction (sync_up / sync_down)
+    sync_up_bundle = golden_bundle.model_copy(deep=True)
+    for row in sync_up_bundle.detail_overview:
+        row.click_wow_pct = 4.2 if row.device == "pc" else 6.1
+    art_up = generate_fig5_divergence(sync_up_bundle, site_cfg, tmp_path / "fig5_sync_up.png")
+    assert art_up.metadata["phase_code"] == "sync_up"
+    assert "Đồng pha Tăng PC & Mobile" in art_up.title
+
+    sync_down_bundle = golden_bundle.model_copy(deep=True)
+    for row in sync_down_bundle.detail_overview:
+        row.click_wow_pct = -3.1 if row.device == "pc" else -5.6
+    art_down = generate_fig5_divergence(sync_down_bundle, site_cfg, tmp_path / "fig5_sync_down.png")
+    assert art_down.metadata["phase_code"] == "sync_down"
+    assert "Đồng pha Giảm PC & Mobile" in art_down.title
 
     # If one rec box drops below min_volume_for_wow on PC, it is excluded from Fig 5 (intersection rule)
     mod_bundle = golden_bundle.model_copy(deep=True)
@@ -199,6 +216,7 @@ def test_gemini_client_structured_output_mock_and_errors(golden_bundle, site_cfg
         sdk_client=SimpleNamespace(models=_FakeModelsOk()),
     )
     sys_inst, prompt, facts_map = build_bakeoff_slice(golden_bundle, site_cfg)
+    assert "growth_comparison" not in prompt
     res = client_ok.generate_structured(prompt, StructuredSlideDraft, system_instruction=sys_inst)
     assert res.parsed.slide_id == "slide_5_6_bakeoff"
     assert len(res.parsed.claims) == 2
@@ -210,8 +228,9 @@ def test_gemini_client_structured_output_mock_and_errors(golden_bundle, site_cfg
 
     eval_ok = evaluate_bakeoff_draft(res.parsed, facts_map)
     assert eval_ok["passed"] is True
+    assert eval_ok["invalid_claim_types"] == []
 
-    # Bake-off evaluator catches ineligible fact_id and leaked KPI numbers
+    # Bake-off evaluator catches invalid claim_type, ineligible fact_id, and leaked KPI numbers
     bad_draft = StructuredSlideDraft(
         slide_id="slide_5_6_bakeoff",
         section_key="insights_body",
@@ -225,6 +244,7 @@ def test_gemini_client_structured_output_mock_and_errors(golden_bundle, site_cfg
     )
     eval_bad = evaluate_bakeoff_draft(bad_draft, facts_map)
     assert eval_bad["passed"] is False
+    assert eval_bad["invalid_claim_types"] == ["growth_comparison"]
     assert eval_bad["invalid_fact_ids"] == ["nonexistent.fact"]
     assert eval_bad["ineligible_fact_ids"] == ["detail.pc.growth_ratio.wow"]
     assert "5.60%" in eval_bad["unanchored_numbers"]

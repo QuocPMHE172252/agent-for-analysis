@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 
 import cli
-from report_agent.agents.analyst import LLM_TARGET_SECTIONS, NarrativeAnalyst
+from report_agent.agents.analyst import LLM_TARGET_SECTIONS, NarrativeAnalyst, slice_context_for_section
 from report_agent.agents.qa_validator import validate_slide_draft
 from report_agent.agents.template_fallback import build_fallback_deck
 from report_agent.analytics.engine import run_analytics
@@ -101,6 +101,139 @@ def test_claim_renderer_all_12_types_signs_tags_and_empty_period_notes(
     assert rendered_causal.bullets[1].startswith("[CẦN KIỂM CHỨNG]")
 
 
+def test_analyst_slice_context_non_empty_and_no_critical_truncation(
+    golden_bundle, site_cfg, deck_spec
+):
+    expected_facts = {
+        ("executive_summary", "tier_good"): ["box.pc.stream.ctr.full", "box.pc.stream.ctp.full"],
+        ("executive_summary", "tier_neutral"): ["box.mob.foryou2.ctr.full", "box.mob.foryou2.ctp.full"],
+        ("executive_summary", "tier_weak"): ["box.pc.tindocnhieu.ctr.full", "box.pc.tindocnhieu.ctp.full"],
+        ("executive_summary", "rec_priority_1"): ["btv_vs_alg.pc.ctr_ratio.full"],
+        ("executive_summary", "rec_priority_2"): ["box.pc.boxcate_1_13.efficiency_ratio.full"],
+        ("site_traffic_overview", "insights_body"): ["traffic.pc.pv.wow", "traffic.mob.pv.wow"],
+        ("detail_overview", "insights_body"): ["detail.mob.click.wow", "detail.mob.growth_ratio.wow"],
+        ("internal_navigation_share", "insights_body"): ["chart3.mob.detail_rec.click_share"],
+        ("pc_kpi_table", "summary_box"): ["movers.pc.negative.empty"],
+        ("mob_kpi_table", "summary_box"): ["box.mob.related_btv.contrib_pp.wow"],
+        ("btv_vs_alg", "insights_body"): ["btv_vs_alg.pc.ctr_ratio.full", "box.pc.related_btv.ctr.full", "box.mob.related_alg.ctp.full"],
+        ("pc_mob_divergence", "insights_body"): ["box.mob.foryou1.contrib_pp.wow", "outlier.mob.foryou1.20261112"],
+    }
+    for slide_id, sec_key in LLM_TARGET_SECTIONS:
+        _, prompt = slice_context_for_section(slide_id, sec_key, golden_bundle, site_cfg, deck_spec)
+        facts_block = prompt.split("Facts hợp lệ (eligible=True):\n", 1)[1].split(
+            "\n\nFindings liên quan:", 1
+        )[0]
+        fact_lines = [ln for ln in facts_block.splitlines() if ln.startswith("- ")]
+        assert len(fact_lines) >= 1, f"Empty sliced facts for ({slide_id}, {sec_key})"
+        for fid in expected_facts[(slide_id, sec_key)]:
+            assert fid in facts_block, f"Expected fact {fid!r} missing from ({slide_id}, {sec_key})"
+        if slide_id == "executive_summary" and sec_key in {"tier_good", "tier_neutral", "tier_weak"}:
+            assert "cross_device_known" not in facts_block
+
+
+def test_detail_vs_baseline_state_rules_and_opposite_sign_guard(
+    golden_bundle, site_cfg, deck_spec
+):
+    def _render_scenario(
+        *,
+        b_state: str,
+        pv_wow: float,
+        click_wow: float,
+        ctr_wow: float,
+        gr_val: float | None,
+        gr_eligible: bool,
+    ):
+        bundle = golden_bundle.model_copy(deep=True)
+        bundle.baseline_state["mob"] = b_state  # type: ignore[assignment]
+        fmap = {f.fact_id: f for f in bundle.facts}
+
+        def _set_pct(fid: str, val: float) -> None:
+            f = fmap[fid]
+            f.value = val
+            f.direction = "up" if val > 0 else ("down" if val < 0 else "flat")
+            f.abs_formatted = f"{abs(val):.2f}%"
+            f.signed_formatted = f"{val:+.2f}%" if val != 0 else "0.00%"
+            f.formatted = f.signed_formatted
+
+        _set_pct("traffic.mob.pv.wow", pv_wow)
+        _set_pct("detail.mob.click.wow", click_wow)
+        _set_pct("detail.mob.ctr.wow", ctr_wow)
+
+        gr_f = fmap["detail.mob.growth_ratio.wow"]
+        gr_f.value = gr_val
+        gr_f.eligible = gr_eligible
+        gr_f.formatted = f"{gr_val:.2f}x" if gr_val is not None else "n/a"
+
+        draft = StructuredSlideDraft(
+            slide_id="detail_overview",
+            section_key="insights_body",
+            claims=[
+                StructuredClaim(
+                    claim_type="detail_vs_baseline",
+                    fact_ids=[
+                        "detail.mob.click.wow",
+                        "detail.mob.view.wow",
+                        "detail.mob.ctr.wow",
+                        "detail.mob.ctr.w1",
+                        "detail.mob.ctr.w2",
+                        *(["detail.mob.growth_ratio.wow"] if gr_eligible else []),
+                        "traffic.mob.pv.wow",
+                    ],
+                )
+            ],
+        )
+        rendered = render_slide_draft(draft, bundle, site_cfg)
+        qa = validate_slide_draft(draft, bundle, site_cfg, deck_spec, rendered=rendered)
+        assert qa.passed is True, f"QA failed: {qa.issues}"
+        return rendered.bullets[0]
+
+    # 1. flat baseline (even when 1.0% <= |PV| < 1.5% makes growth_ratio eligible)
+    t_flat = _render_scenario(
+        b_state="flat", pv_wow=1.20, click_wow=3.50, ctr_wow=2.10, gr_val=2.92, gr_eligible=True
+    )
+    assert "Traffic nền đi ngang" in t_flat
+    assert "gấp " not in t_flat
+
+    # 2. up with intrinsic improvement (CTR_WoW > 0 or Click_WoW > PV_WoW + 1.0pp)
+    t_up_int = _render_scenario(
+        b_state="up", pv_wow=2.66, click_wow=5.93, ctr_wow=4.57, gr_val=2.23, gr_eligible=True
+    )
+    assert "2.23x" in t_up_int
+    assert "cải thiện hiệu quả nội tại" in t_up_int
+
+    # 3. up with baseline resonance (CTR_WoW <= 0 and Click_WoW <= PV_WoW + 1.0pp)
+    t_up_res = _render_scenario(
+        b_state="up", pv_wow=3.00, click_wow=2.50, ctr_wow=-0.50, gr_val=0.83, gr_eligible=True
+    )
+    assert "cộng hưởng từ traffic nền tăng" in t_up_res
+    assert "cải thiện hiệu quả nội tại" not in t_up_res
+
+    # 4. down deeper than baseline (Click_WoW < PV_WoW - 1.0pp)
+    t_down_deep = _render_scenario(
+        b_state="down", pv_wow=-2.59, click_wow=-5.60, ctr_wow=-4.37, gr_val=2.16, gr_eligible=True
+    )
+    assert "sâu hơn traffic nền" in t_down_deep
+    assert "2.16x" in t_down_deep
+
+    # 5. down milder/comparable to baseline (Click_WoW >= PV_WoW - 1.0pp)
+    t_down_mild = _render_scenario(
+        b_state="down", pv_wow=-3.00, click_wow=-2.50, ctr_wow=0.50, gr_val=0.83, gr_eligible=True
+    )
+    assert "chưa đủ cơ sở kết luận sụt sâu hơn nền" in t_down_mild
+
+    # 6. Opposite signs must never render negative "gấp -1.20x"
+    t_opp_1 = _render_scenario(
+        b_state="down", pv_wow=-2.50, click_wow=3.00, ctr_wow=4.20, gr_val=-1.20, gr_eligible=True
+    )
+    t_opp_2 = _render_scenario(
+        b_state="up", pv_wow=2.50, click_wow=-3.00, ctr_wow=-4.20, gr_val=-1.20, gr_eligible=True
+    )
+    for t_opp in (t_opp_1, t_opp_2):
+        assert "gấp -" not in t_opp
+        assert "-1.20x" not in t_opp
+        assert "ngược chiều" in t_opp
+
+
 # ---------------------------------------------------------------------------
 # 2. Five-Gate QA Validator Tests
 # ---------------------------------------------------------------------------
@@ -187,7 +320,7 @@ def test_qa_validator_all_five_gates(golden_bundle, site_cfg, deck_spec):
         assert res_f.passed is False
         assert any(i.gate == "forbidden_claims" for i in res_f.issues), f"Failed to catch: {bad_text}"
 
-    # Gate 5: Layout budget check (exceeding max_bullets or max_chars * 1.15)
+    # Gate 5: Layout budget check (exceeding max_bullets or max_chars; no double 1.15x penalty)
     oversized = StructuredSlideDraft(
         slide_id="executive_summary",
         section_key="tier_good",
@@ -201,6 +334,22 @@ def test_qa_validator_all_five_gates(golden_bundle, site_cfg, deck_spec):
     res_bud = validate_slide_draft(oversized, golden_bundle, site_cfg, deck_spec)
     assert res_bud.passed is False
     assert any(i.gate == "layout_budget" for i in res_bud.issues)
+
+    fit_280 = StructuredSlideDraft(
+        slide_id="executive_summary",
+        section_key="tier_good",
+        claims=[StructuredClaim(claim_type="static_note", fact_ids=[], lever_id="A" * 280)],
+    )
+    res_fit_280 = validate_slide_draft(fit_280, golden_bundle, site_cfg, deck_spec)
+    assert not any(i.gate == "layout_budget" for i in res_fit_280.issues)
+
+    over_305 = StructuredSlideDraft(
+        slide_id="executive_summary",
+        section_key="tier_good",
+        claims=[StructuredClaim(claim_type="static_note", fact_ids=[], lever_id="A" * 305)],
+    )
+    res_over_305 = validate_slide_draft(over_305, golden_bundle, site_cfg, deck_spec)
+    assert any(i.gate == "layout_budget" for i in res_over_305.issues)
 
 
 # ---------------------------------------------------------------------------

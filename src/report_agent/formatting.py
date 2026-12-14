@@ -176,3 +176,26 @@ def format_ratio_x(value: Optional[Any], decimals: int = 2, *, none_str: str = N
         return none_str
     rounded = _rounded_float(value, decimals)
     return f"{rounded:.{decimals}f}x"
+
+
+def resolve_pc_mob_phase(
+    pc_click_wow: Optional[float],
+    mob_click_wow: Optional[float],
+    *,
+    flat_eps: float = 0.5,
+) -> tuple[str, str]:
+    """Classify PC vs Mobile WoW phase alignment into (phase_code, Vietnamese headline)."""
+    if pc_click_wow is None or mob_click_wow is None:
+        return "mixed", "So sánh Biến động PC vs Mobile"
+    pc = to_py_float(pc_click_wow, allow_none=False)
+    mob = to_py_float(mob_click_wow, allow_none=False)
+    assert pc is not None and mob is not None
+    if abs(pc) <= flat_eps and abs(mob) <= flat_eps:
+        return "flat", "Ổn định Đồng pha PC & Mobile"
+    if (pc > 0.0 and mob < 0.0) or (pc < 0.0 and mob > 0.0):
+        return "divergent", "Lệch pha PC vs Mobile"
+    if pc > 0.0 and mob > 0.0:
+        return "sync_up", "Đồng pha Tăng PC & Mobile"
+    if pc < 0.0 and mob < 0.0:
+        return "sync_down", "Đồng pha Giảm PC & Mobile"
+    return "mixed", "So sánh Biến động PC vs Mobile"

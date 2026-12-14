@@ -148,8 +148,16 @@ def test_e2e_cli_golden_no_llm_and_mock_gemini(tmp_path, monkeypatch):
 
     class _FakeModels:
         def generate_content(self, *, model, contents, config):
+            facts_block = contents.split("Facts hợp lệ (eligible=True):\n", 1)[1].split(
+                "\n\nFindings liên quan:", 1
+            )[0]
             for (sid, sec), draft in canned_by_target.items():
                 if f"slide_id={sid!r}, section_key={sec!r}" in contents:
+                    for cl in draft.claims:
+                        for fid in cl.fact_ids:
+                            assert fid in facts_block, (
+                                f"Fact {fid!r} required by mock ({sid}, {sec}) is missing from prompt slice!"
+                            )
                     return SimpleNamespace(text=draft.model_dump_json())
             raise AssertionError(f"Unexpected prompt target: {contents[:160]}")
 
@@ -182,6 +190,9 @@ def test_e2e_cli_golden_no_llm_and_mock_gemini(tmp_path, monkeypatch):
     run_dir_llm = out_llm / "thanhnien_20261102_20261115"
     assert (run_dir_llm / "report.pptx").exists()
     assert (run_dir_llm / "audit" / "llm_trace.json").exists()
+    llm_traces = json.loads((run_dir_llm / "audit" / "llm_trace.json").read_text(encoding="utf-8"))
+    assert len(llm_traces) == len(LLM_TARGET_SECTIONS)
+    assert all(t.get("qa_passed") is True and "error" not in t for t in llm_traces)
     manifest_llm = json.loads((run_dir_llm / "audit" / "run_manifest.json").read_text(encoding="utf-8"))
     assert manifest_llm["narrative_source"] == "gemini"
     assert manifest_llm["model_id"] == "gemini-2.5-flash-mock"
@@ -325,3 +336,24 @@ def test_e2e_cli_error_paths(tmp_path, capsys, monkeypatch):
     err4 = capsys.readouterr().err
     assert c4 != 0
     assert "GEMINI_API_KEY" in err4
+
+
+def test_e2e_cli_legacy_notebook_compat_prints_exit_depth_and_alg(tmp_path, capsys):
+    out_leg = tmp_path / "out_legacy"
+    code = cli.main(
+        [
+            "--site",
+            "thanhnien",
+            "--latest",
+            "--charts-only",
+            "--legacy-notebook-compat",
+            "--out-dir",
+            str(out_leg),
+        ]
+    )
+    assert code == 0
+    out_txt = capsys.readouterr().out
+    assert "Đối soát Legacy Notebook (.mean() vs Weighted D1):" in out_txt
+    assert "Đối soát Legacy Notebook (Nhóm ALG/Phi-thuật toán _per cũ vs Định nghĩa sạch):" in out_txt
+    assert "-5.10% vs -5.03%" in out_txt
+    assert "+5.39% vs +5.42%" in out_txt

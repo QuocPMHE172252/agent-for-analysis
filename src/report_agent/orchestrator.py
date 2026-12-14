@@ -59,6 +59,7 @@ class PipelineResult:
     audit_result: Optional[AuditExportResult] = None
     pptx_path: Optional[Path] = None
     legacy_compat_rows: list[dict[str, Any]] = field(default_factory=list)
+    legacy_alg_rows: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _build_legacy_compat_rows(bundle: MetricsBundle) -> list[dict[str, Any]]:
@@ -74,6 +75,24 @@ def _build_legacy_compat_rows(bundle: MetricsBundle) -> list[dict[str, Any]]:
                 "exit_view_pct_legacy": r.exit_view_pct_legacy,
                 "click_depth_weighted": r.click_depth,
                 "click_depth_legacy": r.click_depth_legacy,
+            }
+        )
+    return rows
+
+
+def _build_legacy_alg_rows(bundle: MetricsBundle) -> list[dict[str, Any]]:
+    """Build 1:1 notebook-compatible ALG vs non-ALG (_per legacy vs clean) comparison rows."""
+    rows: list[dict[str, Any]] = []
+    for r in bundle.alg_comparison:
+        rows.append(
+            {
+                "device": r.device,
+                "group_key": r.group_key,
+                "group_label": r.group_label,
+                "click_wow_pct_clean": r.click_wow_pct,
+                "click_wow_pct_legacy": r.click_wow_pct_legacy,
+                "ctp_wow_pct_clean": r.ctp_wow_pct,
+                "ctp_wow_pct_legacy": r.ctp_wow_pct_legacy,
             }
         )
     return rows
@@ -125,6 +144,7 @@ def run_pipeline(
     charts_result = generate_all_charts(dataset, bundle, site_config, charts_dir)
 
     legacy_compat_rows = _build_legacy_compat_rows(bundle) if options.legacy_notebook_compat else []
+    legacy_alg_rows = _build_legacy_alg_rows(bundle) if options.legacy_notebook_compat else []
 
     if options.charts_only:
         return PipelineResult(
@@ -135,6 +155,7 @@ def run_pipeline(
             deck_spec=deck_spec,
             charts_result=charts_result,
             legacy_compat_rows=legacy_compat_rows,
+            legacy_alg_rows=legacy_alg_rows,
         )
 
     # Narrative stage (Gemini + QA retry<=2 + Fallback, or direct Fallback with --no-llm)
@@ -221,4 +242,5 @@ def run_pipeline(
         audit_result=audit_result,
         pptx_path=pptx_path,
         legacy_compat_rows=legacy_compat_rows,
+        legacy_alg_rows=legacy_alg_rows,
     )

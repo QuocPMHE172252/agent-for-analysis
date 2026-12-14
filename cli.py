@@ -1,0 +1,137 @@
+"""CLI entrypoint for End-to-End Analytics Report Agent (Day 6: charts, narrative/QA/fallback, audit & 14-slide PPTX)."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+from typing import Optional, Sequence
+
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parent
+SRC_DIR = ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from report_agent.data.local_provider import DataQualityError
+from report_agent.formatting import format_decimal, format_pct, format_signed_pct
+from report_agent.llm.client import LlmClientError, MissingApiKeyError
+from report_agent.orchestrator import PipelineOptions, run_pipeline
+from report_agent.period import PeriodValidationError
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="report-agent",
+        description="CLI tạo biểu đồ, audit trail và báo cáo phân tích Box Rec (14 ngày Thứ 2 → Chủ nhật).",
+    )
+    parser.add_argument("--site", default="thanhnien", help="Mã site trong knowledge/sites/<site>.yaml.")
+    parser.add_argument("--data-dir", default=None, help="Thư mục chứa file export .xlsx/.csv.")
+    parser.add_argument("--web-file", action="append", default=None, help="Đường dẫn file Website Overview (.xlsx/.csv).")
+    parser.add_argument("--box-file", action="append", default=None, help="Đường dẫn file Box Rec Overview (.xlsx/.csv).")
+    parser.add_argument("--from", dest="date_from", default=None, help="Ngày bắt đầu kỳ (YYYY-MM-DD, phải là Thứ 2).")
+    parser.add_argument("--to", dest="date_to", default=None, help="Ngày kết thúc kỳ (YYYY-MM-DD, phải là Chủ nhật).")
+    parser.add_argument("--latest", action="store_true", help="Tự chọn kỳ 14 ngày T2–CN mới nhất theo cột Date.")
+    parser.add_argument("--charts-only", action="store_true", help="Chỉ sinh 5 biểu đồ PNG (200 DPI) vào thư mục output.")
+    parser.add_argument("--no-llm", action="store_true", help="Chạy chế độ deterministic fallback không gọi Gemini API.")
+    parser.add_argument("--skip-slides", action="store_true", help="Xuất biểu đồ, narrative/QA và thư mục audit/ (bỏ qua xuất .pptx).")
+    parser.add_argument("--verify-strict", action="store_true", help="Nâng mức cảnh báo ngày cuối dở dang (Gate #6) thành FAIL.")
+    parser.add_argument("--legacy-notebook-compat", action="store_true", help="In thêm bảng đối soát 1:1 theo .mean() của notebook gốc.")
+    parser.add_argument("--period-notes", default=None, help="Đường dẫn file ghi chú sự kiện kỳ chạy (tùy chọn).")
+    parser.add_argument("--dataset-tag", choices=["REAL", "SYNTHETIC"], default="REAL", help="Nhãn nguồn dữ liệu ghi vào run_manifest.json.")
+    parser.add_argument("--out-dir", default="out", help="Thư mục gốc lưu output (mặc định: out).")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    load_dotenv(override=False)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    site_yaml = ROOT / "knowledge" / "sites" / f"{args.site}.yaml"
+    if not site_yaml.exists():
+        print(f"Lỗi: Không tìm thấy cấu hình site '{site_yaml}'.", file=sys.stderr)
+        return 1
+
+    data_dir: Optional[Path] = None
+    if not (args.web_file or args.box_file):
+        raw_dir = args.data_dir or os.getenv("DATA_DIR", "data/golden")
+        p = Path(raw_dir)
+        data_dir = p if p.is_absolute() else (ROOT / p)
+
+    options = PipelineOptions(
+        site_id=args.site,
+        data_dir=data_dir,
+        web_files=args.web_file,
+        box_files=args.box_file,
+        date_from=args.date_from,
+        date_to=args.date_to,
+        latest=args.latest,
+        charts_only=args.charts_only,
+        no_llm=args.no_llm,
+        skip_slides=args.skip_slides,
+        verify_strict=args.verify_strict,
+        legacy_notebook_compat=args.legacy_notebook_compat,
+        dataset_tag=args.dataset_tag,
+        out_dir=args.out_dir,
+        period_notes_path=args.period_notes,
+    )
+
+    try:
+        result = run_pipeline(options)
+    except (
+        PeriodValidationError,
+        DataQualityError,
+        MissingApiKeyError,
+        LlmClientError,
+        FileNotFoundError,
+        ValueError,
+    ) as exc:
+        print(f"Lỗi: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Kỳ báo cáo: {result.dataset.period.labels.full_label} ({result.dataset.period.labels.slug})")
+    print(f"Đã xuất {len(result.charts_result.artifacts)} biểu đồ PNG (200 DPI) tại: {result.charts_result.output_dir}")
+    for cid, artifact in result.charts_result.artifacts.items():
+        print(f"  - {cid}: {artifact.path}")
+
+    if result.legacy_compat_rows:
+        print("Đối soát Legacy Notebook (.mean() vs Weighted D1):")
+        for row in result.legacy_compat_rows:
+            print(
+                f"  - {row['device']}/{row['box_id']}: "
+                f"Exit {format_pct(row['exit_view_pct_legacy'])} vs {format_pct(row['exit_view_pct_weighted'])} | "
+                f"Depth {format_decimal(row['click_depth_legacy'])} vs {format_decimal(row['click_depth_weighted'])}"
+            )
+    if result.legacy_alg_rows:
+        print("Đối soát Legacy Notebook (Nhóm ALG/Phi-thuật toán _per cũ vs Định nghĩa sạch):")
+        for row in result.legacy_alg_rows:
+            print(
+                f"  - {row['device']}/{row['group_key']} ({row['group_label']}): "
+                f"Click WoW {format_signed_pct(row['click_wow_pct_legacy'])} vs {format_signed_pct(row['click_wow_pct_clean'])} | "
+                f"CTP WoW {format_signed_pct(row['ctp_wow_pct_legacy'])} vs {format_signed_pct(row['ctp_wow_pct_clean'])}"
+            )
+
+    if args.charts_only:
+        return 0
+
+    if result.audit_result is not None:
+        m = result.audit_result.manifest
+        print(f"Narrative source: {m.narrative_source} (model={m.model_id or 'none'})")
+        print(f"Audit JSON ({len(result.audit_result.json_files)} files) & CSV ({len(result.audit_result.csv_files)} files): {result.audit_result.audit_dir}")
+        print(f"  - run_manifest.json: {result.audit_result.json_files['run_manifest.json']}")
+
+    if result.pptx_path is not None:
+        print(f"Đã xuất báo cáo PowerPoint (14 slides) tại: {result.pptx_path}")
+
+    if not args.skip_slides and result.pptx_path is None:
+        print("Lỗi: Không tạo được file báo cáo PowerPoint.", file=sys.stderr)
+        return 2
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

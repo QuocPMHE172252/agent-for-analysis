@@ -242,7 +242,7 @@ def build_fallback_section(
         else:
             claims = [
                 _static_claim("Đối đầu Tin liên quan: BTV vs Thuật toán (ALG)."),
-                _static_claim("Lệch pha PC vs Mobile & kiểm định độ bền 7 cặp cùng-thứ."),
+                _static_claim("So sánh biến động PC vs Mobile & kiểm định độ bền 7 cặp cùng-thứ."),
                 _static_claim("Phụ lục kiểm toán dữ liệu & run_manifest.json."),
             ]
         return StructuredSlideDraft(slide_id=slide_id, section_key=section_key, claims=claims)
@@ -300,6 +300,7 @@ def build_fallback_section(
                         "detail.pc.ctr.wow",
                         "detail.pc.ctr.w1",
                         "detail.pc.ctr.w2",
+                        "detail.pc.growth_ratio.wow",
                         "traffic.pc.pv.wow",
                     ],
                 ),
