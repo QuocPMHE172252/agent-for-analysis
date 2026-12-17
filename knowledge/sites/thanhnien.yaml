@@ -7,6 +7,8 @@ metadata:
   layout_version: "pc_v1_mob_unknown"
   valid_from: "2026-01-01"
   valid_to: null
+  domain_values: ["thanhnien"]
+  detail_prefix_label: "tn_detail_*"
 
 devices:
   pc: "PC (Desktop)"
@@ -21,6 +23,7 @@ registry:
   boxes:
     - box_id: stream
       display_name: "Đọc thêm (Stream)"
+      short_name: "Đọc thêm"
       pc_patterns:
         - "^tn_detail_stream$"
       mob_patterns:
@@ -36,6 +39,7 @@ registry:
 
     - box_id: foryou2
       display_name: "Dành cho bạn - bot (ALG)"
+      short_name: "Dành cho bạn - bot"
       pc_patterns:
         - "^tn_detail_foryou2_pc_per$"
       mob_patterns:
@@ -51,6 +55,7 @@ registry:
 
     - box_id: related_btv
       display_name: "Tin liên quan (BTV)"
+      short_name: "Tin liên quan (BTV)"
       pc_patterns:
         - "^tn_detail_tinlienquan$"
       mob_patterns:
@@ -66,6 +71,7 @@ registry:
 
     - box_id: cothebanquantam
       display_name: "Có thể bạn quan tâm (ALG)"
+      short_name: "Có thể bạn quan tâm"
       pc_patterns:
         - "^tn_detail_cothebanquantam_pc_per$"
       mob_patterns:
@@ -81,6 +87,7 @@ registry:
 
     - box_id: foryou1
       display_name: "Dành cho bạn - top (ALG)"
+      short_name: "Dành cho bạn - top"
       pc_patterns:
         - "^tn_detail_foryou1_pc_per$"
       mob_patterns:
@@ -96,6 +103,7 @@ registry:
 
     - box_id: related_alg
       display_name: "Tin liên quan (ALG)"
+      short_name: "Tin liên quan (ALG)"
       pc_patterns:
         - "^tn_detail_tinlienquan_pc_per$"
       mob_patterns:
@@ -111,6 +119,7 @@ registry:
 
     - box_id: tindocnhieu
       display_name: "Tin đọc nhiều (ALG)"
+      short_name: "Tin đọc nhiều"
       pc_patterns:
         - "^tn_detail_tindocnhieu_pc_per$"
       mob_patterns:
@@ -126,6 +135,7 @@ registry:
 
     - box_id: dongsukien
       display_name: "Dòng sự kiện (dongsukien)"
+      short_name: "Dòng sự kiện"
       pc_patterns:
         - "^tn_detail_dongsukien$"
       mob_patterns:
@@ -141,6 +151,7 @@ registry:
 
     - box_id: boxcate_1_13
       display_name: "Cụm 13 box chuyên mục (boxcate1–13)"
+      short_name: "Cụm boxcate1–13"
       pc_patterns:
         - "^tn_detail_boxcate([1-9]|1[0-3])$"
       mob_patterns:
@@ -331,6 +342,7 @@ lever_rules:
   - lever_id: waste_view_boxcate
     finding_types: ["waste_view"]
     device_scope: both
+    box_ids: ["boxcate_1_13"]
     title: "Tinh gọn cụm 13 box chuyên mục (boxcate1–13) hiệu suất thấp"
     action: "Rà soát giữ lại các boxcate có nhu cầu đọc thực chất hoặc gộp cụm cuối trang để giảm tỷ trọng impression lãng phí và nhường không gian cho box chuyển đổi cao."
     constraints:
@@ -349,6 +361,7 @@ lever_rules:
   - lever_id: mobile_alg_decline
     finding_types: ["mover_contrib", "detail_vs_baseline"]
     device_scope: mob
+    mover_directions: ["negative"]
     title: "Kiểm tra biến động thuật toán cá nhân hóa trên Mobile"
     action: "Rà soát log đề xuất và tỷ lệ lặp chủ đề/độ tươi bài viết của các box ALG suy giảm trên Mobile để tách bạch nguyên nhân suy giảm nội tại với biến động traffic nền."
     constraints:
@@ -358,6 +371,7 @@ lever_rules:
   - lever_id: tindocnhieu_weak
     finding_types: ["tier_box_weak", "mover_contrib"]
     device_scope: both
+    box_ids: ["tindocnhieu"]
     title: "Làm mới định dạng box Tin đọc nhiều (ALG)"
     action: "Thử nghiệm bổ sung thumbnail nhỏ hoặc tín hiệu ngữ cảnh chuyên mục cho danh sách Tin đọc nhiều nhằm cải thiện tỷ lệ tương tác."
     constraints:
@@ -367,6 +381,7 @@ lever_rules:
   - lever_id: foryou1_retention_role
     finding_types: ["retention_proxy", "mover_single_day_dominated"]
     device_scope: both
+    box_ids: ["foryou1"]
     title: "Duy trì vai trò giữ chân giữa thân bài của Dành cho bạn - top"
     action: "Tiếp tục theo dõi chỉ số Exit View (%) và kiểm định độ bền theo cặp cùng-thứ thay vì tối ưu CTR đơn thuần; đối soát các ngày đột biến trước khi kết luận xu hướng."
     constraints:
@@ -407,3 +422,12 @@ forbidden_claim_patterns:
     pattern: "(dải\\s*3\\s*banner|3\\s*banner\\s*QC|tầng\\s*[1-5]|giữa thân bài|dưới bình luận|funnel drop|sụt\\s*53[\\.,]3%)"
     scope: mob_claim
     reason: "ui_layout.mob.status == unknown; cấm mọi nhận định về vị trí UI, funnel drop và banner QC trên Mobile."
+
+qa_whitelist_patterns:
+  - "\\bboxcate\\s*1\\s*[–\\-]\\s*13\\b"
+  - "\\b3\\s*banner\\s*QC\\b"
+  - "\\b7\\s*ảnh\\b"
+  - "\\b5\\s*tầng\\b"
+
+footnotes:
+  fig5: "Phạm vi: 7 box gợi ý chính; loại trừ Dòng sự kiện và cụm 13 box chuyên mục (boxcate1–13) do nhóm phụ/nền nhỏ."

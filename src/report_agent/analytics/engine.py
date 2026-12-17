@@ -9,7 +9,7 @@ from typing import Any, Literal, Optional
 import pandas as pd
 
 from report_agent.data.base import LoadedDataset
-from report_agent.data.local_provider import BoxRegistryClassifier
+from report_agent.data.local_provider import BoxRegistryClassifier, build_detail_mask
 from report_agent.formatting import (
     compute_direction,
     format_abs_pct,
@@ -47,6 +47,7 @@ from report_agent.schemas import (
     SiteConfig,
     TrafficSummaryRow,
     UserClickAuditRow,
+    derive_detail_prefix_label,
 )
 
 _DEVICES: tuple[str, ...] = ("pc", "mob")
@@ -78,8 +79,17 @@ def _col_mean(df: pd.DataFrame, col: str) -> Optional[float]:
     return to_py_float(val, allow_none=False)
 
 
-def _detail_df(box_df: pd.DataFrame, device: Optional[str] = None) -> pd.DataFrame:
-    mask = box_df["Box Name"].astype(str).str.startswith("tn_detail_", na=False)
+def _detail_df(
+    box_df: pd.DataFrame,
+    site_config: Optional[SiteConfig] = None,
+    device: Optional[str] = None,
+) -> pd.DataFrame:
+    if site_config is not None:
+        mask = build_detail_mask(box_df, site_config)
+    elif "table_bucket" in box_df.columns:
+        mask = ~box_df["table_bucket"].isin(_NON_DETAIL_BUCKETS)
+    else:
+        mask = box_df["Box Name"].astype(str).str.startswith("tn_detail_", na=False)
     if device is not None:
         mask = mask & (box_df["Type"] == device)
     return box_df.loc[mask]
@@ -108,11 +118,12 @@ def verify_partition_and_reconcile(
     aux_buckets = {b.table_bucket for b in site_config.registry.boxes if b.group == "other_detail"}
     allowed_detail_buckets = main_buckets | {"cross_device_known", "unmapped_detail"}
 
-    is_detail = partitioned["Box Name"].astype(str).str.startswith("tn_detail_", na=False)
+    is_detail = build_detail_mask(partitioned, site_config)
     bad_detail = partitioned.loc[is_detail & ~partitioned["table_bucket"].isin(allowed_detail_buckets)]
     if not bad_detail.empty:
+        detail_label = derive_detail_prefix_label(site_config)
         raise ValueError(
-            f"Phát hiện dòng tn_detail_* rơi ngoài bucket hợp lệ: "
+            f"Phát hiện dòng {detail_label} rơi ngoài bucket hợp lệ: "
             f"{bad_detail['Box Name'].unique().tolist()}"
         )
     bad_non_detail = partitioned.loc[~is_detail & ~partitioned["table_bucket"].isin(_NON_DETAIL_BUCKETS)]
@@ -220,6 +231,7 @@ def verify_partition_and_reconcile(
                 },
             },
             "chart3_vs_kpi": {
+                "rec_box_count": to_py_int(len(rec_buckets)),
                 "rec7_click_14d": rec7_click,
                 "cross_device_click_14d": cd_click,
                 "unmapped_rec_click_14d": unm_rec_click,
@@ -306,13 +318,14 @@ def compute_traffic_summary(
 def compute_detail_overview(
     box_df: pd.DataFrame,
     traffic_summary: list[TrafficSummaryRow],
+    site_config: Optional[SiteConfig] = None,
 ) -> list[DetailOverviewRow]:
-    """Compute overall Detail Page KPIs (all tn_detail_* rows per device)."""
+    """Compute overall Detail Page KPIs (all detail prefix rows per device)."""
     traffic_by_dev = {row.device: row for row in traffic_summary}
     rows: list[DetailOverviewRow] = []
 
     for dev in _DEVICES:
-        det = _detail_df(box_df, dev)
+        det = _detail_df(box_df, site_config, device=dev)
         w1 = det[det["week_index"] == 1]
         w2 = det[det["week_index"] == 2]
 
@@ -407,7 +420,7 @@ def compute_alg_comparison(
     rows: list[AlgComparisonRow] = []
 
     for dev in _DEVICES:
-        det = _detail_df(box_df, dev)
+        det = _detail_df(box_df, site_config, device=dev)
         clean_pool = det[det["table_bucket"] != "cross_device_known"]
 
         clean_groups = {
@@ -870,7 +883,7 @@ def compute_box_kpi_rows(
     applied_overrides: list[dict[str, Any]] = []
 
     for dev in _DEVICES:
-        det = _detail_df(box_df, dev)
+        det = _detail_df(box_df, site_config, device=dev)
         tot_detail_view_14d = _col_sum(det, "Total View")
         tot_detail_click_14d = _col_sum(det, "Total Click")
         tot_detail_click_w1 = _col_sum(det[det["week_index"] == 1], "Total Click")
@@ -934,7 +947,7 @@ def run_analytics_part1(
     """Execute Day 2 deterministic analytics (reconciliation, KPI tables, 2-tier classification)."""
     reconciliation = verify_partition_and_reconcile(dataset.box_df, site_config)
     traffic_summary, baseline_state = compute_traffic_summary(dataset.web_df, site_config)
-    detail_overview = compute_detail_overview(dataset.box_df, traffic_summary)
+    detail_overview = compute_detail_overview(dataset.box_df, traffic_summary, site_config=site_config)
     internal_share = compute_internal_share(dataset.box_df, site_config)
     alg_comparison = compute_alg_comparison(dataset.box_df, site_config)
     user_click_audit = extract_user_click_audit(dataset.web_df, dataset.box_df)
@@ -970,9 +983,11 @@ def _box_daily_clicks(
     box_df: pd.DataFrame,
     device: str,
     table_bucket: str,
+    site_config: SiteConfig,
 ) -> dict[Any, float]:
+    detail_mask = build_detail_mask(box_df, site_config)
     sub = box_df[
-        box_df["Box Name"].astype(str).str.startswith("tn_detail_", na=False)
+        detail_mask
         & (box_df["Type"] == device)
         & (box_df["table_bucket"] == table_bucket)
     ]
@@ -993,7 +1008,7 @@ def compute_box_robustness(
         order_attr = "display_order_pc" if dev == "pc" else "display_order_mob"
         ordered_boxes = sorted(site_config.registry.boxes, key=lambda b: getattr(b, order_attr))
         for box in ordered_boxes:
-            daily = _box_daily_clicks(box_df, dev, box.table_bucket)
+            daily = _box_daily_clicks(box_df, dev, box.table_bucket, site_config)
             pairs: list[tuple[int, Any, Any, float, float, float]] = []
             for offset in range(7):
                 d1 = period.w1_start + timedelta(days=offset)
@@ -1055,7 +1070,7 @@ def detect_box_weekday_outliers(
     for dev in _DEVICES:
         for box in site_config.registry.boxes:
             kpi = kpi_map[(dev, box.box_id)]
-            daily = _box_daily_clicks(box_df, dev, box.table_bucket)
+            daily = _box_daily_clicks(box_df, dev, box.table_bucket, site_config)
             w1_tot = sum(daily.get(period.w1_start + timedelta(days=i), 0.0) for i in range(7))
             w2_tot = sum(daily.get(period.w2_start + timedelta(days=i), 0.0) for i in range(7))
             week_delta = abs(w2_tot - w1_tot)
@@ -1121,8 +1136,14 @@ def compute_btv_vs_alg(
     rows: list[BtvVsAlgRow] = []
 
     for dev in _DEVICES:
-        btv = kpi_map[(dev, btv_box.box_id)]
-        alg = kpi_map[(dev, alg_box.box_id)]
+        btv_patterns = btv_box.pc_patterns if dev == "pc" else btv_box.mob_patterns
+        alg_patterns = alg_box.pc_patterns if dev == "pc" else alg_box.mob_patterns
+        if not btv_patterns or not alg_patterns:
+            continue
+        btv = kpi_map.get((dev, btv_box.box_id))
+        alg = kpi_map.get((dev, alg_box.box_id))
+        if btv is None or alg is None or btv.total_view_14d <= 0.0 or alg.total_view_14d <= 0.0:
+            continue
         ctr_ratio = (
             safe_div(btv.ctr_pct, alg.ctr_pct)
             if (btv.ctr_pct is not None and alg.ctr_pct is not None)
@@ -1167,12 +1188,13 @@ def compute_pc_funnel_retention(
     site_config: SiteConfig,
 ) -> list[FunnelRetentionRow]:
     """Compute UI funnel retention strictly for PC (Mobile UI is unknown -> disabled)."""
-    if site_config.ui_layout.pc.status != "verified":
+    pc_layout = site_config.ui_layout.pc
+    if pc_layout.status != "verified" or not pc_layout.allow_funnel_claims or not pc_layout.funnel_pairs:
         return []
 
     pc_map = {r.box_id: r for r in kpi_rows if r.device == "pc"}
     rows: list[FunnelRetentionRow] = []
-    for pair in site_config.ui_layout.pc.funnel_pairs:
+    for pair in pc_layout.funnel_pairs:
         if not pair.expect_monotone:
             continue
         up = pc_map.get(pair.upstream_box)
@@ -1237,7 +1259,7 @@ def compute_movers_and_waterfall(
     summaries: dict[str, DeviceMoversSummary] = {}
 
     for dev in _DEVICES:
-        det = _detail_df(box_df, dev)
+        det = _detail_df(box_df, site_config, device=dev)
         tot_click_w1 = _col_sum(det[det["week_index"] == 1], "Total Click")
         unm_df = det[det["table_bucket"] == "unmapped_detail"]
         unm_w1 = _col_sum(unm_df[unm_df["week_index"] == 1], "Total Click")
@@ -1703,14 +1725,9 @@ def _resolve_lever_id(
 
     filtered = []
     for lr in candidates:
-        lid = lr.lever_id
-        if "foryou1" in lid and box_id != "foryou1":
+        if lr.box_ids and box_id not in lr.box_ids:
             continue
-        if "tindocnhieu" in lid and box_id != "tindocnhieu":
-            continue
-        if "boxcate" in lid and box_id != "boxcate_1_13":
-            continue
-        if lid == "mobile_alg_decline" and finding_type == "mover_contrib" and group == "positive":
+        if lr.mover_directions and group is not None and group not in lr.mover_directions:
             continue
         filtered.append(lr)
 
@@ -1768,6 +1785,8 @@ def generate_findings_and_top_findings(
 
     # 2. Structural findings: BTV vs ALG, Waste View, PC Funnel
     for ba in btv_vs_alg:
+        if ba.ctr_ratio is None or ba.ctp_ratio is None:
+            continue
         ratio = ba.ctr_ratio or 1.0
         sal = ba.alg_view_share_pct * math.log(max(ratio, 1.0))
         ftype = "btv_vs_alg_matched" if ba.exposure_matched else "btv_vs_alg_unmatched"
@@ -1926,7 +1945,7 @@ def run_analytics(
     """Execute complete deterministic analytics (Part 1 + Part 2: robustness, facts, salience)."""
     reconciliation = verify_partition_and_reconcile(dataset.box_df, site_config)
     traffic_summary, baseline_state = compute_traffic_summary(dataset.web_df, site_config)
-    detail_overview = compute_detail_overview(dataset.box_df, traffic_summary)
+    detail_overview = compute_detail_overview(dataset.box_df, traffic_summary, site_config=site_config)
     internal_share = compute_internal_share(dataset.box_df, site_config)
     alg_comparison = compute_alg_comparison(dataset.box_df, site_config)
     user_click_audit = extract_user_click_audit(dataset.web_df, dataset.box_df)

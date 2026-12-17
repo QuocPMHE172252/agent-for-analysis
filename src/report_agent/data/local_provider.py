@@ -10,7 +10,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Optional, Sequence, Union
+from typing import Any, Iterable, Literal, Optional, Sequence, Union
 
 import numpy as np
 import pandas as pd
@@ -236,6 +236,14 @@ class BoxRegistryClassifier:
         return out
 
 
+def build_detail_mask(box_df: pd.DataFrame, site_config: SiteConfig) -> pd.Series:
+    """Return a boolean mask selecting rows matching site_config.registry.chart3_prefixes.detail_pattern."""
+    if box_df.empty:
+        return pd.Series(dtype=bool, index=box_df.index)
+    rx = re.compile(site_config.registry.chart3_prefixes.detail_pattern)
+    return box_df["Box Name"].astype(str).map(lambda s: bool(rx.match(s))).astype(bool)
+
+
 class LocalDataProvider(DataProvider):
     """Loads local Metabase .xlsx/.csv exports and enforces all 8 Data Quality Gates."""
 
@@ -318,10 +326,11 @@ class LocalDataProvider(DataProvider):
         except zipfile.BadZipFile as exc:
             raise ValueError(f"File Excel không hợp lệ '{path.name}': {exc}") from exc
 
-    def _read_single_file(self, path: Path) -> pd.DataFrame:
+    @staticmethod
+    def _read_single_file(path: Path) -> pd.DataFrame:
         suffix = path.suffix.lower()
         if suffix == ".xlsx":
-            self._check_xlsx_1904(path)
+            LocalDataProvider._check_xlsx_1904(path)
             with warnings.catch_warnings():
                 warnings.filterwarnings(
                     "ignore",
@@ -698,7 +707,14 @@ class LocalDataProvider(DataProvider):
         # ------------------------------------------------------------------
         # Gate #7 (Early part): Domain filter & Device Type split/isolation
         # ------------------------------------------------------------------
-        foreign_web = web_df[web_df["Domain"] != site_id]
+        allowed_domains = {
+            d.strip()
+            for d in (self.site_config.metadata.domain_values or [site_id])
+            if d and d.strip()
+        } or {site_id}
+        allowed_domains_label = ", ".join(sorted(allowed_domains))
+
+        foreign_web = web_df[~web_df["Domain"].isin(allowed_domains)]
         if not foreign_web.empty:
             issues.append(
                 QualityIssue(
@@ -706,15 +722,15 @@ class LocalDataProvider(DataProvider):
                     severity="WARN",
                     code="FOREIGN_DOMAIN_WEB",
                     message=(
-                        f"Bảng Website có {len(foreign_web)} dòng thuộc Domain khác '{site_id}': "
+                        f"Bảng Website có {len(foreign_web)} dòng thuộc Domain ngoài [{allowed_domains_label}]: "
                         f"{sorted(foreign_web['Domain'].unique().tolist())}; đã loại khỏi phân tích."
                     ),
                     details={"domains": sorted(foreign_web["Domain"].unique().tolist()), "rows": int(len(foreign_web))},
                 )
             )
-            web_df = web_df[web_df["Domain"] == site_id].copy()
+            web_df = web_df[web_df["Domain"].isin(allowed_domains)].copy()
 
-        foreign_box = box_df[box_df["Domain"] != site_id]
+        foreign_box = box_df[~box_df["Domain"].isin(allowed_domains)]
         if not foreign_box.empty:
             issues.append(
                 QualityIssue(
@@ -722,13 +738,13 @@ class LocalDataProvider(DataProvider):
                     severity="WARN",
                     code="FOREIGN_DOMAIN_BOX",
                     message=(
-                        f"Bảng Box Rec có {len(foreign_box)} dòng thuộc Domain khác '{site_id}': "
+                        f"Bảng Box Rec có {len(foreign_box)} dòng thuộc Domain ngoài [{allowed_domains_label}]: "
                         f"{sorted(foreign_box['Domain'].unique().tolist())}; đã loại khỏi phân tích."
                     ),
                     details={"domains": sorted(foreign_box["Domain"].unique().tolist()), "rows": int(len(foreign_box))},
                 )
             )
-            box_df = box_df[box_df["Domain"] == site_id].copy()
+            box_df = box_df[box_df["Domain"].isin(allowed_domains)].copy()
 
         # Unknown device types
         unknown_web_types = web_df[~web_df["Type"].isin(["pc", "mob", "others"])]
@@ -938,7 +954,7 @@ class LocalDataProvider(DataProvider):
                             severity="WARN",
                             code="NAN_CLICK_LOW_CTR_BOX",
                             message=(
-                                f"Có {len(low_ctr_warn_rows)} dòng cụm boxcate có Total Click = NaN ở "
+                                f"Có {len(low_ctr_warn_rows)} dòng nhóm box CTR thấp có Total Click = NaN ở "
                                 f"Total View >= {limits.nan_click_view_fail:,} (nhưng < {limits.nan_click_low_ctr_view_fail:,}); "
                                 "đã điền 0.0."
                             ),
@@ -1031,7 +1047,7 @@ class LocalDataProvider(DataProvider):
             ) from exc
 
         bucket_summaries: list[BucketSummary] = []
-        detail_mask_all = box_df["Box Name"].str.startswith("tn_detail_", na=False)
+        detail_mask_all = build_detail_mask(box_df, self.site_config)
 
         for dev in ("pc", "mob"):
             dev_df = box_df[box_df["Type"] == dev]
@@ -1064,8 +1080,9 @@ class LocalDataProvider(DataProvider):
                 )
 
                 if bucket_name == "unmapped_detail" and not b_df.empty:
-                    assert v_share_det is not None and c_share_det is not None
-                    if v_share_det > limits.unmapped_view_fail or c_share_det > limits.unmapped_click_fail:
+                    v_share_val = v_share_det or 0.0
+                    c_share_val = c_share_det or 0.0
+                    if v_share_val > limits.unmapped_view_fail or c_share_val > limits.unmapped_click_fail:
                         issues.append(
                             QualityIssue(
                                 gate=8,
@@ -1073,40 +1090,41 @@ class LocalDataProvider(DataProvider):
                                 code="UNMAPPED_DETAIL_EXCEEDED",
                                 message=(
                                     f"[{dev.upper()}] Nhóm unmapped_detail vượt ngưỡng cho phép: "
-                                    f"{v_share_det:.2f}% view (ngưỡng fail > {limits.unmapped_view_fail}%), "
-                                    f"{c_share_det:.2f}% click (ngưỡng fail > {limits.unmapped_click_fail}%). "
+                                    f"{v_share_val:.2f}% view (ngưỡng fail > {limits.unmapped_view_fail}%), "
+                                    f"{c_share_val:.2f}% click (ngưỡng fail > {limits.unmapped_click_fail}%). "
                                     f"Boxes: {b_names}."
                                 ),
-                                details={"device": dev, "view_share_pct": v_share_det, "click_share_pct": c_share_det, "boxes": b_names},
+                                details={"device": dev, "view_share_pct": v_share_val, "click_share_pct": c_share_val, "boxes": b_names},
                             )
                         )
-                    elif v_share_det > limits.unmapped_view_warn:
+                    elif v_share_val > limits.unmapped_view_warn:
                         issues.append(
                             QualityIssue(
                                 gate=8,
                                 severity="WARN",
                                 code="UNMAPPED_DETAIL_WARN",
                                 message=(
-                                    f"[{dev.upper()}] Nhóm unmapped_detail đạt {v_share_det:.2f}% view "
+                                    f"[{dev.upper()}] Nhóm unmapped_detail đạt {v_share_val:.2f}% view "
                                     f"(> {limits.unmapped_view_warn}%). Boxes: {b_names}."
                                 ),
-                                details={"device": dev, "view_share_pct": v_share_det, "boxes": b_names},
+                                details={"device": dev, "view_share_pct": v_share_val, "boxes": b_names},
                             )
                         )
 
                 if bucket_name == "cross_device_known" and not b_df.empty:
-                    assert v_share_det is not None and c_share_det is not None
-                    if v_share_det > limits.cross_device_view_warn or c_share_det > limits.cross_device_click_warn:
+                    v_share_val = v_share_det or 0.0
+                    c_share_val = c_share_det or 0.0
+                    if v_share_val > limits.cross_device_view_warn or c_share_val > limits.cross_device_click_warn:
                         issues.append(
                             QualityIssue(
                                 gate=8,
                                 severity="WARN",
                                 code="CROSS_DEVICE_HIGH",
                                 message=(
-                                    f"[{dev.upper()}] Nhóm cross_device_known cao: {v_share_det:.2f}% view, "
-                                    f"{c_share_det:.2f}% click."
+                                    f"[{dev.upper()}] Nhóm cross_device_known cao: {v_share_val:.2f}% view, "
+                                    f"{c_share_val:.2f}% click."
                                 ),
-                                details={"device": dev, "view_share_pct": v_share_det, "click_share_pct": c_share_det},
+                                details={"device": dev, "view_share_pct": v_share_val, "click_share_pct": c_share_val},
                             )
                         )
 
@@ -1197,3 +1215,155 @@ class LocalDataProvider(DataProvider):
             period=period,
             quality_report=report,
         )
+
+
+def _infer_box_prefixes(box_names: list[str]) -> dict[str, str]:
+    """Infer anchored detail/home/category prefix regexes from observed Box Name strings."""
+    detail_rx = re.compile(r"^([A-Za-z0-9-]+_(?:detail|article|post|news|story)_)", re.IGNORECASE)
+    home_rx = re.compile(r"^([A-Za-z0-9-]+_(?:home|homepage)_)", re.IGNORECASE)
+    cate_rx = re.compile(r"^([A-Za-z0-9-]+_(?:cate|category|cat|section)_)", re.IGNORECASE)
+    generic_rx = re.compile(r"^([A-Za-z0-9-]+_[A-Za-z0-9-]+_)")
+
+    def _pick_top(rx: re.Pattern[str]) -> Optional[str]:
+        counts: dict[str, int] = {}
+        for name in box_names:
+            m = rx.match(name)
+            if m:
+                pref = m.group(1)
+                counts[pref] = counts.get(pref, 0) + 1
+        if not counts:
+            return None
+        return max(counts.items(), key=lambda item: (item[1], item[0]))[0]
+
+    detail_pref = _pick_top(detail_rx) or _pick_top(generic_rx)
+    home_pref = _pick_top(home_rx)
+    cate_pref = _pick_top(cate_rx)
+
+    return {
+        "detail_pattern": f"^{detail_pref}.*$" if detail_pref else "^__unmatched_detail__$",
+        "home_pattern": f"^{home_pref}.*$" if home_pref else "^__unmatched_home__$",
+        "category_pattern": f"^{cate_pref}.*$" if cate_pref else "^__unmatched_cate__$",
+    }
+
+
+def _read_and_normalize_raw_tables(
+    paths: list[Path],
+    table_kind: Literal["web", "box"],
+    *,
+    sort_by_mtime: bool,
+) -> pd.DataFrame:
+    table_label = "Website" if table_kind == "web" else "Box Rec"
+    required = _WEB_REQUIRED_COLS if table_kind == "web" else _BOX_REQUIRED_COLS
+    key_cols = (
+        ["date_dt", "Domain", "Type"]
+        if table_kind == "web"
+        else ["date_dt", "Domain", "Box Name", "Type"]
+    )
+    ordered_paths = (
+        sorted(paths, key=lambda p: (p.stat().st_mtime, p.name)) if sort_by_mtime else list(paths)
+    )
+    frames: list[pd.DataFrame] = []
+    for path in ordered_paths:
+        raw_df = LocalDataProvider._read_single_file(path)
+        issues: list[QualityIssue] = []
+        df = LocalDataProvider._normalize_and_check_schema(raw_df, required, table_label, issues)
+        if any(i.severity == "FAIL" for i in issues):
+            raise ValueError("; ".join(i.message for i in issues if i.severity == "FAIL"))
+        df = df.copy()
+        for str_col in [c for c in ("Domain", "Type", "Box Name") if c in df.columns]:
+            df[str_col] = df[str_col].astype(str).str.strip()
+        df["date_dt"] = [LocalDataProvider._parse_single_date(v) for v in df["Date"].tolist()]
+        frames.append(df)
+
+    if not frames:
+        return pd.DataFrame()
+    if len(frames) == 1:
+        return frames[0].reset_index(drop=True)
+    combined = pd.concat(frames, ignore_index=True)
+    dup_across = combined.duplicated(subset=key_cols, keep="last")
+    return combined.loc[~dup_across].reset_index(drop=True)
+
+
+def inspect_raw_export_files(
+    *,
+    data_dir: Optional[Union[Path, str]] = None,
+    web_files: Optional[Union[Path, str, Sequence[Union[Path, str]]]] = None,
+    box_files: Optional[Union[Path, str, Sequence[Union[Path, str]]]] = None,
+) -> dict[str, Any]:
+    """Inspect raw Website / Box Rec export files without requiring an existing SiteConfig."""
+    if data_dir is not None and (web_files is not None or box_files is not None):
+        raise ValueError("Chỉ truyền data_dir HOẶC (web_files / box_files), không truyền cả hai.")
+    if data_dir is None and web_files is None and box_files is None:
+        raise ValueError("Phải truyền data_dir hoặc ít nhất một trong web_files / box_files.")
+
+    if data_dir is not None:
+        web_paths, box_paths = LocalDataProvider._discover_in_dir(Path(data_dir))
+        sort_by_mtime = True
+    else:
+        web_paths = LocalDataProvider._normalize_paths(web_files) if web_files is not None else []
+        box_paths = LocalDataProvider._normalize_paths(box_files) if box_files is not None else []
+        sort_by_mtime = False
+
+    web_df = (
+        _read_and_normalize_raw_tables(web_paths, "web", sort_by_mtime=sort_by_mtime)
+        if web_paths
+        else pd.DataFrame()
+    )
+    box_df = (
+        _read_and_normalize_raw_tables(box_paths, "box", sort_by_mtime=sort_by_mtime)
+        if box_paths
+        else pd.DataFrame()
+    )
+
+    web_domains = sorted(web_df["Domain"].dropna().astype(str).unique().tolist()) if not web_df.empty else []
+    box_domains = sorted(box_df["Domain"].dropna().astype(str).unique().tolist()) if not box_df.empty else []
+    web_types = sorted(web_df["Type"].dropna().astype(str).unique().tolist()) if not web_df.empty else []
+    box_types = sorted(box_df["Type"].dropna().astype(str).unique().tolist()) if not box_df.empty else []
+
+    web_dates = set(web_df["date_dt"].tolist()) if not web_df.empty else set()
+    box_dates = set(box_df["date_dt"].tolist()) if not box_df.empty else set()
+    if web_dates and box_dates:
+        common_dates = sorted(web_dates & box_dates)
+    else:
+        common_dates = sorted(web_dates or box_dates)
+
+    date_min = common_dates[0].isoformat() if common_dates else None
+    date_max = common_dates[-1].isoformat() if common_dates else None
+
+    boxes_summary: list[dict[str, Any]] = []
+    unique_box_names_list: list[str] = []
+    if not box_df.empty:
+        work = box_df.copy()
+        work["_view_num"] = pd.to_numeric(work["Total View"], errors="coerce").fillna(0.0)
+        work["_click_num"] = pd.to_numeric(work["Total Click"], errors="coerce").fillna(0.0)
+        for box_name, grp in work.groupby("Box Name", sort=False):
+            bn = str(box_name)
+            unique_box_names_list.append(bn)
+            tot_v = float(grp["_view_num"].sum())
+            tot_c = float(grp["_click_num"].sum())
+            ctr_pct = round(tot_c / tot_v * 100.0, 4) if tot_v > 0.0 else None
+            boxes_summary.append(
+                {
+                    "box_name": bn,
+                    "devices": sorted(grp["Type"].dropna().astype(str).unique().tolist()),
+                    "days_present": int(grp["date_dt"].nunique()),
+                    "total_view": tot_v,
+                    "total_click": tot_c,
+                    "ctr_pct": ctr_pct,
+                }
+            )
+        boxes_summary.sort(key=lambda item: (-item["total_click"], -item["total_view"], item["box_name"]))
+
+    inferred_prefixes = _infer_box_prefixes(unique_box_names_list)
+    return {
+        "web_domains": web_domains,
+        "box_domains": box_domains,
+        "web_types": web_types,
+        "box_types": box_types,
+        "date_min": date_min,
+        "date_max": date_max,
+        "common_days_count": int(len(common_dates)),
+        "unique_box_names": int(len(boxes_summary)),
+        "inferred_prefixes": inferred_prefixes,
+        "boxes_summary": boxes_summary,
+    }

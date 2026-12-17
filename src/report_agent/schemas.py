@@ -89,6 +89,8 @@ class SiteMetadata(BaseModel):
     layout_version: str
     valid_from: str
     valid_to: Optional[str] = None
+    domain_values: list[str] = Field(default_factory=list)
+    detail_prefix_label: Optional[str] = None
 
 
 def _validate_anchored_regex(pattern: str, context: str) -> None:
@@ -105,6 +107,7 @@ class BoxRegistryEntry(BaseModel):
 
     box_id: str
     display_name: str
+    short_name: Optional[str] = None
     pc_patterns: list[str]
     mob_patterns: list[str]
     role: Optional[str] = None
@@ -220,22 +223,42 @@ class UiFunnelPair(BaseModel):
 class UiLayoutPc(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    status: Literal["verified"]
-    source_doc: str
-    tiers: list[UiTierPc]
-    ad_band: UiAdBand
+    status: Literal["verified", "unknown"] = "unknown"
+    source_doc: Optional[str] = None
+    tiers: list[UiTierPc] = Field(default_factory=list)
+    ad_band: Optional[UiAdBand] = None
     funnel_pairs: list[UiFunnelPair] = Field(default_factory=list)
     conditional_notes: list[str] = Field(default_factory=list)
+    allow_layout_claims: bool = True
+    allow_funnel_claims: bool = True
+    allow_ad_band_claims: bool = True
+    notes: str = ""
+
+    @model_validator(mode="after")
+    def _lock_unknown_flags(self) -> "UiLayoutPc":
+        if self.status == "unknown":
+            self.allow_layout_claims = False
+            self.allow_funnel_claims = False
+            self.allow_ad_band_claims = False
+        return self
 
 
 class UiLayoutMob(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    status: Literal["unknown", "verified"]
+    status: Literal["unknown", "verified"] = "unknown"
     allow_layout_claims: bool = False
     allow_funnel_claims: bool = False
     allow_ad_band_claims: bool = False
     notes: str = ""
+
+    @model_validator(mode="after")
+    def _lock_unknown_flags(self) -> "UiLayoutMob":
+        if self.status == "unknown":
+            self.allow_layout_claims = False
+            self.allow_funnel_claims = False
+            self.allow_ad_band_claims = False
+        return self
 
 
 class UiLayoutConfig(BaseModel):
@@ -311,6 +334,8 @@ class LeverRule(BaseModel):
     lever_id: str
     finding_types: list[str]
     device_scope: Literal["pc", "mob", "both"]
+    box_ids: list[str] = Field(default_factory=list)
+    mover_directions: list[Literal["positive", "negative"]] = Field(default_factory=list)
     title: str
     action: str
     constraints: list[str] = Field(default_factory=list)
@@ -345,6 +370,32 @@ class SiteConfig(BaseModel):
     rating_overrides: list[RatingOverride] = Field(default_factory=list)
     lever_rules: list[LeverRule] = Field(default_factory=list)
     forbidden_claim_patterns: list[ForbiddenClaimPattern] = Field(default_factory=list)
+    qa_whitelist_patterns: list[str] = Field(default_factory=list)
+    footnotes: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check_qa_whitelist_patterns(self) -> "SiteConfig":
+        for pat in self.qa_whitelist_patterns:
+            try:
+                re.compile(pat)
+            except re.error as exc:
+                raise ValueError(f"Invalid qa_whitelist_patterns regex {pat!r}: {exc}") from exc
+        return self
+
+
+_SIMPLE_PREFIX_RE = re.compile(r"^\^([A-Za-z0-9_-]+)\.\*\$$")
+
+
+def derive_detail_prefix_label(site_config: SiteConfig) -> str:
+    """Derive a human-readable detail box prefix label from metadata or chart3_prefixes.detail_pattern."""
+    explicit = site_config.metadata.detail_prefix_label
+    if explicit and explicit.strip():
+        return explicit.strip()
+    detail_pat = site_config.registry.chart3_prefixes.detail_pattern
+    m = _SIMPLE_PREFIX_RE.match(detail_pat)
+    if m:
+        return f"{m.group(1)}*"
+    return detail_pat
 
 
 # ---------------------------------------------------------------------------

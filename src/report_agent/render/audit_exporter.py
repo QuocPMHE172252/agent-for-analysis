@@ -12,6 +12,7 @@ import pandas as pd
 
 from report_agent.data.base import LoadedDataset
 from report_agent.schemas import (
+    BtvVsAlgRow,
     MetricsBundle,
     RunManifest,
     SiteConfig,
@@ -51,8 +52,13 @@ def _export_csv_tables(
     tables_dir.mkdir(parents=True, exist_ok=True)
     csv_files: dict[str, Path] = {}
 
-    def _dump(name: str, rows: list[dict[str, Any]]) -> None:
-        df = pd.DataFrame(rows)
+    def _dump(name: str, rows: list[dict[str, Any]], columns: Optional[list[str]] = None) -> None:
+        if rows:
+            df = pd.DataFrame(rows)
+            if columns is not None:
+                df = df.reindex(columns=columns)
+        else:
+            df = pd.DataFrame(columns=columns) if columns is not None else pd.DataFrame(rows)
         out_path = tables_dir / name
         df.to_csv(out_path, index=False, encoding="utf-8-sig")
         csv_files[name] = out_path
@@ -60,7 +66,11 @@ def _export_csv_tables(
     _dump("traffic_summary.csv", [r.model_dump(mode="python") for r in bundle.traffic_summary])
     _dump("detail_overview.csv", [r.model_dump(mode="python") for r in bundle.detail_overview])
     _dump("internal_share.csv", [r.model_dump(mode="python") for r in bundle.internal_share])
-    _dump("btv_vs_alg.csv", [r.model_dump(mode="python") for r in bundle.btv_vs_alg])
+    _dump(
+        "btv_vs_alg.csv",
+        [r.model_dump(mode="python") for r in bundle.btv_vs_alg],
+        columns=list(BtvVsAlgRow.model_fields.keys()),
+    )
 
     box_cols = [
         "device",
@@ -99,7 +109,7 @@ def _export_csv_tables(
             for r in bundle.kpi_rows
             if r.device == dev
         ]
-        _dump(fname, dev_rows)
+        _dump(fname, dev_rows, columns=box_cols)
 
     waterfall_rows: list[dict[str, Any]] = []
     for dev in ("pc", "mob"):

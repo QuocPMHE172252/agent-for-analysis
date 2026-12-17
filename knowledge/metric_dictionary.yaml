@@ -33,19 +33,19 @@ formulas:
     wow_pct: "(W2 - W1) / W1 * 100"
 
   detail_overview:
-    scope: "All rows with Box Name matching ^tn_detail_.*$ per device"
+    scope: "All rows with Box Name matching site_config.registry.chart3_prefixes.detail_pattern per device"
     view_per_day: "sum(Total View) / 7"
     click_per_day: "sum(Total Click) / 7"
     ctr_pct: "sum(Total Click) / sum(Total View) * 100  # ratio-of-sums"
     wow_pct: "(W2 - W1) / W1 * 100"
 
   internal_share_chart3:
-    denominator: "sum(Total Click) of cols_4 = ['Home', 'Box rec ở Detail', 'Category', 'Box phụ ở Detail (boxcate & dòng sự kiện)']"
+    denominator: "sum(Total Click) of cols_4 = [labels.home, labels.detail_rec, labels.category, labels.detail_aux] from site_config.registry.chart3_prefixes.labels"
     excluded_from_denominator: "Other_Site (non_detail_other) — monitored separately in Quality Gate #7"
 
   kpi_table_12_cols:
     view_per_day: "round(sum_14d(Total View) / 14)"
-    view_share_pct: "sum_14d_box(Total View) / sum_14d_all_tn_detail(Total View) * 100"
+    view_share_pct: "sum_14d_box(Total View) / sum_14d_all_detail(Total View) * 100"
     user_view_per_day: "round(sum_14d(user_box_days_view) / 14)"
     click_per_day: "round(sum_14d(Total Click) / 14)"
     click_wow_pct: "(sum_w2(Total Click) - sum_w1(Total Click)) / sum_w1(Total Click) * 100  # n/m if not eligible_for_wow"
@@ -74,7 +74,7 @@ formulas:
     robust_rule: "same_sign(leave_one_pair_out_wow_pct, click_wow_pct) AND ((days_up >= 5) if click_wow_pct > 0 else (days_down >= 5))"
 
 footnotes:
-  slide_6: "Phạm vi: toàn bộ box có tiền tố tn_detail_* theo thiết bị; Tỷ lệ Click/PV Site tính trên tổng Pageview toàn site."
-  slide_7: "Tỷ trọng tính trên tổng click 4 nhóm box nội bộ (chưa gồm Google/Social/Direct); nhóm Box rec ở Detail bao gồm cả impression cross-device đã biết."
-  slide_9: "Exit View (%) tính theo trọng số Total View; Depth tính theo trọng số Total Click trên ngày có click (n/m nếu < 30 click); User View là user-box-days/ngày. Cross-device PC (< 0.5% view) không hiện hàng riêng, ghi nhận trong audit."
-  slide_10: "Exit View (%) trọng số Total View; Depth trọng số Total Click; User View là user-box-days/ngày. Đối soát Hình 3: Σ 7 box rec bảng + Cross-device (đã biết) = Tổng Click/ngày Box rec ở Detail."
+  slide_6: "Phạm vi: toàn bộ box có tiền tố {detail_prefix_label} theo thiết bị; Tỷ lệ Click/PV Site tính trên tổng Pageview toàn site."
+  slide_7: "Tỷ trọng tính trên tổng click 4 nhóm box nội bộ (chưa gồm Google/Social/Direct); nhóm {detail_rec_label} bao gồm cả impression cross-device đã biết."
+  slide_9: "Exit View (%) tính theo trọng số Total View; Depth tính theo trọng số Total Click trên ngày có click (n/m nếu < {min_clicks_for_depth} click); User View là user-box-days/ngày."
+  slide_10: "Exit View (%) trọng số Total View; Depth trọng số Total Click; User View là user-box-days/ngày. Đối soát Hình 3: Σ {rec_box_count} box rec bảng + Cross-device (đã biết) = Tổng Click/ngày {detail_rec_label}."
