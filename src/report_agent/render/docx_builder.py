@@ -492,7 +492,6 @@ def _render_kpi_table_docx(
     )
 
     rows = [r for r in bundle.kpi_rows if r.device == device and r.show_in_kpi_table]
-    rows = rows[: table_spec.max_rows]
     formatted_rows = [_format_kpi_row_texts(r) for r in rows]
 
     # Scale slide_spec column widths proportionally to fit 10.0" landscape content area
@@ -564,7 +563,7 @@ def _render_kpi_table_docx(
 
     fn_rendered = narrative_result.rendered_drafts.get((slide_spec.id, "footnote"))
     fn_default = fn_rendered.bullets[0] if (fn_rendered and fn_rendered.bullets) else ""
-    fn_text = _build_kpi_footnote(device, bundle, fn_default)
+    fn_text = _build_kpi_footnote(device, bundle, fn_default, site_config=site_config)
     if fn_text:
         _add_bullets(
             doc,

@@ -71,9 +71,16 @@ _KPI_SUMMARY_BOX_METRICS: set[str] = {
 }
 
 
-def _section_fact_filter(slide_id: str, section_key: str, fact: Fact) -> bool:
+def _section_fact_filter(
+    slide_id: str,
+    section_key: str,
+    fact: Fact,
+    bundle: MetricsBundle,
+    site_config: SiteConfig,
+) -> bool:
     if not fact.eligible:
         return False
+    allow_funnel = site_config.ui_layout.pc.allow_funnel_claims
     if slide_id == "executive_summary":
         if fact.period not in {"full", "wow"}:
             return False
@@ -84,7 +91,12 @@ def _section_fact_filter(slide_id: str, section_key: str, fact: Fact) -> bool:
                 and fact.metric in {"ctr", "ctp"}
                 and fact.period == "full"
             )
-        return fact.entity in {"btv_vs_alg", "detail", "traffic", "funnel"} or (
+        allowed_entities = {"detail", "traffic"}
+        if bundle.btv_vs_alg:
+            allowed_entities.add("btv_vs_alg")
+        if allow_funnel:
+            allowed_entities.add("funnel")
+        return fact.entity in allowed_entities or (
             fact.entity == "box"
             and fact.box_id != "cross_device_known"
             and fact.metric
@@ -134,10 +146,54 @@ def _section_fact_filter(slide_id: str, section_key: str, fact: Fact) -> bool:
             )
         )
     if slide_id == "btv_vs_alg":
-        return fact.entity in {"btv_vs_alg", "funnel"} or (
-            fact.box_id in {"related_btv", "related_alg"} and fact.metric in {"ctr", "ctp"}
+        ba_devices = {r.device for r in bundle.btv_vs_alg}
+        btv_alg_box_ids = {
+            b.box_id for b in site_config.registry.boxes if b.role in {"related_btv", "related_alg"}
+        }
+        rec_box_ids = {b.box_id for b in site_config.registry.boxes if b.group == "rec"}
+        if len(ba_devices) == 2:
+            return (
+                fact.entity == "btv_vs_alg"
+                or (allow_funnel and fact.entity == "funnel")
+                or (
+                    fact.entity == "box"
+                    and fact.box_id in btv_alg_box_ids
+                    and fact.metric in {"ctr", "ctp"}
+                )
+            )
+        if len(ba_devices) == 1:
+            if fact.entity == "btv_vs_alg" and fact.device in ba_devices:
+                return True
+            if allow_funnel and fact.entity == "funnel":
+                return True
+            if fact.entity == "box" and fact.device in ba_devices and fact.box_id in btv_alg_box_ids and fact.metric in {"ctr", "ctp"}:
+                return True
+            other_devices = {"pc", "mob"} - ba_devices
+            if fact.device in other_devices and (
+                fact.entity == "movers"
+                or (
+                    fact.entity == "box"
+                    and fact.box_id in rec_box_ids
+                    and fact.metric in {"contrib_pp", "click_wow_pct", "leave_one_pair_out_wow_pct"}
+                )
+            ):
+                return True
+            return False
+        # State C: 0 devices in btv_vs_alg
+        return (
+            fact.entity == "movers"
+            or (allow_funnel and fact.entity == "funnel")
+            or (
+                fact.entity == "box"
+                and fact.box_id in rec_box_ids
+                and fact.metric
+                in {"ctr", "ctp", "contrib_pp", "click_wow_pct", "leave_one_pair_out_wow_pct"}
+            )
         )
     if slide_id == "pc_mob_divergence":
+        retention_box_ids = {
+            b.box_id for b in site_config.registry.boxes if b.exit_semantics == "retention_proxy"
+        }
         return (
             fact.entity in {"outlier", "movers"}
             or (
@@ -145,12 +201,22 @@ def _section_fact_filter(slide_id: str, section_key: str, fact: Fact) -> bool:
                 and fact.box_id != "cross_device_known"
                 and fact.metric in {"contrib_pp", "click_wow_pct", "leave_one_pair_out_wow_pct"}
             )
-            or fact.fact_id == "box.pc.foryou1.exit_view.full"
+            or (
+                fact.entity == "box"
+                and fact.box_id in retention_box_ids
+                and fact.metric == "exit_view"
+                and fact.period == "full"
+            )
         )
     return True
 
 
-def _section_finding_filter(slide_id: str, finding: Finding) -> bool:
+def _section_finding_filter(
+    slide_id: str,
+    finding: Finding,
+    bundle: MetricsBundle,
+    site_config: SiteConfig,
+) -> bool:
     if slide_id == "executive_summary":
         return True
     if slide_id in {"site_traffic_overview", "detail_overview"}:
@@ -160,7 +226,20 @@ def _section_finding_filter(slide_id: str, finding: Finding) -> bool:
     if slide_id == "mob_kpi_table":
         return finding.device == "mob"
     if slide_id == "btv_vs_alg":
-        return finding.finding_type in {"btv_vs_alg_matched", "btv_vs_alg_unmatched", "pc_funnel_drop"}
+        allow_funnel = site_config.ui_layout.pc.allow_funnel_claims
+        ba_devices = {r.device for r in bundle.btv_vs_alg}
+        if len(ba_devices) == 2:
+            return finding.finding_type in {"btv_vs_alg_matched", "btv_vs_alg_unmatched"} or (
+                allow_funnel and finding.finding_type == "pc_funnel_drop"
+            )
+        if len(ba_devices) == 1:
+            other_devices = {"pc", "mob"} - ba_devices
+            return (
+                (finding.finding_type in {"btv_vs_alg_matched", "btv_vs_alg_unmatched"} and finding.device in ba_devices)
+                or (allow_funnel and finding.finding_type == "pc_funnel_drop")
+                or (finding.category == "mover" and finding.device in other_devices)
+            )
+        return finding.category == "mover" or (allow_funnel and finding.finding_type == "pc_funnel_drop")
     if slide_id == "pc_mob_divergence":
         return finding.category in {"mover", "outlier"}
     return False
@@ -179,7 +258,11 @@ def slice_context_for_section(
     slide_spec = next(s for s in deck_spec.slides if s.id == slide_id)
     tb_spec = next(tb for tb in slide_spec.text_boxes if tb.name == section_key)
 
-    facts_raw = [f for f in bundle.facts if _section_fact_filter(slide_id, section_key, f)]
+    facts_raw = [
+        f
+        for f in bundle.facts
+        if _section_fact_filter(slide_id, section_key, f, bundle, site_config)
+    ]
     if slide_id == "executive_summary" and section_key in {"rec_priority_1", "rec_priority_2"}:
         top_ids = {fn.finding_id for fn in bundle.top_findings}
         findings_pool = list(bundle.top_findings) + [
@@ -189,7 +272,9 @@ def slice_context_for_section(
         findings_pool = bundle.top_findings
     else:
         findings_pool = bundle.findings
-    findings_slice = [f for f in findings_pool if _section_finding_filter(slide_id, f)]
+    findings_slice = [
+        f for f in findings_pool if _section_finding_filter(slide_id, f, bundle, site_config)
+    ]
 
     # Prioritize finding-referenced and high-signal facts before [:60] truncation
     finding_fids = {fid for fn in findings_slice for fid in fn.fact_ids}
@@ -234,26 +319,40 @@ def slice_context_for_section(
 
     ui_summary = {
         "pc_status": site_config.ui_layout.pc.status,
+        "pc_allow_layout_claims": site_config.ui_layout.pc.allow_layout_claims,
+        "pc_allow_funnel_claims": site_config.ui_layout.pc.allow_funnel_claims,
+        "pc_allow_ad_band_claims": site_config.ui_layout.pc.allow_ad_band_claims,
         "mob_status": site_config.ui_layout.mob.status,
         "mob_allow_layout_claims": site_config.ui_layout.mob.allow_layout_claims,
         "mob_allow_funnel_claims": site_config.ui_layout.mob.allow_funnel_claims,
+        "mob_allow_ad_band_claims": site_config.ui_layout.mob.allow_ad_band_claims,
     }
     notes_txt = period_notes.strip() if (period_notes and period_notes.strip()) else DEFAULT_EMPTY_PERIOD_NOTES
 
     system_instruction = (
-        "Bạn là Grounded Analytics Analyst cho Báo Thanh Niên. "
+        f"Bạn là Grounded Analytics Analyst cho {site_config.metadata.site_display_name}. "
         "CHỈ xuất JSON hợp lệ theo schema StructuredSlideDraft. "
         "TUYỆT ĐỐI KHÔNG tự viết chữ số KPI vào free_commentary; mọi số liệu phải tham chiếu bằng fact_id hợp lệ."
     )
 
-    allowed_claims_note = (
-        "tier_box_summary"
-        if section_key in {"tier_good", "tier_neutral", "tier_weak"}
-        else ("lever_action" if section_key in {"rec_priority_1", "rec_priority_2"} else
-              "traffic_baseline, detail_vs_baseline, internal_share, mover_contrib, "
-              "mover_single_day_dominated, btv_vs_alg_matched, btv_vs_alg_unmatched, "
-              "pc_funnel_drop, waste_view, empty_group, outlier_note")
-    )
+    if section_key in {"tier_good", "tier_neutral", "tier_weak"}:
+        allowed_claims_note = "tier_box_summary"
+    elif section_key in {"rec_priority_1", "rec_priority_2"}:
+        allowed_claims_note = "lever_action"
+    else:
+        claim_types = [
+            "traffic_baseline",
+            "detail_vs_baseline",
+            "internal_share",
+            "mover_contrib",
+            "mover_single_day_dominated",
+        ]
+        if bundle.btv_vs_alg:
+            claim_types.extend(["btv_vs_alg_matched", "btv_vs_alg_unmatched"])
+        if site_config.ui_layout.pc.allow_funnel_claims:
+            claim_types.append("pc_funnel_drop")
+        claim_types.extend(["waste_view", "empty_group", "outlier_note"])
+        allowed_claims_note = ", ".join(claim_types)
 
     bullet_rule = (
         f"Quy tắc bullet bắt buộc: tổng số bullet = len(claims) + (1 nếu free_commentary khác null) <= {tb_spec.max_bullets}; "
@@ -282,7 +381,7 @@ def slice_context_for_section(
         f"claim_type phù hợp: {allowed_claims_note}.\n\n"
         f"Facts hợp lệ (eligible=True):\n" + "\n".join(fact_lines) + "\n\n"
         f"Findings liên quan:\n" + ("\n".join(finding_lines) if finding_lines else "(không có)") + "\n\n"
-        f"Lever rules:\n" + "\n".join(lever_lines)
+        f"Lever rules:\n" + ("\n".join(lever_lines) if lever_lines else "(không có)")
     )
     return system_instruction, prompt
 

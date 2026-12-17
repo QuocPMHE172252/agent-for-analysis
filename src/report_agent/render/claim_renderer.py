@@ -31,15 +31,6 @@ SUPPORTED_CLAIM_TYPES: tuple[str, ...] = (
 
 _CAUSAL_COMMENTARY_RE = re.compile(r"\b(do|vì|nguyên nhân|bởi|chính là)\b", re.IGNORECASE)
 _SHORT_BOX_NAMES: dict[str, str] = {
-    "stream": "Đọc thêm",
-    "foryou2": "Dành cho bạn - bot",
-    "related_btv": "Tin liên quan (BTV)",
-    "cothebanquantam": "Có thể bạn quan tâm",
-    "foryou1": "Dành cho bạn - top",
-    "related_alg": "Tin liên quan (ALG)",
-    "tindocnhieu": "Tin đọc nhiều",
-    "dongsukien": "Dòng sự kiện",
-    "boxcate_1_13": "Cụm boxcate1–13",
     "cross_device_known": "Cross-device",
 }
 
@@ -92,10 +83,10 @@ def _dir_verb(direction: Optional[str], hedge_level: str = "firm") -> str:
 
 
 def _box_name(box_id: str, site_config: SiteConfig, *, short: bool = False) -> str:
-    if short and box_id in _SHORT_BOX_NAMES:
-        return _SHORT_BOX_NAMES[box_id]
     for box in site_config.registry.boxes:
         if box.box_id == box_id:
+            if short and box.short_name and box.short_name.strip():
+                return box.short_name.strip()
             return box.display_name
     return _SHORT_BOX_NAMES.get(box_id, box_id)
 
@@ -465,19 +456,31 @@ def _render_pc_funnel_drop(
 ) -> str:
     f0 = facts[0]
     fn = bundle.funnel_retention[0] if bundle.funnel_retention else None
-    up_id = f0.metadata.get("upstream_box_id", fn.upstream_box_id if fn else "foryou2")
-    down_id = f0.metadata.get("downstream_box_id", fn.downstream_box_id if fn else "cothebanquantam")
+    up_id = f0.metadata.get("upstream_box_id", fn.upstream_box_id if fn else "box đầu phễu")
+    down_id = f0.metadata.get("downstream_box_id", fn.downstream_box_id if fn else "box cuối phễu")
     up_name = _box_name(up_id, site_config)
     down_name = _box_name(down_id, site_config)
     drop_mag = f0.abs_formatted or format_abs_pct(f0.value, 1)
-    ad_cnt = site_config.ui_layout.pc.ad_band.banner_count
+
+    pc_layout = site_config.ui_layout.pc
+    ad_band = pc_layout.ad_band
+    separated = bool(f0.metadata.get("separated_by_ad_band", fn.separated_by_ad_band if fn else False))
+    has_ad_band = (
+        ad_band is not None
+        and ad_band.banner_count > 0
+        and pc_layout.allow_ad_band_claims
+        and separated
+    )
+
     if f0.metadata.get("non_monotone"):
+        ad_phrase = f" (qua dải {ad_band.banner_count} banner QC)" if has_ad_band else ""
         return (
-            f"Trên PC, lượng User View từ {up_name} xuống {down_name} (qua dải {ad_cnt} banner QC) "
+            f"Trên PC, lượng User View từ {up_name} xuống {down_name}{ad_phrase} "
             f"tăng {drop_mag} (non-monotone)."
         )
+    ad_phrase = f" qua dải {ad_band.banner_count} banner QC" if has_ad_band else ""
     return (
-        f"Trên PC, lượng User View từ {up_name} xuống {down_name} qua dải {ad_cnt} banner QC "
+        f"Trên PC, lượng User View từ {up_name} xuống {down_name}{ad_phrase} "
         f"sụt {drop_mag} theo sơ đồ PC."
     )
 
@@ -648,7 +651,7 @@ def render_slide_draft(
 
     if draft.free_commentary and draft.free_commentary.strip():
         commentary = draft.free_commentary.strip()
-        has_pc_layout_anchor = any(
+        has_pc_layout_anchor = bool(site_config.ui_layout.pc.allow_layout_claims) and any(
             cb["claim_type"] == "pc_funnel_drop"
             or (
                 cb["lever_id"] is not None

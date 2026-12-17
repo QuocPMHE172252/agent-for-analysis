@@ -62,8 +62,17 @@ _CARD_HEADERS: dict[tuple[str, str], str] = {
     ("agenda", "pillar_2"): "Trụ cột 2: Hiệu quả 100% Box KPI",
     ("agenda", "pillar_3"): "Trụ cột 3: Chẩn đoán & Kiểm toán",
     ("section_box_kpi", "classification_rules"): "Chuẩn Phân loại 2 Tầng & Kiểm định Độ bền",
-    ("section_box_kpi", "ui_layout_summary"): "Sơ đồ Giao diện 5 Tầng (PC) & Trạng thái UI Mobile",
+    ("section_box_kpi", "ui_layout_summary"): "Trạng thái Sơ đồ Giao diện PC & Mobile",
 }
+
+
+def _resolve_card_header(slide_id: str, tb_name: str, site_config: SiteConfig) -> Optional[str]:
+    if slide_id == "section_box_kpi" and tb_name == "ui_layout_summary":
+        pc_layout = site_config.ui_layout.pc
+        if pc_layout.status == "verified" and pc_layout.tiers:
+            return f"Sơ đồ Giao diện {len(pc_layout.tiers)} Tầng (PC) & Trạng thái UI Mobile"
+        return "Trạng thái Sơ đồ Giao diện PC & Mobile"
+    return _CARD_HEADERS.get((slide_id, tb_name))
 
 
 def resolve_kpi_cell_color(
@@ -210,6 +219,15 @@ def _resolve_slide_title(
     bundle: MetricsBundle,
     site_config: SiteConfig,
 ) -> str:
+    if slide_spec.id == "btv_vs_alg":
+        valid_devs = [r.device for r in bundle.btv_vs_alg]
+        if len(valid_devs) == 1:
+            dev = valid_devs[0]
+            dev_lbl = site_config.devices.get(dev, dev.upper())
+            return f"Đối đầu Tin liên quan ({dev_lbl}): BTV vs Thuật toán (ALG)"
+        if len(valid_devs) == 0:
+            return "So sánh Nhóm Box Gợi ý Chủ lực: Tuần 1 vs Tuần 2"
+
     tr_map = {r.device: r for r in bundle.traffic_summary}
     det_map = {r.device: r for r in bundle.detail_overview}
     pc_state = bundle.baseline_state.get("pc", "flat")
@@ -431,25 +449,50 @@ def _format_kpi_row_texts(row: BoxKpiRow) -> dict[str, str]:
     }
 
 
-def _build_kpi_footnote(device: str, bundle: MetricsBundle, default_text: str) -> str:
+def _build_kpi_footnote(
+    device: str,
+    bundle: MetricsBundle,
+    default_text: str,
+    site_config: Optional[SiteConfig] = None,
+) -> str:
     dev_rec = bundle.reconciliation.get("devices", {}).get(device, {})
-    if device == "pc":
-        cd_share = dev_rec.get("bucket_totals", {}).get("cross_device_known", {}).get("view_share_detail_pct", 0.0)
-        return (
-            "Exit View (%) trọng số Total View; Depth trọng số Total Click trên ngày có click (n/m nếu < 30 click); "
-            f"User View là user-box-days/ngày. Cross-device PC ({format_pct(cd_share)} view < 0.5%) ẩn khỏi bảng, lưu trong audit."
-        )
-    if device == "mob":
-        c3 = dev_rec.get("chart3_vs_kpi", {})
+    c3 = dev_rec.get("chart3_vs_kpi", {})
+    min_depth = site_config.thresholds.min_clicks_for_depth if site_config is not None else 30
+    cd_min_share = site_config.registry.cross_device_table_min_view_share_pct if site_config is not None else 0.5
+    rec_box_count = c3.get("rec_box_count")
+    if rec_box_count is None and site_config is not None:
+        rec_box_count = sum(1 for b in site_config.registry.boxes if b.group == "rec")
+    if rec_box_count is None:
+        rec_box_count = 7
+
+    cd_row = next(
+        (r for r in bundle.kpi_rows if r.device == device and r.box_id == "cross_device_known"),
+        None,
+    )
+    cd_share = dev_rec.get("bucket_totals", {}).get("cross_device_known", {}).get("view_share_detail_pct", 0.0)
+    dev_short = "PC" if device == "pc" else "Mobile"
+
+    if cd_row is not None and cd_row.show_in_kpi_table:
         rec7 = c3.get("rec7_rounded_sum_per_day")
         cd = c3.get("cross_device_rounded_per_day")
         tot = c3.get("chart3_detail_rec_rounded_per_day")
         if rec7 is not None and cd is not None and tot is not None:
             return (
-                "Exit View (%) trọng số Total View; Depth trọng số Total Click; User View là user-box-days/ngày. "
-                f"Đối soát Hình 3: Σ 7 box rec bảng ({format_int(rec7)}) + Cross-device ({format_int(cd)}) = "
-                f"{format_int(tot)} click/ngày."
+                f"Exit View (%) trọng số Total View; Depth trọng số Total Click (n/m nếu < {min_depth} click); "
+                f"User View là user-box-days/ngày. Đối soát Hình 3: Σ {rec_box_count} box rec bảng ({format_int(rec7)}) + "
+                f"Cross-device ({format_int(cd)}) = {format_int(tot)} click/ngày."
             )
+    elif cd_share and cd_share > 0.0:
+        return (
+            f"Exit View (%) trọng số Total View; Depth trọng số Total Click trên ngày có click (n/m nếu < {min_depth} click); "
+            f"User View là user-box-days/ngày. Cross-device {dev_short} ({format_pct(cd_share)} view < {cd_min_share:g}%) "
+            "ẩn khỏi bảng, lưu trong audit."
+        )
+    else:
+        return (
+            f"Exit View (%) trọng số Total View; Depth trọng số Total Click trên ngày có click (n/m nếu < {min_depth} click); "
+            "User View là user-box-days/ngày."
+        )
     return default_text
 
 
@@ -466,8 +509,9 @@ def _render_kpi_table_slide(
     summary_spec = next(tb for tb in slide_spec.text_boxes if tb.name == "summary_box")
     footnote_spec = next(tb for tb in slide_spec.text_boxes if tb.name == "footnote")
 
-    rows = [r for r in bundle.kpi_rows if r.device == device and r.show_in_kpi_table]
-    rows = rows[: table_spec.max_rows]
+    all_rows = [r for r in bundle.kpi_rows if r.device == device and r.show_in_kpi_table]
+    total_rows = len(all_rows)
+    rows = all_rows[: table_spec.max_rows]
     formatted_rows = [_format_kpi_row_texts(r) for r in rows]
 
     est_total_h, row_heights = estimate_table_height_in(
@@ -575,7 +619,12 @@ def _render_kpi_table_slide(
 
     fn_rendered = narrative_result.rendered_drafts.get((slide_spec.id, "footnote"))
     fn_default = fn_rendered.bullets[0] if (fn_rendered and fn_rendered.bullets) else ""
-    fn_text = _build_kpi_footnote(device, bundle, fn_default)
+    fn_text = _build_kpi_footnote(device, bundle, fn_default, site_config=site_config)
+    if total_rows > table_spec.max_rows:
+        fn_text = (
+            f"{fn_text} (Hiển thị {len(rows)}/{total_rows} box trên slide; "
+            f"xem đủ {total_rows} box ở report.docx & audit/tables/)."
+        ).strip()
     _populate_textbox(
         slide,
         footnote_spec,
@@ -809,7 +858,7 @@ def build_presentation(
 
         # Populate card headers if present in template chrome
         for tb in slide_spec.text_boxes:
-            header_label = _CARD_HEADERS.get((slide_spec.id, tb.name))
+            header_label = _resolve_card_header(slide_spec.id, tb.name, site_config)
             if header_label:
                 is_light_on_dark = slide_spec.layout_type in {"two_cards", "three_pillars", "section_divider_with_method"}
                 hdr_color = "#FFFFFF" if is_light_on_dark else deck_spec.palette.header_navy

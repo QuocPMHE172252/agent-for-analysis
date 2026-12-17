@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 
 from report_agent.data.base import LoadedDataset
+from report_agent.data.local_provider import build_detail_mask
 from report_agent.formatting import (
     format_int,
     format_pct,
@@ -261,7 +262,7 @@ def generate_fig2_detail(
     days, tick_labels = _date_tick_labels(bundle.period)
     x = np.arange(len(days))
     det_map = {r.device: r for r in bundle.detail_overview}
-    det_df = dataset.box_df[dataset.box_df["Box Name"].astype(str).str.startswith("tn_detail_", na=False)]
+    det_df = dataset.box_df[build_detail_mask(dataset.box_df, site_config)]
 
     fig, axes = plt.subplots(2, 2, figsize=(11.2, 7.12), sharex=True)
     fig.subplots_adjust(left=0.065, right=0.95, top=0.86, bottom=0.10, hspace=0.38, wspace=0.30)
@@ -578,24 +579,107 @@ def generate_fig3_share(
 # ---------------------------------------------------------------------------
 
 
+def _truncate_chart_label(text: str, max_len: int = 16) -> str:
+    clean = " ".join(text.strip().split())
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max_len - 1].rstrip() + "…"
+
+
 def generate_fig4_btv_vs_alg(
     dataset: LoadedDataset,
     bundle: MetricsBundle,
     site_config: SiteConfig,
     out_path: Path,
 ) -> ChartArtifact:
-    """Generate Fig 4: 2x2 W1 vs W2 comparison for role=related_btv and role=related_alg."""
+    """Generate Fig 4: 2x2 W1 vs W2 comparison (2-device, 1-device, or top-rec fallback)."""
     _configure_style()
-    btv_box = next(b for b in site_config.registry.boxes if b.role == "related_btv")
-    alg_box = next(b for b in site_config.registry.boxes if b.role == "related_alg")
-    det_df = dataset.box_df[dataset.box_df["Box Name"].astype(str).str.startswith("tn_detail_", na=False)]
+    btv_box = next((b for b in site_config.registry.boxes if b.role == "related_btv"), None)
+    alg_box = next((b for b in site_config.registry.boxes if b.role == "related_alg"), None)
+    det_df = dataset.box_df[build_detail_mask(dataset.box_df, site_config)]
 
-    combos = [
-        ("pc", btv_box.table_bucket, "PC - BTV"),
-        ("pc", alg_box.table_bucket, "PC - ALG"),
-        ("mob", btv_box.table_bucket, "Mob - BTV"),
-        ("mob", alg_box.table_bucket, "Mob - ALG"),
-    ]
+    ba_map = {r.device: r for r in bundle.btv_vs_alg}
+    valid_devices = [d for d in ("pc", "mob") if d in ba_map]
+
+    combos: list[tuple[str, str, str]] = []
+    chart_meta: dict[str, Any] = {}
+
+    if btv_box is not None and alg_box is not None and len(valid_devices) == 2:
+        combos = [
+            ("pc", btv_box.table_bucket, "PC - BTV"),
+            ("pc", alg_box.table_bucket, "PC - ALG"),
+            ("mob", btv_box.table_bucket, "Mob - BTV"),
+            ("mob", alg_box.table_bucket, "Mob - ALG"),
+        ]
+        pc_ba, mob_ba = ba_map["pc"], ba_map["mob"]
+        title = (
+            f"Đối đầu Tin liên quan BTV vs ALG — CTR chênh {format_ratio_x(pc_ba.ctr_ratio)} (PC) "
+            f"& {format_ratio_x(mob_ba.ctr_ratio)} (Mob) ({bundle.period.labels.full_label})"
+        )
+        chart_meta = {
+            "mode": "btv_vs_alg_both",
+            "btv_box_id": btv_box.box_id,
+            "alg_box_id": alg_box.box_id,
+            "devices": ["pc", "mob"],
+        }
+    elif btv_box is not None and alg_box is not None and len(valid_devices) == 1:
+        dev = valid_devices[0]
+        dev_short = "PC" if dev == "pc" else "Mob"
+        dev_label = site_config.devices.get(dev, dev_short)
+        combos = [
+            (dev, btv_box.table_bucket, f"{dev_short} - BTV"),
+            (dev, alg_box.table_bucket, f"{dev_short} - ALG"),
+        ]
+        title = (
+            f"Đối đầu Tin liên quan BTV vs ALG ({dev_label}) — "
+            f"CTR chênh {format_ratio_x(ba_map[dev].ctr_ratio)} ({bundle.period.labels.full_label})"
+        )
+        chart_meta = {
+            "mode": "btv_vs_alg_single",
+            "btv_box_id": btv_box.box_id,
+            "alg_box_id": alg_box.box_id,
+            "devices": [dev],
+        }
+    else:
+        box_cfg_map = {b.box_id: b for b in site_config.registry.boxes}
+        rec_ids = {b.box_id for b in site_config.registry.boxes if b.group == "rec"}
+        main_ids = {b.box_id for b in site_config.registry.boxes}
+        selected_rows = []
+        for dev in ("pc", "mob"):
+            dev_rec = [
+                r
+                for r in bundle.kpi_rows
+                if r.device == dev and r.box_id in rec_ids and r.total_view_14d > 0.0
+            ]
+            dev_rec.sort(key=lambda r: (-r.click_per_day, -r.total_view_14d, r.box_id))
+            selected_rows.extend(dev_rec[:2])
+        if not selected_rows:
+            for dev in ("pc", "mob"):
+                dev_main = [
+                    r
+                    for r in bundle.kpi_rows
+                    if r.device == dev and r.box_id in main_ids and r.total_view_14d > 0.0
+                ]
+                dev_main.sort(key=lambda r: (-r.click_per_day, -r.total_view_14d, r.box_id))
+                selected_rows.extend(dev_main[:2])
+
+        fallback_box_ids: list[str] = []
+        for r in selected_rows:
+            dev_short = "PC" if r.device == "pc" else "Mob"
+            bcfg = box_cfg_map.get(r.box_id)
+            raw_lbl = (
+                (bcfg.short_name if (bcfg and bcfg.short_name) else (bcfg.display_name if bcfg else r.display_name))
+                or r.box_id
+            )
+            short_lbl = _truncate_chart_label(raw_lbl, max_len=16)
+            combos.append((r.device, r.table_bucket, f"{dev_short} - {short_lbl}"))
+            fallback_box_ids.append(f"{r.device}:{r.box_id}")
+
+        title = f"So sánh Nhóm Box Gợi ý Chủ lực W1 vs W2 ({bundle.period.labels.full_label})"
+        chart_meta = {
+            "mode": "top_rec_fallback",
+            "selected_boxes": fallback_box_ids,
+        }
 
     metrics_w1: dict[str, list[float]] = {"click_d": [], "ctr": [], "uclick_d": [], "ctp": []}
     metrics_w2: dict[str, list[float]] = {"click_d": [], "ctr": [], "uclick_d": [], "ctp": []}
@@ -612,13 +696,6 @@ def generate_fig4_btv_vs_alg(
             target["ctr"].append(safe_div(c, v, scale=100.0) or 0.0)
             target["uclick_d"].append(uc / 7.0)
             target["ctp"].append(safe_div(uc, uv, scale=100.0) or 0.0)
-
-    ba_map = {r.device: r for r in bundle.btv_vs_alg}
-    pc_ba, mob_ba = ba_map["pc"], ba_map["mob"]
-    title = (
-        f"Đối đầu Tin liên quan BTV vs ALG — CTR chênh {format_ratio_x(pc_ba.ctr_ratio)} (PC) "
-        f"& {format_ratio_x(mob_ba.ctr_ratio)} (Mob) ({bundle.period.labels.full_label})"
-    )
 
     fig, axes = plt.subplots(2, 2, figsize=(10.6, 6.92))
     fig.subplots_adjust(left=0.075, right=0.975, top=0.81, bottom=0.10, hspace=0.35, wspace=0.22)
@@ -638,6 +715,24 @@ def generate_fig4_btv_vs_alg(
         ax = axes[r_i, c_i]
         v1 = metrics_w1[key]
         v2 = metrics_w2[key]
+        if not combos:
+            ax.text(
+                0.5,
+                0.5,
+                "Chưa có dữ liệu box đủ điều kiện hiển thị.",
+                ha="center",
+                va="center",
+                transform=ax.transAxes,
+                fontsize=9.0,
+                color=_MUTED_TEXT,
+                style="italic",
+            )
+            ax.set_title(panel_title, fontsize=10.0, fontweight="bold", loc="left", pad=6)
+            ax.set_xticks([])
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+            continue
+
         b1 = ax.bar(x - width / 2.0, v1, width=width, color=_W1_BAR_BLUE, label=bundle.period.labels.w1_label, zorder=3)
         b2 = ax.bar(x + width / 2.0, v2, width=width, color=_NAVY, label=bundle.period.labels.w2_label, zorder=3)
 
@@ -660,7 +755,7 @@ def generate_fig4_btv_vs_alg(
 
         ax.set_title(panel_title, fontsize=10.0, fontweight="bold", loc="left", pad=6)
         ax.set_xticks(x)
-        ax.set_xticklabels(x_labels, fontsize=8.5, fontweight="bold")
+        ax.set_xticklabels(x_labels, fontsize=8.0 if len(combos) >= 3 else 8.5, fontweight="bold")
         ax.grid(True, axis="y", alpha=0.5)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
@@ -669,17 +764,18 @@ def generate_fig4_btv_vs_alg(
         else:
             ax.yaxis.set_major_formatter(_thousands_formatter())
 
-    handles, leg_labels = axes[0, 0].get_legend_handles_labels()
-    fig.legend(
-        handles,
-        leg_labels,
-        loc="upper center",
-        bbox_to_anchor=(0.5, 0.90),
-        ncol=2,
-        fontsize=8.8,
-        frameon=True,
-        facecolor="white",
-    )
+    if combos:
+        handles, leg_labels = axes[0, 0].get_legend_handles_labels()
+        fig.legend(
+            handles,
+            leg_labels,
+            loc="upper center",
+            bbox_to_anchor=(0.5, 0.90),
+            ncol=2,
+            fontsize=8.8,
+            frameon=True,
+            facecolor="white",
+        )
 
     unmatched_notes = [
         f"{site_config.devices.get(r.device, r.device)}: chênh User View {format_pct(r.uv_diff_pct, 1)} (exposure_matched=False)"
@@ -704,7 +800,7 @@ def generate_fig4_btv_vs_alg(
         path=out_path,
         title=title,
         dpi=_DPI,
-        metadata={"btv_box_id": btv_box.box_id, "alg_box_id": alg_box.box_id},
+        metadata=chart_meta,
     )
 
 
@@ -753,66 +849,108 @@ def generate_fig5_divergence(
         f"{bundle.period.labels.full_label})"
     )
 
+    pc_label = site_config.devices.get("pc", "PC (Desktop)")
+    mob_label = site_config.devices.get("mob", "Mobile Web")
+
+    custom_fig5_fn = site_config.footnotes.get("fig5", "").strip()
+    if custom_fig5_fn and not excluded_rec:
+        fig5_footnote = custom_fig5_fn
+    else:
+        other_boxes = [
+            (b.short_name or b.display_name)
+            for b in site_config.registry.boxes
+            if b.group != "rec"
+        ]
+        excl_parts: list[str] = []
+        if other_boxes:
+            excl_parts.append(f"loại trừ nhóm phụ ({', '.join(other_boxes[:3])})")
+        if excluded_rec:
+            excl_parts.append(f"ẩn {len(excluded_rec)} box thiếu sản lượng WoW")
+        suffix_txt = "; ".join(excl_parts) if excl_parts else "đủ điều kiện so sánh WoW trên cả 2 thiết bị"
+        fig5_footnote = f"Phạm vi: {len(included)} box gợi ý chính ({suffix_txt})."
+
     fig, axes = plt.subplots(1, 2, figsize=(12.43, 4.75), sharey=True)
     fig.subplots_adjust(left=0.20, right=0.97, top=0.77, bottom=0.18, wspace=0.14)
     fig.suptitle(title, fontsize=12.2, fontweight="bold", color=_NAVY, y=0.945)
 
-    y = np.arange(len(included))
-    height = 0.36
+    if not included:
+        for col_idx, (_, panel_title) in enumerate(
+            (("click_wow_pct", "Click WoW (%)"), ("ctp_wow_pct", "CTP WoW (%)"))
+        ):
+            ax = axes[col_idx]
+            ax.text(
+                0.5,
+                0.5,
+                "Chưa có box gợi ý nào đủ ngưỡng WoW\nđồng thời trên cả 2 thiết bị.",
+                ha="center",
+                va="center",
+                transform=ax.transAxes,
+                fontsize=9.2,
+                color=_MUTED_TEXT,
+                style="italic",
+            )
+            ax.set_title(panel_title, fontsize=10.2, fontweight="bold", pad=8)
+            ax.set_yticks([])
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+    else:
+        y = np.arange(len(included))
+        height = 0.36
 
-    for col_idx, (attr, panel_title) in enumerate(
-        (("click_wow_pct", "Click WoW (%)"), ("ctp_wow_pct", "CTP WoW (%)"))
-    ):
-        ax = axes[col_idx]
-        pc_vals = [to_py_float(getattr(kpi_map[("pc", bid)], attr), allow_none=True) or 0.0 for bid, _ in included]
-        mob_vals = [to_py_float(getattr(kpi_map[("mob", bid)], attr), allow_none=True) or 0.0 for bid, _ in included]
+        for col_idx, (attr, panel_title) in enumerate(
+            (("click_wow_pct", "Click WoW (%)"), ("ctp_wow_pct", "CTP WoW (%)"))
+        ):
+            ax = axes[col_idx]
+            pc_vals = [to_py_float(getattr(kpi_map[("pc", bid)], attr), allow_none=True) or 0.0 for bid, _ in included]
+            mob_vals = [to_py_float(getattr(kpi_map[("mob", bid)], attr), allow_none=True) or 0.0 for bid, _ in included]
 
-        # Put PC on top bar (y - height/2 after invert_yaxis) and Mob on bottom bar (y + height/2)
-        b_pc = ax.barh(y - height / 2.0, pc_vals, height=height, color=_BLUE_PC, label="PC (Desktop)", zorder=3)
-        b_mob = ax.barh(y + height / 2.0, mob_vals, height=height, color=_ORANGE_MOB, label="Mobile Web", zorder=3)
+            # Put PC on top bar (y - height/2 after invert_yaxis) and Mob on bottom bar (y + height/2)
+            b_pc = ax.barh(y - height / 2.0, pc_vals, height=height, color=_BLUE_PC, label=pc_label, zorder=3)
+            b_mob = ax.barh(y + height / 2.0, mob_vals, height=height, color=_ORANGE_MOB, label=mob_label, zorder=3)
 
-        ax.axvline(0.0, color="#334155", linewidth=1.1, zorder=4)
-        all_vals = pc_vals + mob_vals + [0.0]
-        v_min, v_max = min(all_vals), max(all_vals)
-        span = max(v_max - v_min, 10.0)
-        pad_l = max(span * 0.28, 4.5)
-        pad_r = max(span * 0.28, 4.5)
-        ax.set_xlim(v_min - pad_l, v_max + pad_r)
+            ax.axvline(0.0, color="#334155", linewidth=1.1, zorder=4)
+            all_vals = pc_vals + mob_vals + [0.0]
+            v_min, v_max = min(all_vals), max(all_vals)
+            span = max(v_max - v_min, 10.0)
+            pad_l = max(span * 0.28, 4.5)
+            pad_r = max(span * 0.28, 4.5)
+            ax.set_xlim(v_min - pad_l, v_max + pad_r)
 
-        for bars, text_color in ((b_pc, _BLUE_PC), (b_mob, _ORANGE_ACCENT)):
-            for rect in bars:
-                w = rect.get_width()
-                offset = span * 0.025
-                if w >= 0.0:
-                    ax.text(w + offset, rect.get_y() + rect.get_height() / 2.0, format_signed_pct(w), va="center", ha="left", fontsize=7.8, fontweight="bold", color=text_color)
-                else:
-                    ax.text(w - offset, rect.get_y() + rect.get_height() / 2.0, format_signed_pct(w), va="center", ha="right", fontsize=7.8, fontweight="bold", color=text_color)
+            for bars, text_color in ((b_pc, _BLUE_PC), (b_mob, _ORANGE_ACCENT)):
+                for rect in bars:
+                    w = rect.get_width()
+                    offset = span * 0.025
+                    if w >= 0.0:
+                        ax.text(w + offset, rect.get_y() + rect.get_height() / 2.0, format_signed_pct(w), va="center", ha="left", fontsize=7.8, fontweight="bold", color=text_color)
+                    else:
+                        ax.text(w - offset, rect.get_y() + rect.get_height() / 2.0, format_signed_pct(w), va="center", ha="right", fontsize=7.8, fontweight="bold", color=text_color)
 
-        ax.set_title(panel_title, fontsize=10.2, fontweight="bold", pad=8)
-        ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:+.0f}%"))
-        ax.grid(True, axis="x", alpha=0.5)
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
+            ax.set_title(panel_title, fontsize=10.2, fontweight="bold", pad=8)
+            ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:+.0f}%"))
+            ax.grid(True, axis="x", alpha=0.5)
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
 
-    axes[0].set_yticks(y)
-    axes[0].set_yticklabels([dname for _, dname in included], fontsize=9.0, fontweight="bold")
-    axes[0].invert_yaxis()
+        axes[0].set_yticks(y)
+        axes[0].set_yticklabels([dname for _, dname in included], fontsize=9.0, fontweight="bold")
+        axes[0].invert_yaxis()
 
-    handles, leg_labels = axes[0].get_legend_handles_labels()
-    fig.legend(
-        handles,
-        leg_labels,
-        loc="upper center",
-        bbox_to_anchor=(0.56, 0.875),
-        ncol=2,
-        fontsize=8.8,
-        frameon=True,
-        facecolor="white",
-    )
+        handles, leg_labels = axes[0].get_legend_handles_labels()
+        fig.legend(
+            handles,
+            leg_labels,
+            loc="upper center",
+            bbox_to_anchor=(0.56, 0.875),
+            ncol=2,
+            fontsize=8.8,
+            frameon=True,
+            facecolor="white",
+        )
+
     fig.text(
         0.5,
         0.03,
-        FIG5_SCOPE_FOOTNOTE,
+        fig5_footnote,
         ha="center",
         va="bottom",
         fontsize=8.3,
@@ -829,7 +967,7 @@ def generate_fig5_divergence(
         metadata={
             "included_box_ids": [bid for bid, _ in included],
             "excluded_rec_box_ids": excluded_rec,
-            "footnote": FIG5_SCOPE_FOOTNOTE,
+            "footnote": fig5_footnote,
             "phase_code": phase_code,
         },
     )

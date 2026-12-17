@@ -8,17 +8,17 @@ from typing import Optional
 from report_agent.render.claim_renderer import RenderedDraft, SUPPORTED_CLAIM_TYPES, render_slide_draft
 from report_agent.schemas import DeckSpec, MetricsBundle, QaIssue, QaResult, SiteConfig, StructuredSlideDraft
 
-_STATIC_NUMBER_WHITELIST: tuple[str, ...] = (
+_UNIVERSAL_NUMBER_WHITELIST: tuple[str, ...] = (
     r"\b\d{1,2}/\d{1,2}(?:/\d{4})?\b",
-    r"\bboxcate\s*1\s*[–\-]\s*13\b",
-    r"\b3\s*banner\s*QC\b",
-    r"\b7\s*ảnh\b",
-    r"\b5\s*tầng\b",
     r"\bHình\s*[1-5]\b",
     r"\b100%",
     r"\b2\s*tuần\b",
     r"\b14\s*ngày\b",
     r"±\s*0[.,]5",
+)
+_PC_UNKNOWN_LAYOUT_RE = re.compile(
+    r"(tầng\s*\d+|dải\s*\d*\s*banner|banner\s*QC|funnel\s*drop|giữa\s*thân\s*bài|dưới\s*bình\s*luận)",
+    re.IGNORECASE,
 )
 _DOUBLE_SIGN_RE = re.compile(r"\b(tăng|giảm)\s+[+\-]\d", re.IGNORECASE)
 _SLIDE3_TIER_SECTIONS = {"tier_good", "tier_neutral", "tier_weak"}
@@ -42,7 +42,8 @@ def validate_slide_draft(
     """Run all 5 measurable QA gates on a StructuredSlideDraft."""
     issues: list[QaIssue] = []
     facts_map = {f.fact_id: f for f in bundle.facts}
-    lever_ids = {lr.lever_id for lr in site_config.lever_rules}
+    lever_map = {lr.lever_id: lr for lr in site_config.lever_rules}
+    lever_ids = set(lever_map.keys())
     btv_alg_map = {r.device: r for r in bundle.btv_vs_alg}
 
     # ------------------------------------------------------------------
@@ -122,11 +123,23 @@ def validate_slide_draft(
     # ------------------------------------------------------------------
     is_slide3 = draft.slide_id == "executive_summary"
     mob_unknown = site_config.ui_layout.mob.status == "unknown"
+    pc_unknown_funnel = (
+        site_config.ui_layout.pc.status == "unknown" or not site_config.ui_layout.pc.allow_funnel_claims
+    )
+    pc_unknown_layout = (
+        site_config.ui_layout.pc.status == "unknown" or not site_config.ui_layout.pc.allow_layout_claims
+    )
 
     for claim in draft.claims:
         if claim.claim_type == "static_note":
             continue
         cited_facts = [facts_map[fid] for fid in claim.fact_ids if fid in facts_map]
+        lever_obj = lever_map.get(claim.lever_id) if claim.lever_id else None
+        is_pc_layout_lever = (
+            lever_obj is not None
+            and lever_obj.device_scope == "pc"
+            and lever_obj.evidence_tag == "[GIẢ THUYẾT LAYOUT]"
+        )
 
         if is_slide3:
             bad_period = [f for f in cited_facts if f.period not in {"full", "wow"}]
@@ -155,7 +168,7 @@ def validate_slide_draft(
                 )
             has_mob_fact = any(f.device == "mob" for f in cited_facts)
             if (has_mob_fact or draft.slide_id == "mob_kpi_table") and (
-                claim.claim_type == "pc_funnel_drop" or claim.lever_id == "pc_funnel_ad_band"
+                claim.claim_type == "pc_funnel_drop" or is_pc_layout_lever
             ):
                 issues.append(
                     QaIssue(
@@ -166,24 +179,92 @@ def validate_slide_draft(
                     )
                 )
 
-        if claim.claim_type == "btv_vs_alg_matched":
-            for dev in {f.device for f in cited_facts if f.device in ("pc", "mob")}:
-                ba = btv_alg_map.get(dev)
-                if ba is not None and not ba.exposure_matched:
-                    issues.append(
-                        QaIssue(
-                            gate="scope_device_guard",
-                            slide_id=draft.slide_id,
-                            message=(
-                                f"Thiết bị '{dev}' có exposure_matched=False; cấm dùng 'btv_vs_alg_matched', "
-                                "bắt buộc dùng 'btv_vs_alg_unmatched'."
-                            ),
-                            fact_ids=list(claim.fact_ids),
-                        )
+        if pc_unknown_funnel and (
+            claim.claim_type == "pc_funnel_drop" or any(fid.startswith("funnel.pc") for fid in claim.fact_ids)
+        ):
+            issues.append(
+                QaIssue(
+                    gate="scope_device_guard",
+                    slide_id=draft.slide_id,
+                    message="ui_layout.pc.status == unknown hoặc tắt funnel; cấm claim/fact pc_funnel_drop.",
+                    fact_ids=list(claim.fact_ids),
+                )
+            )
+
+        if pc_unknown_layout:
+            has_pc_fact = any(f.device == "pc" for f in cited_facts)
+            if (has_pc_fact or draft.slide_id == "pc_kpi_table") and is_pc_layout_lever:
+                issues.append(
+                    QaIssue(
+                        gate="scope_device_guard",
+                        slide_id=draft.slide_id,
+                        message="ui_layout.pc.status == unknown hoặc tắt layout; cấm dùng lever layout PC.",
+                        fact_ids=list(claim.fact_ids),
                     )
+                )
+
+        if claim.claim_type in {"btv_vs_alg_matched", "btv_vs_alg_unmatched"}:
+            if not btv_alg_map:
+                issues.append(
+                    QaIssue(
+                        gate="scope_device_guard",
+                        slide_id=draft.slide_id,
+                        message=f"bundle.btv_vs_alg rỗng; cấm dùng claim '{claim.claim_type}'.",
+                        fact_ids=list(claim.fact_ids),
+                    )
+                )
+            else:
+                for dev in {f.device for f in cited_facts if f.device in ("pc", "mob")}:
+                    ba = btv_alg_map.get(dev)
+                    if ba is None:
+                        issues.append(
+                            QaIssue(
+                                gate="scope_device_guard",
+                                slide_id=draft.slide_id,
+                                message=(
+                                    f"Thiết bị '{dev}' không có trong bundle.btv_vs_alg; "
+                                    f"cấm dùng '{claim.claim_type}'."
+                                ),
+                                fact_ids=list(claim.fact_ids),
+                            )
+                        )
+                    elif claim.claim_type == "btv_vs_alg_matched" and not ba.exposure_matched:
+                        issues.append(
+                            QaIssue(
+                                gate="scope_device_guard",
+                                slide_id=draft.slide_id,
+                                message=(
+                                    f"Thiết bị '{dev}' có exposure_matched=False; cấm dùng 'btv_vs_alg_matched', "
+                                    "bắt buộc dùng 'btv_vs_alg_unmatched'."
+                                ),
+                                fact_ids=list(claim.fact_ids),
+                            )
+                        )
 
     # Render once if not provided so Gates 2b, 3, 4, 5 inspect final text
     rendered_draft = rendered or render_slide_draft(draft, bundle, site_config)
+
+    if pc_unknown_layout:
+        for cb in rendered_draft.claim_bullets:
+            if cb["claim_type"] == "static_note":
+                continue
+            targets_pc = (
+                ("pc" in cb["devices"])
+                or (draft.slide_id == "pc_kpi_table")
+                or (cb["claim_type"] == "free_commentary" and ("pc" in cb["devices"] or not cb["devices"]))
+            )
+            if targets_pc and _PC_UNKNOWN_LAYOUT_RE.search(cb["text"]):
+                issues.append(
+                    QaIssue(
+                        gate="scope_device_guard",
+                        slide_id=draft.slide_id,
+                        message=(
+                            "ui_layout.pc.status == unknown; cấm từ khóa suy diễn tầng/vị trí/banner QC trên PC "
+                            f"(text: {cb['text']!r})."
+                        ),
+                        fact_ids=list(cb["fact_ids"]),
+                    )
+                )
 
     if is_slide3 and draft.section_key in _SLIDE3_TIER_SECTIONS:
         for cb in rendered_draft.claim_bullets:
@@ -203,7 +284,7 @@ def validate_slide_draft(
     # ------------------------------------------------------------------
     if draft.free_commentary and draft.free_commentary.strip():
         cleaned = draft.free_commentary.strip()
-        for pat in _STATIC_NUMBER_WHITELIST:
+        for pat in (*_UNIVERSAL_NUMBER_WHITELIST, *site_config.qa_whitelist_patterns):
             cleaned = re.sub(pat, " ", cleaned, flags=re.IGNORECASE)
         leaked_nums = re.findall(r"\d+(?:[.,]\d+)?%?", cleaned)
         if leaked_nums:
@@ -252,6 +333,8 @@ def validate_slide_draft(
                 applies = bool(cb["has_unrobust_fact"])
             elif rule.scope == "mob_claim":
                 applies = ("mob" in cb["devices"]) or (draft.slide_id == "mob_kpi_table")
+            elif rule.scope == "pc_claim":
+                applies = ("pc" in cb["devices"]) or (draft.slide_id == "pc_kpi_table")
 
             if applies and rx.search(text):
                 issues.append(
