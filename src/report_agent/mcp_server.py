@@ -29,14 +29,19 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-from report_agent.data.local_provider import DataQualityError, LocalDataProvider, load_site_config
+from report_agent.data.local_provider import (
+    DataQualityError,
+    LocalDataProvider,
+    inspect_raw_export_files,
+    load_site_config,
+)
 from report_agent.llm.client import GeminiClient, LlmClientError, MissingApiKeyError
 from report_agent.orchestrator import PipelineOptions, PipelineResult, run_pipeline
 from report_agent.period import PeriodValidationError, resolve_period
 
 _T = TypeVar("_T")
 
-_SITE_ID_RE = re.compile(r"^[a-z0-9_-]+$")
+_SITE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _RUN_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 _API_KEY_RE = re.compile(r"AIza[0-9A-Za-z\-_]{20,}")
 
@@ -72,7 +77,7 @@ def _validate_site_id(site_id: str) -> Path:
     clean = site_id.strip()
     if not _SITE_ID_RE.match(clean):
         raise ValueError(
-            f"site_id không hợp lệ '{site_id}'. Chỉ chấp nhận chữ thường, số, '-' và '_'."
+            f"site_id không hợp lệ '{site_id}'. Phải bắt đầu bằng chữ thường/số và chỉ chứa chữ thường, số, '-' và '_'."
         )
     site_yaml = ROOT_DIR / "knowledge" / "sites" / f"{clean}.yaml"
     if not site_yaml.exists():
@@ -220,6 +225,8 @@ def list_sites(out_dir: str = "out") -> dict[str, Any]:
     sites: list[dict[str, Any]] = []
     if sites_dir.exists():
         for yaml_path in sorted(sites_dir.glob("*.yaml")):
+            if yaml_path.stem.startswith("_"):
+                continue
             try:
                 cfg = load_site_config(yaml_path)
             except Exception as exc:
@@ -268,6 +275,33 @@ async def check_api_health(
         payload = _error_payload(exc)
         payload["ok"] = False
         return payload
+
+
+@mcp.tool()
+async def inspect_raw_boxes(
+    data_dir: Optional[str] = None,
+    web_files: Optional[list[str]] = None,
+    box_files: Optional[list[str]] = None,
+    ctx: Optional[Context] = None,
+) -> dict[str, Any]:
+    """Khảo sát nhanh file Website & Box Rec thô (Domain, Type, ngày, prefix & danh sách box) để hỗ trợ onboarding site mới."""
+    await _ctx_info(ctx, "Đang khảo sát dữ liệu thô (Domain, Type, ngày phủ, danh sách Box Name)...")
+
+    def _inspect_raw() -> dict[str, Any]:
+        if web_files is not None or box_files is not None:
+            resolved_web = _resolve_file_list(web_files) if web_files is not None else None
+            resolved_box = _resolve_file_list(box_files) if box_files is not None else None
+            info = inspect_raw_export_files(web_files=resolved_web, box_files=resolved_box)
+        else:
+            default_data = os.getenv("DATA_DIR", "data/golden")
+            resolved_dir = _resolve_path(data_dir, default_data)
+            info = inspect_raw_export_files(data_dir=resolved_dir)
+        return {"status": "ok", **info}
+
+    try:
+        return await asyncio.to_thread(_run_with_stderr_stdout, _inspect_raw)
+    except (FileNotFoundError, ValueError) as exc:
+        return _error_payload(exc)
 
 
 @mcp.tool()
@@ -692,20 +726,25 @@ def resource_run_manifest(run_id: str) -> str:
 
 
 @mcp.prompt()
-def weekly_report_workflow(data_dir: str = "data/golden", period_notes: str = "") -> str:
+def weekly_report_workflow(
+    site_id: str = "thanhnien",
+    data_dir: str = "data/golden",
+    period_notes: str = "",
+) -> str:
     """Workflow chuẩn 3 bước để Agent kiểm tra dữ liệu, sinh báo cáo và trả kết quả cho người dùng."""
+    clean_site = site_id.strip() or "thanhnien"
     notes_hint = (
         f'Ghi chú kỳ chạy từ người dùng: "{period_notes.strip()}".'
         if period_notes and period_notes.strip()
         else "Chưa có ghi chú sự kiện riêng cho kỳ này."
     )
     return (
-        "Hãy thực hiện quy trình tạo báo cáo Box Rec Báo Thanh Niên theo đúng 3 bước sau "
+        f"Hãy thực hiện quy trình tạo báo cáo Box Rec cho site '{clean_site}' theo đúng 3 bước sau "
         "(tuyệt đối chỉ dùng số liệu từ tool trả về, không tự tính hoặc tự bịa số):\n"
-        f"1. Gọi `inspect_data_coverage(site_id='thanhnien', data_dir='{data_dir}')` để kiểm tra "
-        "vùng phủ ngày và kỳ 14 ngày Thứ 2 → Chủ nhật mới nhất.\n"
-        "2. Nếu dữ liệu hợp lệ (hoặc người dùng đã xác nhận dải ngày), gọi `generate_report` với "
-        f"`data_dir='{data_dir}'`, truyền `period_notes` nếu có.\n"
+        f"1. Gọi `inspect_data_coverage(site_id='{clean_site}', data_dir='{data_dir}')` để kiểm tra "
+        "vùng phủ ngày và kỳ 14 ngày Thứ 2 → Chủ nhật mới nhất (nếu chưa có YAML site, gọi `inspect_raw_boxes` trước).\n"
+        f"2. Nếu dữ liệu hợp lệ (hoặc người dùng đã xác nhận dải ngày), gọi `generate_report` với "
+        f"`site_id='{clean_site}', data_dir='{data_dir}'`, truyền `period_notes` nếu có.\n"
         f"   - {notes_hint}\n"
         "3. Tóm tắt ngắn gọn `executive_highlights`, nêu rõ cảnh báo Quality Gate hoặc mục fallback (nếu có), "
         "và gửi cho người dùng đường dẫn mở file `report.docx` cùng thư mục `charts/`."
@@ -715,7 +754,7 @@ def weekly_report_workflow(data_dir: str = "data/golden", period_notes: str = ""
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="report-agent-mcp",
-        description="MCP Server cho quy trình phân tích & xuất báo cáo Box Rec Báo Thanh Niên.",
+        description="MCP Server cho quy trình phân tích & xuất báo cáo Box Rec đa đầu báo.",
     )
     parser.add_argument(
         "--transport",

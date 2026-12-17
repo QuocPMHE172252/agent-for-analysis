@@ -22,10 +22,6 @@ from report_agent.schemas import Fact, MetricsBundle, SiteConfig, StructuredSlid
 
 _STATIC_WHITELIST_PATTERNS: tuple[str, ...] = (
     r"\b\d{1,2}/\d{1,2}(?:/\d{4})?\b",
-    r"\bboxcate\s*1\s*[–\-]\s*13\b",
-    r"\b3\s*banner\s*QC\b",
-    r"\b7\s*ảnh\b",
-    r"\b5\s*tầng\b",
     r"\bHình\s*[1-5]\b",
     r"\b100%",
     r"\b2\s*tuần\b",
@@ -76,6 +72,7 @@ def build_bakeoff_slice(
 def evaluate_bakeoff_draft(
     draft: StructuredSlideDraft,
     facts_map: dict[str, Fact],
+    site_config: Optional[SiteConfig] = None,
 ) -> dict[str, Any]:
     """Validate fact_id integrity, eligibility, and zero unanchored KPI numbers in free_commentary."""
     invalid_claim_types: list[str] = []
@@ -92,10 +89,14 @@ def evaluate_bakeoff_draft(
             elif not fact.eligible:
                 ineligible_fact_ids.append(fid)
 
+    whitelist_patterns = list(_STATIC_WHITELIST_PATTERNS)
+    if site_config is not None:
+        whitelist_patterns.extend(site_config.qa_whitelist_patterns)
+
     unanchored_numbers: list[str] = []
     if draft.free_commentary:
         cleaned = draft.free_commentary
-        for pat in _STATIC_WHITELIST_PATTERNS:
+        for pat in whitelist_patterns:
             cleaned = re.sub(pat, " ", cleaned, flags=re.IGNORECASE)
         unanchored_numbers = re.findall(r"\d+(?:[.,]\d+)?%?", cleaned)
 
@@ -117,7 +118,9 @@ def evaluate_bakeoff_draft(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Gemini Structured Output bake-off on golden slice.")
+    parser = argparse.ArgumentParser(description="Gemini Structured Output bake-off on site facts slice.")
+    parser.add_argument("--site", default="thanhnien", help="Mã site trong knowledge/sites/<site>.yaml.")
+    parser.add_argument("--data-dir", default=None, help="Thư mục dữ liệu đầu vào (mặc định: data/golden).")
     parser.add_argument("--model", default=None, help="Ghi đè GEMINI_MODEL cho lần bake-off này.")
     parser.add_argument("--thinking-budget", type=int, default=None, help="Ghi đè GEMINI_THINKING_BUDGET.")
     return parser
@@ -125,8 +128,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
-    site_cfg = load_site_config(ROOT / "knowledge" / "sites" / "thanhnien.yaml")
-    dataset = LocalDataProvider(site_cfg, data_dir=ROOT / "data" / "golden").load(latest=True)
+    site_cfg = load_site_config(ROOT / "knowledge" / "sites" / f"{args.site}.yaml")
+    data_dir = Path(args.data_dir) if args.data_dir else (ROOT / "data" / "golden")
+    dataset = LocalDataProvider(site_cfg, data_dir=data_dir).load(latest=True)
     bundle = run_analytics(dataset, site_cfg)
     system_instruction, prompt, facts_map = build_bakeoff_slice(bundle, site_cfg)
 
@@ -154,7 +158,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[BAKE-OFF ERROR] {exc}", file=sys.stderr)
         return 1
 
-    evaluation = evaluate_bakeoff_draft(result.parsed, facts_map)
+    evaluation = evaluate_bakeoff_draft(result.parsed, facts_map, site_config=site_cfg)
     print(f"model_id: {result.trace.model_id}")
     print(f"temperature: {result.trace.temperature}")
     print(f"latency_ms: {result.trace.latency_ms:.1f}")

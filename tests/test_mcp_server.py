@@ -19,6 +19,7 @@ from report_agent.mcp_server import (
     check_api_health,
     generate_report,
     inspect_data_coverage,
+    inspect_raw_boxes,
     list_reports,
     list_sites,
     query_report_facts,
@@ -45,6 +46,8 @@ def test_list_sites_and_list_reports(tmp_path):
     assert tn["ui_pc_status"] == "verified"
     assert tn["ui_mob_status"] == "unknown"
     assert res_sites["recent_runs"] == []
+    assert all(not Path(s["config_path"]).stem.startswith("_") for s in res_sites["sites"])
+    assert all(s["site_id"] not in {"_template", "example_site"} for s in res_sites["sites"])
 
     # Create a minimal run manifest under tmp_path and verify list_reports picks it up
     run_dir = tmp_path / "thanhnien_20261102_20261115"
@@ -77,9 +80,11 @@ def test_list_sites_and_list_reports(tmp_path):
     assert rep["reports"][0]["has_pptx"] is False
 
     # Resource & prompt sanity
-    assert '"thanhnien"' in resource_sites()
-    wf_prompt = weekly_report_workflow(data_dir="data/golden", period_notes="Test note")
-    assert "inspect_data_coverage" in wf_prompt and "generate_report" in wf_prompt
+    sites_res_txt = resource_sites()
+    assert '"thanhnien"' in sites_res_txt
+    assert "_template" not in sites_res_txt and "example_site" not in sites_res_txt
+    wf_prompt = weekly_report_workflow(site_id="sample_news", data_dir="data/golden", period_notes="Test note")
+    assert "inspect_data_coverage" in wf_prompt and "generate_report" in wf_prompt and "sample_news" in wf_prompt
 
 
 def test_inspect_data_coverage_golden_and_incomplete_and_missing(tmp_path):
@@ -120,6 +125,17 @@ def test_inspect_data_coverage_golden_and_incomplete_and_missing(tmp_path):
     assert cov_missing["status"] == "error"
     assert cov_missing["error_type"] == "FileNotFoundError"
     assert cov_missing["period_issue"] is not None
+
+
+    # 4. Raw box inspection tool (no SiteConfig required)
+    raw_info = asyncio.run(inspect_raw_boxes(data_dir="data/golden"))
+    assert raw_info["status"] == "ok"
+    assert raw_info["web_domains"] == ["thanhnien"]
+    assert raw_info["box_domains"] == ["thanhnien"]
+    assert raw_info["common_days_count"] == 14
+    assert raw_info["unique_box_names"] == 113
+    assert len(raw_info["boxes_summary"]) == 113
+    assert raw_info["inferred_prefixes"]["detail_pattern"] == "^tn_detail_.*$"
 
 
 def test_check_api_health_mock_ok_and_auth_error(monkeypatch):
@@ -221,6 +237,10 @@ def test_security_path_traversal_and_invalid_inputs(tmp_path):
     assert res_cov["status"] == "error"
     assert res_cov["error_type"] == "ValueError"
 
+    res_tpl = asyncio.run(inspect_data_coverage(site_id="_template"))
+    assert res_tpl["status"] == "error"
+    assert res_tpl["error_type"] == "ValueError"
+
     res_q = query_report_facts(run_id="../evil", out_dir=str(tmp_path))
     assert res_q["status"] == "error"
     assert res_q["error_type"] == "ValueError"
@@ -300,6 +320,7 @@ def test_stdio_subprocess_jsonrpc_smoke(tmp_path):
         assert tool_names == {
             "list_sites",
             "check_api_health",
+            "inspect_raw_boxes",
             "inspect_data_coverage",
             "generate_report",
             "list_reports",
