@@ -1046,6 +1046,38 @@ class LocalDataProvider(DataProvider):
                 )
             ) from exc
 
+        # Box-level missing days check (A1): warn & disable WoW if a non-whitelisted box has < 14 days
+        for dev in ("pc", "mob"):
+            dev_box_df = box_df[box_df["Type"] == dev]
+            for box in self.site_config.registry.boxes:
+                if box.allow_partial_days:
+                    continue
+                patterns = box.pc_patterns if dev == "pc" else box.mob_patterns
+                if not patterns:
+                    continue
+                present_dates = set(
+                    dev_box_df.loc[dev_box_df["table_bucket"] == box.table_bucket, "date_dt"].tolist()
+                )
+                if len(present_dates) < 14:
+                    missing_dates = sorted(d.isoformat() for d in expected_14 - present_dates)
+                    issues.append(
+                        QualityIssue(
+                            gate=3,
+                            severity="WARN",
+                            code="BOX_MISSING_DAYS",
+                            message=(
+                                f"[{dev.upper()}] Box '{box.box_id}' chỉ có dữ liệu {len(present_dates)}/14 ngày "
+                                f"(thiếu {missing_dates}); đã tắt tính WoW (n/m) cho box này."
+                            ),
+                            details={
+                                "device": dev,
+                                "box_id": box.box_id,
+                                "days_present": len(present_dates),
+                                "missing_dates": missing_dates,
+                            },
+                        )
+                    )
+
         bucket_summaries: list[BucketSummary] = []
         detail_mask_all = build_detail_mask(box_df, self.site_config)
 

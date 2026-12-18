@@ -116,11 +116,17 @@ class BoxRegistryEntry(BaseModel):
     table_bucket: str
     chart3_group: str
     exit_semantics: Literal["normal", "terminal", "retention_proxy"] = "normal"
+    allow_partial_days: bool = False
     display_order_pc: int
     display_order_mob: int
 
     @model_validator(mode="after")
     def _check_patterns(self) -> "BoxRegistryEntry":
+        if self.table_bucket != self.box_id:
+            raise ValueError(
+                f"BoxRegistryEntry '{self.box_id}': table_bucket ({self.table_bucket!r}) "
+                f"bắt buộc phải khớp box_id ({self.box_id!r})."
+            )
         for pat in self.pc_patterns:
             _validate_anchored_regex(pat, f"box {self.box_id} pc_patterns")
         for pat in self.mob_patterns:
@@ -159,6 +165,11 @@ class SpecialUnmappedRule(BaseModel):
         return self
 
 
+_REQUIRED_CHART3_LABEL_KEYS: frozenset[str] = frozenset(
+    {"home", "detail_rec", "category", "detail_aux", "other_site"}
+)
+
+
 class Chart3PrefixRules(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -177,6 +188,12 @@ class Chart3PrefixRules(BaseModel):
             "detail_aux_fallback_pattern",
         ):
             _validate_anchored_regex(getattr(self, field_name), f"chart3_prefixes.{field_name}")
+        missing_keys = sorted(_REQUIRED_CHART3_LABEL_KEYS - set(self.labels.keys()))
+        if missing_keys:
+            raise ValueError(f"chart3_prefixes.labels thiếu các khóa bắt buộc: {missing_keys}")
+        empty_keys = sorted(k for k in _REQUIRED_CHART3_LABEL_KEYS if not str(self.labels[k]).strip())
+        if empty_keys:
+            raise ValueError(f"chart3_prefixes.labels có giá trị rỗng ở khóa: {empty_keys}")
         return self
 
 

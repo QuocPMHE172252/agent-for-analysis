@@ -99,21 +99,6 @@ def test_e2e_cli_golden_no_llm_and_mock_gemini(tmp_path, monkeypatch):
 
     # 2. Golden with mocked Gemini SDK (no real network call)
     canned_by_target = {
-        ("executive_summary", "tier_good"): StructuredSlideDraft(
-            slide_id="executive_summary",
-            section_key="tier_good",
-            claims=[StructuredClaim(claim_type="tier_box_summary", fact_ids=["box.pc.stream.ctr.full", "box.pc.stream.ctp.full"])],
-        ),
-        ("executive_summary", "tier_neutral"): StructuredSlideDraft(
-            slide_id="executive_summary",
-            section_key="tier_neutral",
-            claims=[StructuredClaim(claim_type="tier_box_summary", fact_ids=["box.mob.foryou2.ctr.full", "box.mob.foryou2.ctp.full"])],
-        ),
-        ("executive_summary", "tier_weak"): StructuredSlideDraft(
-            slide_id="executive_summary",
-            section_key="tier_weak",
-            claims=[StructuredClaim(claim_type="tier_box_summary", fact_ids=["box.pc.tindocnhieu.ctr.full", "box.pc.tindocnhieu.ctp.full"])],
-        ),
         ("executive_summary", "rec_priority_1"): StructuredSlideDraft(
             slide_id="executive_summary",
             section_key="rec_priority_1",

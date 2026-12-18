@@ -515,7 +515,8 @@ def test_day3_robustness_and_sub_label_integration(golden_full_bundle):
     # All 5 intentional verdict / sub-label behaviors verified via run_analytics()
     assert _find_kpi_row(golden_full_bundle, "mob", "boxcate_1_13").sub_label == "ít click"
     assert _find_kpi_row(golden_full_bundle, "pc", "foryou1").verdict == "Trung tính (giữ chân)"
-    assert _find_kpi_row(golden_full_bundle, "pc", "foryou1").sub_label == "tăng rõ"
+    assert _find_kpi_row(golden_full_bundle, "pc", "foryou1").robust is False
+    assert _find_kpi_row(golden_full_bundle, "pc", "foryou1").sub_label is None
     assert _find_kpi_row(golden_full_bundle, "pc", "boxcate_1_13").sub_label == "lãng phí view"
     assert _find_kpi_row(golden_full_bundle, "mob", "foryou2").verdict == "Trung tính / Cần theo dõi"
     assert _find_kpi_row(golden_full_bundle, "mob", "related_btv").verdict == "Trung tính (CTR > 2%)"
@@ -545,9 +546,9 @@ def test_day3_context_waterfall_funnel_exposure_growth_outliers_and_facts(
     assert [e.box_id for e in mob_movers.negative_movers] == [
         "foryou2",
         "related_btv",
-        "tindocnhieu",
         "related_alg",
         "stream",
+        "tindocnhieu",
     ]
     assert mob_movers.negative_movers[1].box_id == "related_btv"
     assert mob_movers.negative_movers[1].salience == pytest.approx(1.530, abs=0.01)
@@ -759,4 +760,193 @@ def test_metamorphic_deterministic_json_reproducibility(golden_dataset, site_cfg
     parsed = json.loads(json1)
     dumped = json.dumps(parsed, allow_nan=False, sort_keys=True, ensure_ascii=False)
     assert len(dumped) > 1000
+
+
+# ---------------------------------------------------------------------------
+# 7. Audit Regression Tests (A1, A3, A4, B4, B9)
+# ---------------------------------------------------------------------------
+
+
+def test_a1_box_missing_days_warns_and_disables_wow(site_cfg, tmp_path):
+    raw_web = pd.read_excel(
+        GOLDEN_DIR / "external_website_overview_02152026_15112026_mob_pc_others.xlsx",
+        engine="openpyxl",
+    )
+    raw_box = pd.read_excel(
+        GOLDEN_DIR / "external_box_rec_overview_02152026_15112026_mob_pc.xlsx",
+        engine="openpyxl",
+    )
+
+    # Delete 3 days (2026-11-11..13 = serials 46337..46339) of tn_detail_foryou2_pc_per (PC)
+    drop_mask = (
+        (raw_box["Type"] == "pc")
+        & (raw_box["Box Name"] == "tn_detail_foryou2_pc_per")
+        & (raw_box["Date"].isin([46337, 46338, 46339]))
+    )
+    assert int(drop_mask.sum()) == 3
+    mod_box = raw_box[~drop_mask].copy()
+
+    w_path, b_path = _write_temp_pair(tmp_path, raw_web, mod_box)
+    ds = LocalDataProvider(site_cfg, web_files=w_path, box_files=b_path).load(latest=True)
+    assert ds.quality_report.passed is True
+
+    miss_warns = [
+        iss
+        for iss in ds.quality_report.issues
+        if iss.code == "BOX_MISSING_DAYS" and iss.details.get("box_id") == "foryou2"
+    ]
+    assert len(miss_warns) == 1
+    w = miss_warns[0]
+    assert w.severity == "WARN"
+    assert w.details["device"] == "pc"
+    assert w.details["days_present"] == 11
+    assert w.details["missing_dates"] == ["2026-11-11", "2026-11-12", "2026-11-13"]
+
+    bundle = run_analytics(ds, site_cfg)
+    pc_fy2 = _find_kpi_row(bundle, "pc", "foryou2")
+    assert pc_fy2.days_present == 11
+    assert pc_fy2.eligible_for_wow is False
+    assert pc_fy2.click_wow_pct is None
+    assert pc_fy2.ctp_wow_pct is None
+    assert pc_fy2.sub_label == "thiếu ngày"
+
+    fmap = {f.fact_id: f for f in bundle.facts}
+    assert fmap["box.pc.foryou2.click.wow"].eligible is False
+    assert fmap["box.pc.foryou2.click.wow"].formatted == "n/m"
+    assert "foryou2" not in {e.box_id for e in bundle.movers["pc"].negative_movers}
+    assert "foryou2" not in {e.box_id for e in bundle.movers["pc"].positive_movers}
+
+    # Whitelisted conditional box (dongsukien allow_partial_days=True) must NOT trigger BOX_MISSING_DAYS
+    dsk_drop = (
+        (raw_box["Type"] == "pc")
+        & (raw_box["Box Name"] == "tn_detail_dongsukien")
+        & (raw_box["Date"].isin([46337, 46338, 46339]))
+    )
+    mod_box_dsk = raw_box[~dsk_drop].copy()
+    dsk_dir = tmp_path / "dsk"
+    dsk_dir.mkdir()
+    w2, b2 = _write_temp_pair(dsk_dir, raw_web, mod_box_dsk)
+    ds_dsk = LocalDataProvider(site_cfg, web_files=w2, box_files=b2).load(latest=True)
+    assert not any(
+        iss.code == "BOX_MISSING_DAYS" and iss.details.get("box_id") == "dongsukien"
+        for iss in ds_dsk.quality_report.issues
+    )
+
+
+def test_a3_lever_direction_and_no_dead_finding_types(golden_dataset, site_cfg, tmp_path):
+    from report_agent.analytics.engine import generate_findings_and_top_findings
+
+    # 1. All finding_types in thanhnien.yaml lever_rules must be live engine finding types (no dead rules)
+    live_finding_types = {
+        "detail_vs_baseline",
+        "btv_vs_alg_matched",
+        "btv_vs_alg_unmatched",
+        "waste_view",
+        "pc_funnel_drop",
+        "mover_contrib",
+        "mover_single_day_dominated",
+        "box_weekday_outlier",
+    }
+    for lr in site_cfg.lever_rules:
+        assert set(lr.finding_types) <= live_finding_types, f"Dead finding_types in {lr.lever_id}: {lr.finding_types}"
+
+    # 2. When Mobile Detail Click increases (swapped W1<->W2), mobile_alg_decline MUST NOT attach to baseline
+    raw_web = pd.read_excel(
+        GOLDEN_DIR / "external_website_overview_02152026_15112026_mob_pc_others.xlsx",
+        engine="openpyxl",
+    )
+    raw_box = pd.read_excel(
+        GOLDEN_DIR / "external_box_rec_overview_02152026_15112026_mob_pc.xlsx",
+        engine="openpyxl",
+    )
+    for df in (raw_web, raw_box):
+        is_w1 = df["Date"] <= 46334
+        df["Date"] = np.where(is_w1, df["Date"] + 7, df["Date"] - 7)
+        if "Timestamp" in df.columns:
+            ts = pd.to_datetime(df["Timestamp"])
+            df["Timestamp"] = ts.where(~is_w1, ts + pd.Timedelta(days=7)).where(is_w1, ts - pd.Timedelta(days=7))
+    wp, bp = _write_temp_pair(tmp_path, raw_web, raw_box)
+    swapped = run_analytics(LocalDataProvider(site_cfg, web_files=wp, box_files=bp).load(latest=True), site_cfg)
+
+    mob_bl = next(f for f in swapped.findings if f.finding_id == "finding.traffic_baseline.mob")
+    assert mob_bl.lever_id is None
+
+    # 3. When tindocnhieu is a positive mover, it MUST NOT receive tindocnhieu_weak
+    tdn_finding = next(
+        (f for f in swapped.findings if f.device == "mob" and f.box_id == "tindocnhieu" and f.category == "mover"),
+        None,
+    )
+    assert tdn_finding is not None
+    assert tdn_finding.metadata.get("group") == "positive"
+    assert tdn_finding.lever_id != "tindocnhieu_weak"
+    assert tdn_finding.lever_id is None
+
+    # 4. A4 salience: when ALG outperforms BTV (ctr_ratio = 0.80), salience > 0
+    bundle_orig = run_analytics(golden_dataset, site_cfg)
+    ba_copy = [r.model_copy(deep=True) for r in bundle_orig.btv_vs_alg]
+    for r in ba_copy:
+        if r.device == "pc":
+            r.ctr_ratio = 0.80
+            r.ctp_ratio = 0.80
+    findings_alg_wins, _ = generate_findings_and_top_findings(
+        traffic_summary=bundle_orig.traffic_summary,
+        baseline_state=bundle_orig.baseline_state,
+        detail_overview=bundle_orig.detail_overview,
+        kpi_rows=bundle_orig.kpi_rows,
+        btv_vs_alg=ba_copy,
+        funnel_retention=bundle_orig.funnel_retention,
+        movers=bundle_orig.movers,
+        outliers=bundle_orig.outliers,
+        site_config=site_cfg,
+    )
+    pc_ba_finding = next(f for f in findings_alg_wins if f.finding_id == "finding.btv_vs_alg.pc")
+    assert pc_ba_finding.salience > 0.0
+    assert pc_ba_finding.salience == pytest.approx(
+        ba_copy[0].alg_view_share_pct * abs(np.log(0.80)), abs=1e-4
+    )
+
+
+def test_b4_robustness_requires_lopo_magnitude_retention(golden_dataset, site_cfg):
+    from report_agent.analytics.engine import compute_box_robustness
+
+    # Force pc/stream to have 5 days_up, same positive sign, but LOPO retains < 50% of WoW
+    box_df = golden_dataset.box_df.copy()
+    mask = (box_df["Type"] == "pc") & (box_df["Box Name"] == "tn_detail_stream")
+    w1_mask = mask & (box_df["week_index"] == 1)
+    w2_mask = mask & (box_df["week_index"] == 2)
+    box_df.loc[w1_mask, "Total Click"] = 100.0
+    w2_idxs = list(box_df.index[w2_mask])
+    assert len(w2_idxs) == 7
+    # 4 days +1 (101), 1 huge spike day (+66 => 166), 2 days -1 (99):
+    # w1=700, w2=768 => wow=+9.71%; removing spike => w1=600, w2=602 => lopo=+0.33% (< 0.5*9.71%), days_up=5
+    for i, idx in enumerate(w2_idxs):
+        if i == 0:
+            box_df.loc[idx, "Total Click"] = 166.0
+        elif i in (1, 2, 3, 4):
+            box_df.loc[idx, "Total Click"] = 101.0
+        else:
+            box_df.loc[idx, "Total Click"] = 99.0
+
+    robs = compute_box_robustness(box_df, golden_dataset.period, site_cfg)
+    pc_stream = next(r for r in robs if r.device == "pc" and r.box_id == "stream")
+    assert pc_stream.days_up == 5
+    assert pc_stream.click_wow_pct > 0
+    assert pc_stream.leave_one_pair_out_wow_pct > 0
+    assert abs(pc_stream.leave_one_pair_out_wow_pct) < 0.5 * abs(pc_stream.click_wow_pct)
+    assert pc_stream.robust is False
+
+
+def test_b9_schema_validators_table_bucket_and_chart3_labels(site_cfg):
+    from pydantic import ValidationError
+    from report_agent.schemas import BoxRegistryEntry, Chart3PrefixRules
+
+    bad_box = site_cfg.registry.boxes[0].model_dump()
+    bad_box["table_bucket"] = "mismatch_bucket"
+    with pytest.raises(ValidationError, match="table_bucket"):
+        BoxRegistryEntry.model_validate(bad_box)
+
+    bad_c3 = site_cfg.registry.chart3_prefixes.model_dump()
+    del bad_c3["labels"]["other_site"]
+    with pytest.raises(ValidationError, match="other_site"):
+        Chart3PrefixRules.model_validate(bad_c3)
 

@@ -30,9 +30,6 @@ from report_agent.schemas import (
 )
 
 LLM_TARGET_SECTIONS: tuple[tuple[str, str], ...] = (
-    ("executive_summary", "tier_good"),
-    ("executive_summary", "tier_neutral"),
-    ("executive_summary", "tier_weak"),
     ("executive_summary", "rec_priority_1"),
     ("executive_summary", "rec_priority_2"),
     ("site_traffic_overview", "insights_body"),
@@ -245,6 +242,76 @@ def _section_finding_filter(
     return False
 
 
+def _section_lever_rules(
+    slide_id: str,
+    section_key: str,
+    findings_slice: list[Finding],
+    bundle: MetricsBundle,
+    site_config: SiteConfig,
+    *,
+    excluded_lever_ids: Optional[set[str]] = None,
+) -> list[Any]:
+    """Return only lever_rules relevant to this section (B6) minus excluded_lever_ids (B5)."""
+    excl = excluded_lever_ids or set()
+    if slide_id in {"site_traffic_overview", "detail_overview", "internal_navigation_share"}:
+        return []
+    if slide_id == "executive_summary" and section_key in {"tier_good", "tier_neutral", "tier_weak"}:
+        return []
+
+    slice_lever_ids = {fn.lever_id for fn in findings_slice if fn.lever_id}
+    slice_finding_types = {fn.finding_type for fn in findings_slice}
+
+    if slide_id == "executive_summary":
+        matched = [
+            lr
+            for lr in site_config.lever_rules
+            if lr.lever_id not in excl
+            and (
+                lr.lever_id in slice_lever_ids
+                or (not slice_lever_ids and bool(set(lr.finding_types) & slice_finding_types))
+            )
+        ]
+        return matched
+
+    if slide_id in {"pc_kpi_table", "mob_kpi_table"}:
+        dev = "pc" if slide_id == "pc_kpi_table" else "mob"
+        return [
+            lr
+            for lr in site_config.lever_rules
+            if lr.lever_id not in excl
+            and lr.device_scope in {dev, "both"}
+            and (lr.lever_id in slice_lever_ids or bool(set(lr.finding_types) & slice_finding_types))
+        ]
+
+    if slide_id == "btv_vs_alg":
+        relevant_types = set(slice_finding_types)
+        if bundle.btv_vs_alg:
+            relevant_types.update({"btv_vs_alg_matched", "btv_vs_alg_unmatched"})
+        if site_config.ui_layout.pc.allow_funnel_claims:
+            relevant_types.add("pc_funnel_drop")
+        return [
+            lr
+            for lr in site_config.lever_rules
+            if lr.lever_id not in excl
+            and (lr.lever_id in slice_lever_ids or bool(set(lr.finding_types) & relevant_types))
+        ]
+
+    if slide_id == "pc_mob_divergence":
+        relevant_types = set(slice_finding_types) | {
+            "mover_single_day_dominated",
+            "box_weekday_outlier",
+            "mover_contrib",
+        }
+        return [
+            lr
+            for lr in site_config.lever_rules
+            if lr.lever_id not in excl
+            and (lr.lever_id in slice_lever_ids or bool(set(lr.finding_types) & relevant_types))
+        ]
+
+    return [lr for lr in site_config.lever_rules if lr.lever_id not in excl]
+
+
 def slice_context_for_section(
     slide_id: str,
     section_key: str,
@@ -253,6 +320,7 @@ def slice_context_for_section(
     deck_spec: DeckSpec,
     *,
     period_notes: Optional[str] = None,
+    excluded_lever_ids: Optional[set[str]] = None,
 ) -> tuple[str, str]:
     """Slice minimal facts[], findings[], lever_rules, and layout rules for a target slide section."""
     slide_spec = next(s for s in deck_spec.slides if s.id == slide_id)
@@ -275,6 +343,8 @@ def slice_context_for_section(
     findings_slice = [
         f for f in findings_pool if _section_finding_filter(slide_id, f, bundle, site_config)
     ]
+    if excluded_lever_ids and slide_id == "executive_summary" and section_key == "rec_priority_2":
+        findings_slice = [f for f in findings_slice if f.lever_id not in excluded_lever_ids]
 
     # Prioritize finding-referenced and high-signal facts before [:60] truncation
     finding_fids = {fid for fn in findings_slice for fid in fn.fact_ids}
@@ -312,9 +382,17 @@ def slice_context_for_section(
         f"salience={fn.salience:.2f} | robust={fn.robust} | lever={fn.lever_id} | facts={fn.fact_ids}"
         for fn in findings_slice[:15]
     ]
+    relevant_levers = _section_lever_rules(
+        slide_id,
+        section_key,
+        findings_slice,
+        bundle,
+        site_config,
+        excluded_lever_ids=excluded_lever_ids,
+    )
     lever_lines = [
         f"- {lr.lever_id} (scope={lr.device_scope}, tag={lr.evidence_tag}): {lr.title}"
-        for lr in site_config.lever_rules
+        for lr in relevant_levers
     ]
 
     ui_summary = {
@@ -356,13 +434,15 @@ def slice_context_for_section(
 
     bullet_rule = (
         f"Quy tắc bullet bắt buộc: tổng số bullet = len(claims) + (1 nếu free_commentary khác null) <= {tb_spec.max_bullets}; "
-        "ưu tiên để free_commentary=null và MỌI claim bắt buộc có ít nhất 1 fact_id hợp lệ.\n"
+        "BẮT BUỘC để free_commentary=null và MỌI claim bắt buộc có ít nhất 1 fact_id hợp lệ.\n"
     )
     if section_key in {"rec_priority_1", "rec_priority_2"}:
         bullet_rule += (
             f"Khung đề xuất ưu tiên (max_chars={tb_spec.max_chars}): CHỈ chọn đúng 1 claim "
             "lever_action và bắt buộc để free_commentary=null để không vượt ngân sách ký tự.\n"
         )
+        if excluded_lever_ids:
+            bullet_rule += f"KHÔNG chọn lại lever_id đã dùng ở mục trước: {sorted(excluded_lever_ids)}.\n"
     elif tb_spec.max_chars <= 350:
         bullet_rule += (
             f"Khung hẹp (max_chars={tb_spec.max_chars}): chỉ chọn tối đa 2 claims và bắt buộc để "
@@ -412,6 +492,7 @@ class NarrativeAnalyst:
         *,
         period_notes: Optional[str] = None,
         manifest_summary: Optional[dict[str, Any]] = None,
+        excluded_lever_ids: Optional[set[str]] = None,
     ) -> tuple[StructuredSlideDraft, RenderedDraft, QaResult, bool, list[dict[str, Any]]]:
         """Generate a single section with retry <= max_retries on QA errors, falling back cleanly."""
         if self.llm_client is None:
@@ -423,6 +504,7 @@ class NarrativeAnalyst:
                 deck_spec,
                 period_notes=period_notes,
                 manifest_summary=manifest_summary,
+                excluded_lever_ids=excluded_lever_ids,
             )
             fb_rendered = render_slide_draft(fb_draft, bundle, site_config)
             fb_qa = validate_slide_draft(fb_draft, bundle, site_config, deck_spec, rendered=fb_rendered)
@@ -435,6 +517,7 @@ class NarrativeAnalyst:
             site_config,
             deck_spec,
             period_notes=period_notes,
+            excluded_lever_ids=excluded_lever_ids,
         )
         section_traces: list[dict[str, Any]] = []
         last_issues: list[QaIssue] = []
@@ -507,6 +590,22 @@ class NarrativeAnalyst:
             draft = res.parsed.model_copy(update={"slide_id": slide_id, "section_key": section_key})
             rendered = render_slide_draft(draft, bundle, site_config)
             qa_res = validate_slide_draft(draft, bundle, site_config, deck_spec, rendered=rendered)
+            if excluded_lever_ids:
+                dup_levers = sorted(
+                    {cl.lever_id for cl in draft.claims if cl.lever_id and cl.lever_id in excluded_lever_ids}
+                )
+                if dup_levers:
+                    qa_res.issues.append(
+                        QaIssue(
+                            gate="duplicate_lever",
+                            slide_id=slide_id,
+                            message=(
+                                f"lever_id {dup_levers} đã được chọn ở mục trước; "
+                                "bắt buộc chọn lever_id khác."
+                            ),
+                        )
+                    )
+                    qa_res.passed = False
 
             section_traces.append(
                 {
@@ -532,6 +631,7 @@ class NarrativeAnalyst:
             deck_spec,
             period_notes=period_notes,
             manifest_summary=manifest_summary,
+            excluded_lever_ids=excluded_lever_ids,
         )
         fb_rendered = render_slide_draft(fb_draft, bundle, site_config)
         fb_qa = validate_slide_draft(fb_draft, bundle, site_config, deck_spec, rendered=fb_rendered)
@@ -565,7 +665,13 @@ class NarrativeAnalyst:
 
         if use_llm and self.llm_client is not None:
             llm_sections_total = len(LLM_TARGET_SECTIONS)
+            used_rec_levers: set[str] = set()
             for idx, (slide_id, section_key) in enumerate(LLM_TARGET_SECTIONS):
+                excl = (
+                    set(used_rec_levers)
+                    if (slide_id == "executive_summary" and section_key == "rec_priority_2" and used_rec_levers)
+                    else None
+                )
                 draft, rendered, qa_res, used_fb, sec_traces = self.generate_section(
                     slide_id,
                     section_key,
@@ -574,7 +680,12 @@ class NarrativeAnalyst:
                     deck_spec,
                     period_notes=period_notes,
                     manifest_summary=manifest_summary,
+                    excluded_lever_ids=excl,
                 )
+                if slide_id == "executive_summary" and section_key == "rec_priority_1":
+                    for cl in draft.claims:
+                        if cl.lever_id:
+                            used_rec_levers.add(cl.lever_id)
                 key = (slide_id, section_key)
                 drafts[key] = draft
                 rendered_drafts[key] = rendered

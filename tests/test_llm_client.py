@@ -296,8 +296,8 @@ def test_partial_fallback_manifest_tokens_and_cli_check_api(tmp_path, monkeypatc
     )
     assert code == 0
     captured = capsys.readouterr().out
-    assert "LLM coverage: 1/12 mục thành công" in captured
-    assert "Cảnh báo: 11/12 mục đã chuyển về fallback" in captured
+    assert "1/9 mục thành công" in captured
+    assert "Cảnh báo: 8/9 mục đã chuyển về fallback" in captured
     assert "Token usage: prompt=300, output=60, thinking=0, total=360" in captured
 
     manifest = json.loads(
@@ -305,8 +305,8 @@ def test_partial_fallback_manifest_tokens_and_cli_check_api(tmp_path, monkeypatc
     )
     assert manifest["narrative_source"] == "gemini"
     assert manifest["llm_sections_succeeded"] == 1
-    assert manifest["llm_sections_total"] == 12
-    assert len(manifest["fallback_sections"]) == 11
+    assert manifest["llm_sections_total"] == 9
+    assert len(manifest["fallback_sections"]) == 8
     assert manifest["token_usage"] == {
         "prompt_tokens": 300,
         "output_tokens": 60,

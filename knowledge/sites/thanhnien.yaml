@@ -146,6 +146,7 @@ registry:
       table_bucket: dongsukien
       chart3_group: "Box phụ ở Detail (boxcate & dòng sự kiện)"
       exit_semantics: normal
+      allow_partial_days: true
       display_order_pc: 8
       display_order_mob: 8
 
@@ -369,9 +370,10 @@ lever_rules:
     evidence_tag: "[DATA]"
 
   - lever_id: tindocnhieu_weak
-    finding_types: ["tier_box_weak", "mover_contrib"]
+    finding_types: ["mover_contrib"]
     device_scope: both
     box_ids: ["tindocnhieu"]
+    mover_directions: ["negative"]
     title: "Làm mới định dạng box Tin đọc nhiều (ALG)"
     action: "Thử nghiệm bổ sung thumbnail nhỏ hoặc tín hiệu ngữ cảnh chuyên mục cho danh sách Tin đọc nhiều nhằm cải thiện tỷ lệ tương tác."
     constraints:
@@ -379,22 +381,13 @@ lever_rules:
     evidence_tag: "[GIẢ THUYẾT LAYOUT]"
 
   - lever_id: foryou1_retention_role
-    finding_types: ["retention_proxy", "mover_single_day_dominated"]
+    finding_types: ["mover_single_day_dominated"]
     device_scope: both
     box_ids: ["foryou1"]
     title: "Duy trì vai trò giữ chân giữa thân bài của Dành cho bạn - top"
     action: "Tiếp tục theo dõi chỉ số Exit View (%) và kiểm định độ bền theo cặp cùng-thứ thay vì tối ưu CTR đơn thuần; đối soát các ngày đột biến trước khi kết luận xu hướng."
     constraints:
       - "Cần kiểm soát nhiễu 1 ngày đột biến trước khi thay đổi trọng số thuật toán."
-    evidence_tag: "[DATA]"
-
-  - lever_id: cross_device_leakage
-    finding_types: ["cross_device_warning"]
-    device_scope: both
-    title: "Rà soát gắn mã thiết bị cho các box cross-device"
-    action: "Kiểm tra lại logic nhận diện thiết bị trên template để giảm tỷ lệ box PC phát sinh impression trên Mobile (hoặc ngược lại)."
-    constraints:
-      - "Luôn tách riêng hàng Cross-device (đã biết) trên bảng KPI để tránh nhiễu đánh giá từng thiết bị."
     evidence_tag: "[DATA]"
 
 forbidden_claim_patterns:
@@ -408,10 +401,10 @@ forbidden_claim_patterns:
     scope: data_claim
     reason: "Dữ liệu export cấp box không có ID bài viết nên không được khẳng định trùng bài ở mức [DATA]."
 
-  - id: no_185x_on_share
-    pattern: "tỷ trọng.*1[\\.,]85x|1[\\.,]85x.*tỷ trọng"
+  - id: no_ratio_on_share
+    pattern: "tỷ trọng[^.;\\n]*\\d+[\\.,]\\d+x|\\d+[\\.,]\\d+x[^.;\\n]*tỷ trọng"
     scope: all
-    reason: "Cấm suy diễn tỷ số 1.85x lên tỷ trọng đóng góp giữa các nhóm."
+    reason: "Cấm suy diễn tỷ số dạng Ax lên tỷ trọng đóng góp giữa các nhóm."
 
   - id: no_strength_words_unrobust
     pattern: "\\b(tăng mạnh|giảm mạnh|duy nhất|vững|áp đảo)\\b"
@@ -419,7 +412,7 @@ forbidden_claim_patterns:
     reason: "Khi robust=False (lệch do 1 ngày đột biến hoặc đổi dấu khi bỏ 1 cặp cùng-thứ), cấm dùng từ khẳng định mạnh."
 
   - id: no_mobile_ui_claims
-    pattern: "(dải\\s*3\\s*banner|3\\s*banner\\s*QC|tầng\\s*[1-5]|giữa thân bài|dưới bình luận|funnel drop|sụt\\s*53[\\.,]3%)"
+    pattern: "(dải\\s*\\d*\\s*banner|banner\\s*QC|tầng\\s*\\d+|giữa thân bài|dưới bình luận|funnel drop|sụt\\s*\\d+(?:[\\.,]\\d+)?%\\s*(?:qua|từ|xuống|tại)\\s*(?:banner|tầng|phễu))"
     scope: mob_claim
     reason: "ui_layout.mob.status == unknown; cấm mọi nhận định về vị trí UI, funnel drop và banner QC trên Mobile."
 

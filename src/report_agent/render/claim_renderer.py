@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Union
 
-from report_agent.formatting import format_abs_pct, format_pct, format_ratio_x, format_signed_pct
+from report_agent.formatting import format_abs_pct, format_pct, format_ratio_x, format_signed_pct, round_half_even
 from report_agent.schemas import Fact, LeverRule, MetricsBundle, SiteConfig, StructuredClaim, StructuredSlideDraft
 
 DEFAULT_EMPTY_PERIOD_NOTES = "Không có ghi chú nào được cung cấp"
@@ -206,7 +206,12 @@ def _render_detail_vs_baseline(
         ctr_verb = _dir_verb(ctr_wow.direction, claim.hedge_level)
         ctr_mag = ctr_wow.abs_formatted or format_abs_pct(ctr_wow.value)
         if ctr_w1 and ctr_w2:
-            parts.append(f"CTR {ctr_verb} {ctr_mag} ({ctr_w1.formatted} → {ctr_w2.formatted}).")
+            if ctr_w1.value is not None and ctr_w2.value is not None:
+                dp_val = float(round_half_even(ctr_w2.value - ctr_w1.value, 2))
+                dp_txt = f"{dp_val:+.2f} đ.p." if dp_val != 0.0 else "0.00 đ.p."
+                parts.append(f"CTR {ctr_verb} {ctr_mag} ({ctr_w1.formatted} → {ctr_w2.formatted}, {dp_txt}).")
+            else:
+                parts.append(f"CTR {ctr_verb} {ctr_mag} ({ctr_w1.formatted} → {ctr_w2.formatted}).")
         else:
             parts.append(f"CTR {ctr_verb} {ctr_mag}.")
 
@@ -325,10 +330,7 @@ def _render_tier_box_summary(
         ctr_txt = ctr_f.formatted if ctr_f else (format_pct(row.ctr_pct) if row else "n/m")
         ctp_txt = ctp_f.formatted if ctp_f else (format_pct(row.ctp_pct) if row else "n/m")
         verdict = row.verdict if row else ""
-        if compact:
-            items.append(f"{bname} {dtag}: CTR {ctr_txt}, CTP {ctp_txt} ({verdict})")
-        else:
-            items.append(f"{bname} {dtag}: CTR {ctr_txt}, CTP {ctp_txt} — {verdict}")
+        items.append(f"{bname} {dtag}: CTR {ctr_txt}, CTP {ctp_txt} — {verdict}")
     return "; ".join(items) + "."
 
 
@@ -364,12 +366,12 @@ def _render_mover_single_day_dominated(
         day_word = "tăng" if ref_dir == "up" else "giảm"
         if compact:
             return (
-                f"{bname} {dtag} {verb} {click_mag}{contrib_txt} nhưng thiếu bền "
-                f"({days_cnt}/7 ngày {day_word}; bỏ {dom_lbl} còn {lopo_verb} {lopo_mag})."
+                f"{bname} {dtag} {verb} {click_mag}{contrib_txt} nhưng thiếu bền — "
+                f"{days_cnt}/7 ngày {day_word}; bỏ {dom_lbl} còn {lopo_verb} {lopo_mag}."
             )
         return (
-            f"{bname} {dtag} click {verb} {click_mag}{contrib_txt} nhưng bị chi phối bởi 1 ngày đột biến "
-            f"(chỉ {days_cnt}/7 ngày {day_word}; bỏ cặp {dom_lbl} thì WoW chỉ còn {lopo_verb} {lopo_mag})."
+            f"{bname} {dtag} click {verb} {click_mag}{contrib_txt} nhưng bị chi phối bởi 1 ngày đột biến — "
+            f"chỉ {days_cnt}/7 ngày {day_word}; bỏ cặp {dom_lbl} thì WoW chỉ còn {lopo_verb} {lopo_mag}."
         )
     return f"{bname} {dtag} click {verb} {click_mag}{contrib_txt} nhưng chưa ổn định giữa các ngày."
 
@@ -430,22 +432,47 @@ def _render_btv_vs_alg(
     ctp_f = facts_map.get(f"btv_vs_alg.{dev}.ctp_ratio.full")
     uv_f = facts_map.get(f"btv_vs_alg.{dev}.uv_diff.full")
 
-    ctr_r = ctr_f.formatted if ctr_f else format_ratio_x(ba.ctr_ratio if ba else None)
-    ctp_r = ctp_f.formatted if ctp_f else format_ratio_x(ba.ctp_ratio if ba else None)
+    ctr_val = ctr_f.value if (ctr_f and ctr_f.value is not None) else (ba.ctr_ratio if ba else None)
+    ctp_val = ctp_f.value if (ctp_f and ctp_f.value is not None) else (ba.ctp_ratio if ba else None)
+
+    ctr_r = ctr_f.formatted if ctr_f else format_ratio_x(ctr_val)
+    ctp_r = ctp_f.formatted if ctp_f else format_ratio_x(ctp_val)
     uv_diff_txt = uv_f.formatted if uv_f else format_pct(ba.uv_diff_pct if ba else None, 1)
 
     btv_ctr = format_pct(ba.btv_ctr_pct) if ba else ""
     alg_ctr = format_pct(ba.alg_ctr_pct) if ba else ""
-    ctr_detail = f" ({btv_ctr} vs {alg_ctr})" if btv_ctr and alg_ctr else ""
+    btv_detail = f" ({btv_ctr} vs {alg_ctr})" if btv_ctr and alg_ctr else ""
+    alg_detail = f" ({alg_ctr} vs {btv_ctr})" if alg_ctr and btv_ctr else ""
 
-    if claim.claim_type == "btv_vs_alg_matched":
+    exposure_txt = (
+        f"tiếp cận cân bằng, lệch UV {uv_diff_txt}"
+        if claim.claim_type == "btv_vs_alg_matched"
+        else f"chưa cân bằng UV, lệch {uv_diff_txt}"
+    )
+
+    alg_wins_ctr = ctr_val is not None and 0.0 < ctr_val < 1.0
+    alg_wins_ctp = ctp_val is not None and 0.0 < ctp_val < 1.0
+    inv_ctr_r = format_ratio_x(1.0 / ctr_val) if alg_wins_ctr else ctr_r
+    inv_ctp_r = format_ratio_x(1.0 / ctp_val) if alg_wins_ctp else ctp_r
+
+    if alg_wins_ctr and alg_wins_ctp:
         return (
-            f"{dev_lbl}: Tin liên quan BTV có CTR gấp {ctr_r}{ctr_detail} và CTP gấp {ctp_r} "
-            f"so với ALG (tiếp cận cân bằng, lệch UV {uv_diff_txt})."
+            f"{dev_lbl}: Tin liên quan ALG có CTR gấp {inv_ctr_r}{alg_detail} và CTP gấp {inv_ctp_r} "
+            f"so với BTV ({exposure_txt})."
+        )
+    if alg_wins_ctr:
+        return (
+            f"{dev_lbl}: Tin liên quan ALG có CTR gấp {inv_ctr_r}{alg_detail} so với BTV, "
+            f"trong khi BTV có CTP gấp {ctp_r} so với ALG ({exposure_txt})."
+        )
+    if alg_wins_ctp:
+        return (
+            f"{dev_lbl}: Tin liên quan BTV có CTR gấp {ctr_r}{btv_detail} so với ALG, "
+            f"trong khi ALG có CTP gấp {inv_ctp_r} so với BTV ({exposure_txt})."
         )
     return (
-        f"{dev_lbl}: Tin liên quan BTV có CTR gấp {ctr_r}{ctr_detail} và CTP gấp {ctp_r} "
-        f"so với ALG (chưa cân bằng UV, lệch {uv_diff_txt})."
+        f"{dev_lbl}: Tin liên quan BTV có CTR gấp {ctr_r}{btv_detail} và CTP gấp {ctp_r} "
+        f"so với ALG ({exposure_txt})."
     )
 
 
@@ -472,13 +499,12 @@ def _render_pc_funnel_drop(
         and separated
     )
 
+    ad_phrase = f" qua dải {ad_band.banner_count} banner QC" if has_ad_band else ""
     if f0.metadata.get("non_monotone"):
-        ad_phrase = f" (qua dải {ad_band.banner_count} banner QC)" if has_ad_band else ""
         return (
             f"Trên PC, lượng User View từ {up_name} xuống {down_name}{ad_phrase} "
-            f"tăng {drop_mag} (non-monotone)."
+            f"tăng {drop_mag} (ngược chiều giảm dần dự kiến)."
         )
-    ad_phrase = f" qua dải {ad_band.banner_count} banner QC" if has_ad_band else ""
     return (
         f"Trên PC, lượng User View từ {up_name} xuống {down_name}{ad_phrase} "
         f"sụt {drop_mag} theo sơ đồ PC."
@@ -523,9 +549,12 @@ def _render_outlier_note(facts: list[Fact], site_config: SiteConfig) -> str:
     dt_str = f0.metadata.get("date", "")
     ddmm = f"{dt_str[8:10]}/{dt_str[5:7]}" if len(dt_str) == 10 else dt_str
     wday = f0.weekday_vi or ""
+    c_cur = f0.metadata.get("click_value")
+    c_oth = f0.metadata.get("other_week_same_weekday_click")
+    dir_word = "giảm" if (c_cur is not None and c_oth is not None and float(c_cur) < float(c_oth)) else "tăng"
     return (
         f"Phát hiện ngày đột biến ở {bname} {dtag} vào {wday} {ddmm}: "
-        f"tăng {f0.formatted} so với cùng-thứ tuần còn lại."
+        f"{dir_word} {f0.formatted} so với cùng-thứ tuần còn lại."
     )
 
 
@@ -576,7 +605,7 @@ def _render_single_claim(
         }
 
     if not facts and claim.claim_type != "lever_action":
-        body = f"Thiếu dữ liệu fact hợp lệ cho nhận định ({claim.claim_type})."
+        body = "Chưa đủ dữ liệu đo lường hợp lệ cho nhận định này."
     elif claim.claim_type == "traffic_baseline":
         body = _render_traffic_baseline(claim, facts, facts_map, bundle, site_config)
     elif claim.claim_type == "detail_vs_baseline":

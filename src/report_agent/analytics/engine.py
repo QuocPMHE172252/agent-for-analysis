@@ -622,6 +622,7 @@ def classify_box(
     exit_semantics: Literal["normal", "terminal", "retention_proxy"],
     site_config: SiteConfig,
     is_robust: Optional[bool] = None,
+    missing_days: bool = False,
 ) -> tuple[
     Literal["Đạt ngưỡng", "Chưa đạt ngưỡng"],
     str,
@@ -695,13 +696,13 @@ def classify_box(
                 break
 
     # Sub-label priority order (Section 4.3):
-    # 1) not eligible_for_wow -> "ít click"
+    # 1) not eligible_for_wow -> "thiếu ngày" if missing_days else "ít click"
     # 2) non-retention high view share & low efficiency -> "lãng phí view"
     # 3) eligible & click_wow <= -5% & robust is True -> "suy giảm"
     # 4) eligible & click_wow >= +5% & robust is True -> "tăng rõ"
     sub_label: Optional[str] = None
     if not eligible_for_wow:
-        sub_label = "ít click"
+        sub_label = "thiếu ngày" if missing_days else "ít click"
     elif (
         exit_semantics != "retention_proxy"
         and v_share >= float(thresholds.waste_view_min_share_pct)
@@ -746,6 +747,7 @@ def _build_single_box_row(
     is_cross_device: bool,
     exit_semantics: Literal["normal", "terminal", "retention_proxy"] = "normal",
     is_robust: Optional[bool] = None,
+    allow_partial_days: bool = False,
 ) -> tuple[BoxKpiRow, Optional[dict[str, Any]]]:
     w1 = sub_df[sub_df["week_index"] == 1]
     w2 = sub_df[sub_df["week_index"] == 2]
@@ -776,9 +778,14 @@ def _build_single_box_row(
     ctp_w1 = safe_div(uc_w1, uv_w1, scale=100.0)
     ctp_w2 = safe_div(uc_w2, uv_w2, scale=100.0)
 
+    days_present = to_py_int(sub_df["date_dt"].nunique()) if not sub_df.empty else 0
+    has_full_days = allow_partial_days or (days_present >= 14)
+    missing_days = (not allow_partial_days) and (days_present < 14)
+
     vol_cfg = site_config.thresholds.min_volume_for_wow[device]
     eligible_for_wow = (
-        click_per_day >= float(vol_cfg.min_click_per_day)
+        has_full_days
+        and click_per_day >= float(vol_cfg.min_click_per_day)
         and click_w1 >= float(vol_cfg.min_click_w1)
         and click_w1 > 0.0
     )
@@ -808,8 +815,6 @@ def _build_single_box_row(
         click_depth = None
     click_depth_legacy = _col_mean(sub_df, "Click Depth Avg")
 
-    days_present = to_py_int(sub_df["date_dt"].nunique()) if not sub_df.empty else 0
-
     applied_override: Optional[dict[str, Any]] = None
     if is_cross_device:
         tier: Literal["Đạt ngưỡng", "Chưa đạt ngưỡng", "Ngoài bảng chính"] = "Ngoài bảng chính"
@@ -831,6 +836,7 @@ def _build_single_box_row(
             exit_semantics=exit_semantics,
             site_config=site_config,
             is_robust=is_robust,
+            missing_days=missing_days,
         )
         show_in_kpi_table = True
 
@@ -907,6 +913,7 @@ def compute_box_kpi_rows(
                 is_cross_device=False,
                 exit_semantics=box.exit_semantics,
                 is_robust=is_rob,
+                allow_partial_days=box.allow_partial_days,
             )
             rows.append(row)
             if ov_info is not None:
@@ -927,6 +934,7 @@ def compute_box_kpi_rows(
             is_cross_device=True,
             exit_semantics="normal",
             is_robust=cd_rob,
+            allow_partial_days=True,
         )
         rows.append(cd_row)
 
@@ -1033,7 +1041,12 @@ def compute_box_robustness(
                 is_robust = False
             else:
                 same_sign = (wow > 0.0 and lopo_wow > 0.0) or (wow < 0.0 and lopo_wow < 0.0)
-                is_robust = bool(same_sign and ((days_up >= 5) if wow > 0.0 else (days_down >= 5)))
+                retains_magnitude = abs(lopo_wow) >= 0.5 * abs(wow)
+                is_robust = bool(
+                    same_sign
+                    and retains_magnitude
+                    and ((days_up >= 5) if wow > 0.0 else (days_down >= 5))
+                )
 
             rows.append(
                 BoxRobustnessRow(
@@ -1678,20 +1691,22 @@ def generate_facts(
         ))
 
     # 9. Empty Movers Group Facts
+    min_pp_str = f"{float(site_config.thresholds.mover_min_abs_contrib_pp):g}"
+    empty_mover_msg = f"Không có box nào đóng góp biến động vượt ngưỡng ±{min_pp_str} điểm phần trăm trong kỳ"
     for dev in _DEVICES:
         ms = movers[dev]
         if ms.positive_empty:
             facts.append(_fact(
                 fact_id=f"movers.{dev}.positive.empty",
                 entity="movers", metric="empty_group", device=dev, period="wow",
-                value=0.0, formatted="Không có box nào đóng góp biến động vượt ngưỡng ±0.5 điểm phần trăm trong kỳ",
+                value=0.0, formatted=empty_mover_msg,
                 eligible=True, metadata={"group": "positive", "empty": True, "allow_empty": True},
             ))
         if ms.negative_empty:
             facts.append(_fact(
                 fact_id=f"movers.{dev}.negative.empty",
                 entity="movers", metric="empty_group", device=dev, period="wow",
-                value=0.0, formatted="Không có box nào đóng góp biến động vượt ngưỡng ±0.5 điểm phần trăm trong kỳ",
+                value=0.0, formatted=empty_mover_msg,
                 eligible=True, metadata={"group": "negative", "empty": True, "allow_empty": True},
             ))
 
@@ -1727,7 +1742,7 @@ def _resolve_lever_id(
     for lr in candidates:
         if lr.box_ids and box_id not in lr.box_ids:
             continue
-        if lr.mover_directions and group is not None and group not in lr.mover_directions:
+        if lr.mover_directions and (group is None or group not in lr.mover_directions):
             continue
         filtered.append(lr)
 
@@ -1763,6 +1778,11 @@ def generate_findings_and_top_findings(
         tr = tr_map[dev]
         det = det_map[dev]
         sal = max(abs(tr.pv_wow_pct or 0.0), abs(det.click_wow_pct or 0.0))
+        bl_group = (
+            "negative"
+            if (det.click_wow_pct is not None and det.click_wow_pct < 0.0)
+            else ("positive" if (det.click_wow_pct is not None and det.click_wow_pct > 0.0) else None)
+        )
         findings.append(
             Finding(
                 finding_id=f"finding.traffic_baseline.{dev}",
@@ -1778,7 +1798,7 @@ def generate_findings_and_top_findings(
                     f"detail.{dev}.ctr.wow",
                 ],
                 robust=None,
-                lever_id=_resolve_lever_id("detail_vs_baseline", dev, None, site_config),
+                lever_id=_resolve_lever_id("detail_vs_baseline", dev, None, site_config, group=bl_group),
                 metadata={"baseline_state": baseline_state[dev]},
             )
         )
@@ -1787,8 +1807,8 @@ def generate_findings_and_top_findings(
     for ba in btv_vs_alg:
         if ba.ctr_ratio is None or ba.ctp_ratio is None:
             continue
-        ratio = ba.ctr_ratio or 1.0
-        sal = ba.alg_view_share_pct * math.log(max(ratio, 1.0))
+        ratio = ba.ctr_ratio if ba.ctr_ratio > 0.0 else 1.0
+        sal = ba.alg_view_share_pct * abs(math.log(max(ratio, 1e-6)))
         ftype = "btv_vs_alg_matched" if ba.exposure_matched else "btv_vs_alg_unmatched"
         findings.append(
             Finding(

@@ -6,15 +6,15 @@ import re
 from typing import Optional
 
 from report_agent.render.claim_renderer import RenderedDraft, SUPPORTED_CLAIM_TYPES, render_slide_draft
-from report_agent.schemas import DeckSpec, MetricsBundle, QaIssue, QaResult, SiteConfig, StructuredSlideDraft
+from report_agent.schemas import DeckSpec, Fact, MetricsBundle, QaIssue, QaResult, SiteConfig, StructuredSlideDraft
 
 _UNIVERSAL_NUMBER_WHITELIST: tuple[str, ...] = (
-    r"\b\d{1,2}/\d{1,2}(?:/\d{4})?\b",
+    r"(?:\b(?:ngày|từ|đến|kỳ|tuần|thứ\s*[2-7]|chủ\s*nhật)\s+|[–\-]\s*)(?:0?[1-9]|[12]\d|3[01])/(?:0?[1-9]|1[0-2])(?:/\d{4})?\b",
+    r"\b(?:0?[1-9]|[12]\d|3[01])/(?:0?[1-9]|1[0-2])/\d{4}\b",
     r"\bHình\s*[1-5]\b",
     r"\b100%",
     r"\b2\s*tuần\b",
     r"\b14\s*ngày\b",
-    r"±\s*0[.,]5",
 )
 _PC_UNKNOWN_LAYOUT_RE = re.compile(
     r"(tầng\s*\d+|dải\s*\d*\s*banner|banner\s*QC|funnel\s*drop|giữa\s*thân\s*bài|dưới\s*bình\s*luận)",
@@ -22,6 +22,77 @@ _PC_UNKNOWN_LAYOUT_RE = re.compile(
 )
 _DOUBLE_SIGN_RE = re.compile(r"\b(tăng|giảm)\s+[+\-]\d", re.IGNORECASE)
 _SLIDE3_TIER_SECTIONS = {"tier_good", "tier_neutral", "tier_weak"}
+_SLIDE_REQUIRED_DEVICE: dict[str, str] = {
+    "pc_kpi_table": "pc",
+    "mob_kpi_table": "mob",
+}
+
+
+def _check_claim_fact_compatibility(claim_type: str, cited_facts: list[Fact]) -> Optional[str]:
+    """Verify claim_type matches the entity/metric of its cited facts."""
+    if not cited_facts or claim_type in {"static_note", "lever_action"}:
+        return None
+    if claim_type == "traffic_baseline":
+        bad = [f.fact_id for f in cited_facts if f.entity != "traffic"]
+        if bad:
+            return f"claim_type 'traffic_baseline' chỉ được trích fact entity='traffic', phát hiện {bad}."
+    elif claim_type == "detail_vs_baseline":
+        bad = [f.fact_id for f in cited_facts if f.entity not in {"detail", "traffic"}]
+        if bad or not any(f.entity == "detail" for f in cited_facts):
+            return "claim_type 'detail_vs_baseline' bắt buộc trích fact Detail (và tùy chọn Traffic nền)."
+    elif claim_type == "internal_share":
+        bad = [f.fact_id for f in cited_facts if f.entity != "chart3"]
+        if bad:
+            return f"claim_type 'internal_share' chỉ được trích fact entity='chart3', phát hiện {bad}."
+    elif claim_type == "tier_box_summary":
+        bad = [
+            f.fact_id
+            for f in cited_facts
+            if f.entity != "box" or f.metric not in {"ctr", "ctp"} or f.box_id == "cross_device_known"
+        ]
+        if bad:
+            return f"claim_type 'tier_box_summary' chỉ được trích fact CTR/CTP của box chính, phát hiện {bad}."
+    elif claim_type in {"mover_contrib", "mover_single_day_dominated"}:
+        bad = [
+            f.fact_id
+            for f in cited_facts
+            if f.entity != "box" or f.metric not in {"contrib_pp", "click_wow_pct", "leave_one_pair_out_wow_pct"}
+        ]
+        if bad:
+            return f"claim_type '{claim_type}' chỉ được trích fact biến động WoW/contrib của box, phát hiện {bad}."
+    elif claim_type in {"btv_vs_alg_matched", "btv_vs_alg_unmatched"}:
+        bad = [
+            f.fact_id
+            for f in cited_facts
+            if not (f.entity == "btv_vs_alg" or (f.entity == "box" and f.metric in {"ctr", "ctp"}))
+        ]
+        if bad or not any(f.entity == "btv_vs_alg" for f in cited_facts):
+            return f"claim_type '{claim_type}' bắt buộc trích fact btv_vs_alg (tùy chọn CTR/CTP box), phát hiện {bad}."
+    elif claim_type == "pc_funnel_drop":
+        bad = [
+            f.fact_id
+            for f in cited_facts
+            if not (f.entity == "funnel" or (f.entity == "box" and f.metric == "view_per_day"))
+        ]
+        if bad or not any(f.entity == "funnel" for f in cited_facts):
+            return f"claim_type 'pc_funnel_drop' bắt buộc trích fact entity='funnel', phát hiện {bad}."
+    elif claim_type == "waste_view":
+        bad = [
+            f.fact_id
+            for f in cited_facts
+            if f.entity != "box" or f.metric not in {"view_share", "click_share", "efficiency_ratio"}
+        ]
+        if bad:
+            return f"claim_type 'waste_view' chỉ được trích fact view_share/click_share/efficiency_ratio, phát hiện {bad}."
+    elif claim_type == "empty_group":
+        bad = [f.fact_id for f in cited_facts if f.entity != "movers" or f.metric != "empty_group"]
+        if bad:
+            return f"claim_type 'empty_group' chỉ được trích fact movers.*.empty, phát hiện {bad}."
+    elif claim_type == "outlier_note":
+        bad = [f.fact_id for f in cited_facts if f.entity != "outlier"]
+        if bad:
+            return f"claim_type 'outlier_note' chỉ được trích fact entity='outlier', phát hiện {bad}."
+    return None
 
 
 def _find_textbox_spec(deck_spec: DeckSpec, slide_id: str, section_key: str):
@@ -38,6 +109,7 @@ def validate_slide_draft(
     deck_spec: DeckSpec,
     *,
     rendered: Optional[RenderedDraft] = None,
+    allow_free_commentary: bool = False,
 ) -> QaResult:
     """Run all 5 measurable QA gates on a StructuredSlideDraft."""
     issues: list[QaIssue] = []
@@ -45,6 +117,10 @@ def validate_slide_draft(
     lever_map = {lr.lever_id: lr for lr in site_config.lever_rules}
     lever_ids = set(lever_map.keys())
     btv_alg_map = {r.device: r for r in bundle.btv_vs_alg}
+    fact_to_finding_types: dict[str, set[str]] = {}
+    for fn in bundle.findings:
+        for fid in fn.fact_ids:
+            fact_to_finding_types.setdefault(fid, set()).add(fn.finding_type)
 
     # ------------------------------------------------------------------
     # Gate 1: Fact Integrity & Eligibility
@@ -118,6 +194,19 @@ def validate_slide_draft(
                     )
                 )
 
+        if claim.claim_type != "static_note":
+            cited_valid = [facts_map[fid] for fid in claim.fact_ids if fid in facts_map]
+            compat_err = _check_claim_fact_compatibility(claim.claim_type, cited_valid)
+            if compat_err is not None:
+                issues.append(
+                    QaIssue(
+                        gate="fact_integrity",
+                        slide_id=draft.slide_id,
+                        message=compat_err,
+                        fact_ids=list(claim.fact_ids),
+                    )
+                )
+
     # ------------------------------------------------------------------
     # Gate 2: Scope & Device Guard
     # ------------------------------------------------------------------
@@ -140,6 +229,73 @@ def validate_slide_draft(
             and lever_obj.device_scope == "pc"
             and lever_obj.evidence_tag == "[GIẢ THUYẾT LAYOUT]"
         )
+
+        req_slide_dev = _SLIDE_REQUIRED_DEVICE.get(draft.slide_id)
+        if req_slide_dev is not None:
+            wrong_dev_fids = [f.fact_id for f in cited_facts if f.device != req_slide_dev]
+            if wrong_dev_fids:
+                issues.append(
+                    QaIssue(
+                        gate="scope_device_guard",
+                        slide_id=draft.slide_id,
+                        message=(
+                            f"Slide '{draft.slide_id}' chỉ được phép trích fact thiết bị '{req_slide_dev}', "
+                            f"phát hiện {wrong_dev_fids}."
+                        ),
+                        fact_ids=wrong_dev_fids,
+                    )
+                )
+
+        if lever_obj is not None and cited_facts:
+            fact_devices = {f.device for f in cited_facts if f.device in ("pc", "mob")}
+            if lever_obj.device_scope != "both" and (
+                not fact_devices or any(d != lever_obj.device_scope for d in fact_devices)
+            ):
+                issues.append(
+                    QaIssue(
+                        gate="scope_device_guard",
+                        slide_id=draft.slide_id,
+                        message=(
+                            f"lever_id '{lever_obj.lever_id}' có device_scope='{lever_obj.device_scope}' "
+                            f"không khớp thiết bị {sorted(fact_devices)} của fact_ids."
+                        ),
+                        fact_ids=list(claim.fact_ids),
+                    )
+                )
+
+            cited_finding_types: set[str] = set()
+            for f in cited_facts:
+                cited_finding_types.update(fact_to_finding_types.get(f.fact_id, set()))
+            cited_box_ids = {f.box_id for f in cited_facts if f.box_id}
+
+            if lever_obj.box_ids:
+                box_ok = bool(cited_box_ids) and cited_box_ids.issubset(set(lever_obj.box_ids))
+                if not box_ok:
+                    issues.append(
+                        QaIssue(
+                            gate="scope_device_guard",
+                            slide_id=draft.slide_id,
+                            message=(
+                                f"lever_id '{lever_obj.lever_id}' chỉ áp dụng cho box {lever_obj.box_ids}, "
+                                f"không khớp fact_ids ({sorted(cited_box_ids) or 'không có box_id'})."
+                            ),
+                            fact_ids=list(claim.fact_ids),
+                        )
+                    )
+            else:
+                finding_ok = bool(cited_finding_types & set(lever_obj.finding_types))
+                if not finding_ok:
+                    issues.append(
+                        QaIssue(
+                            gate="scope_device_guard",
+                            slide_id=draft.slide_id,
+                            message=(
+                                f"lever_id '{lever_obj.lever_id}' (finding_types={lever_obj.finding_types}) "
+                                f"không khớp finding của fact_ids ({sorted(cited_finding_types)})."
+                            ),
+                            fact_ids=list(claim.fact_ids),
+                        )
+                    )
 
         if is_slide3:
             bad_period = [f for f in cited_facts if f.period not in {"full", "wow"}]
@@ -280,11 +436,19 @@ def validate_slide_draft(
                     )
 
     # ------------------------------------------------------------------
-    # Gate 3: Zero Unanchored Numbers
+    # Gate 3: Zero Unanchored Numbers & Free Commentary Guard
     # ------------------------------------------------------------------
     if draft.free_commentary and draft.free_commentary.strip():
+        min_pp = float(site_config.thresholds.mover_min_abs_contrib_pp)
+        min_pp_variants = {f"{min_pp:g}", f"{min_pp:.1f}", f"{min_pp:.2f}"}
+        pp_alt = "|".join(
+            re.escape(v).replace(r"\.", r"[.,]")
+            for v in sorted(min_pp_variants, key=len, reverse=True)
+        )
+        dynamic_pp_whitelist = rf"±\s*(?:{pp_alt})"
+
         cleaned = draft.free_commentary.strip()
-        for pat in (*_UNIVERSAL_NUMBER_WHITELIST, *site_config.qa_whitelist_patterns):
+        for pat in (*_UNIVERSAL_NUMBER_WHITELIST, dynamic_pp_whitelist, *site_config.qa_whitelist_patterns):
             cleaned = re.sub(pat, " ", cleaned, flags=re.IGNORECASE)
         leaked_nums = re.findall(r"\d+(?:[.,]\d+)?%?", cleaned)
         if leaked_nums:
@@ -293,6 +457,17 @@ def validate_slide_draft(
                     gate="zero_unanchored_numbers",
                     slide_id=draft.slide_id,
                     message=f"free_commentary chứa chữ số KPI ngoài whitelist tĩnh: {leaked_nums}.",
+                )
+            )
+        if not allow_free_commentary:
+            issues.append(
+                QaIssue(
+                    gate="free_commentary_disabled",
+                    slide_id=draft.slide_id,
+                    message=(
+                        "free_commentary bị tắt mặc định để chặn số viết bằng chữ và suy diễn nhân quả tự do; "
+                        "bắt buộc đặt free_commentary=None."
+                    ),
                 )
             )
 

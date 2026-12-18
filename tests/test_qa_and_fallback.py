@@ -557,3 +557,290 @@ def test_audit_exporter_orchestrator_and_cli_no_llm_skip_slides(
         ["--site", "thanhnien", "--latest", "--skip-slides", "--out-dir", str(tmp_path / "err_out")]
     )
     assert err_code != 0
+
+
+# ---------------------------------------------------------------------------
+# 6. Audit Regression Tests (A2, A4, B2, B3, B5, B6, B7, B8)
+# ---------------------------------------------------------------------------
+
+
+def test_a2_qa_five_attack_scenarios_and_b7_b8(golden_bundle, site_cfg, deck_spec):
+    # Attack 1: Ratio string "70/30" must NOT sneak past date whitelist
+    d_ratio = StructuredSlideDraft(
+        slide_id="site_traffic_overview",
+        section_key="insights_body",
+        claims=[StructuredClaim(claim_type="traffic_baseline", fact_ids=["traffic.pc.pv.wow"])],
+        free_commentary="Phân bổ xấp xỉ 70/30 giữa hai nhóm.",
+    )
+    res_ratio = validate_slide_draft(d_ratio, golden_bundle, site_cfg, deck_spec)
+    assert res_ratio.passed is False
+    assert any(i.gate == "zero_unanchored_numbers" for i in res_ratio.issues)
+    assert any(i.gate == "free_commentary_disabled" for i in res_ratio.issues)
+
+    # Valid date with context is still whitelisted by Gate 3
+    d_date = StructuredSlideDraft(
+        slide_id="site_traffic_overview",
+        section_key="insights_body",
+        claims=[StructuredClaim(claim_type="traffic_baseline", fact_ids=["traffic.pc.pv.wow"])],
+        free_commentary="Đối chiếu từ 02/11 đến 15/11/2026 trên Hình 1.",
+    )
+    res_date = validate_slide_draft(d_date, golden_bundle, site_cfg, deck_spec, allow_free_commentary=True)
+    assert res_date.passed is True
+
+    # Attack 2: lever_action mismatch (wrong box & wrong device)
+    d_wrong_box = StructuredSlideDraft(
+        slide_id="executive_summary",
+        section_key="rec_priority_1",
+        claims=[
+            StructuredClaim(
+                claim_type="lever_action",
+                fact_ids=["box.pc.foryou1.ctr.full"],
+                lever_id="waste_view_boxcate",
+            )
+        ],
+    )
+    res_wb = validate_slide_draft(d_wrong_box, golden_bundle, site_cfg, deck_spec)
+    assert res_wb.passed is False
+    assert any(i.gate == "scope_device_guard" for i in res_wb.issues)
+
+    d_wrong_dev = StructuredSlideDraft(
+        slide_id="executive_summary",
+        section_key="rec_priority_1",
+        claims=[
+            StructuredClaim(
+                claim_type="lever_action",
+                fact_ids=["box.pc.foryou1.click.wow"],
+                lever_id="mobile_alg_decline",
+            )
+        ],
+    )
+    res_wd = validate_slide_draft(d_wrong_dev, golden_bundle, site_cfg, deck_spec)
+    assert res_wd.passed is False
+    assert any(i.gate == "scope_device_guard" for i in res_wd.issues)
+
+    # Attack 3: Cross-device slide guard (mob fact on pc_kpi_table; pc fact on mob_kpi_table)
+    d_pc_slide_mob_fact = StructuredSlideDraft(
+        slide_id="pc_kpi_table",
+        section_key="summary_box",
+        claims=[
+            StructuredClaim(
+                claim_type="mover_contrib",
+                fact_ids=[
+                    "box.mob.related_btv.contrib_pp.wow",
+                    "box.mob.related_btv.click.wow",
+                    "box.mob.related_btv.leave_one_pair_out.wow",
+                ],
+            )
+        ],
+    )
+    res_sm = validate_slide_draft(d_pc_slide_mob_fact, golden_bundle, site_cfg, deck_spec)
+    assert res_sm.passed is False
+    assert any(i.gate == "scope_device_guard" for i in res_sm.issues)
+
+    # Attack 4: claim_type mismatch with metric/entity (traffic_baseline citing box CTR)
+    d_mismatch = StructuredSlideDraft(
+        slide_id="site_traffic_overview",
+        section_key="insights_body",
+        claims=[StructuredClaim(claim_type="traffic_baseline", fact_ids=["box.pc.foryou1.ctr.full"])],
+    )
+    res_mm = validate_slide_draft(d_mismatch, golden_bundle, site_cfg, deck_spec)
+    assert res_mm.passed is False
+    assert any(i.gate == "fact_integrity" for i in res_mm.issues)
+
+    # Attack 5: free_commentary with number in words or fabricated causality rejected by default
+    for bad_fc in (
+        "Click giảm gần một nửa trong kỳ.",
+        "Suy giảm do lỗi sau bản release tối qua.",
+    ):
+        d_fc = StructuredSlideDraft(
+            slide_id="site_traffic_overview",
+            section_key="insights_body",
+            claims=[StructuredClaim(claim_type="traffic_baseline", fact_ids=["traffic.pc.pv.wow"])],
+            free_commentary=bad_fc,
+        )
+        res_fc = validate_slide_draft(d_fc, golden_bundle, site_cfg, deck_spec)
+        assert res_fc.passed is False
+        assert any(i.gate == "free_commentary_disabled" for i in res_fc.issues)
+
+    # B8: generalized ratio-on-share forbidden pattern catches arbitrary decimals (e.g., 2.45x), not only 1.85x
+    d_b8 = StructuredSlideDraft(
+        slide_id="internal_navigation_share",
+        section_key="insights_body",
+        claims=[StructuredClaim(claim_type="internal_share", fact_ids=["chart3.mob.detail_rec.click_share"])],
+        free_commentary="Tỷ trọng nhóm này cao gấp 2.45x.",
+    )
+    res_b8 = validate_slide_draft(d_b8, golden_bundle, site_cfg, deck_spec)
+    assert res_b8.passed is False
+    assert any(i.gate == "forbidden_claims" for i in res_b8.issues)
+
+    # B7: dynamic mover_min_abs_contrib_pp in empty_group fact and QA whitelist
+    cfg_08 = site_cfg.model_copy(deep=True)
+    cfg_08.thresholds.mover_min_abs_contrib_pp = 0.8
+    from report_agent.analytics.engine import generate_facts
+
+    facts_08 = generate_facts(
+        web_df=pd.DataFrame(columns=["Type", "Pageview", "date_dt"]),
+        traffic_summary=golden_bundle.traffic_summary,
+        baseline_state=golden_bundle.baseline_state,
+        detail_overview=golden_bundle.detail_overview,
+        internal_share=golden_bundle.internal_share,
+        alg_comparison=golden_bundle.alg_comparison,
+        kpi_rows=golden_bundle.kpi_rows,
+        robustness=golden_bundle.robustness,
+        outliers=golden_bundle.outliers,
+        btv_vs_alg=golden_bundle.btv_vs_alg,
+        funnel_retention=golden_bundle.funnel_retention,
+        movers=golden_bundle.movers,
+        growth_ratio=golden_bundle.growth_ratio,
+        site_config=cfg_08,
+    )
+    empty_pc = next(f for f in facts_08 if f.fact_id == "movers.pc.negative.empty")
+    assert "±0.8 điểm phần trăm" in empty_pc.formatted
+
+    d_b7 = StructuredSlideDraft(
+        slide_id="pc_kpi_table",
+        section_key="summary_box",
+        claims=[StructuredClaim(claim_type="empty_group", fact_ids=["movers.pc.negative.empty"])],
+        free_commentary="Không có box nào vượt ±0.8 điểm phần trăm.",
+    )
+    res_b7 = validate_slide_draft(d_b7, golden_bundle, cfg_08, deck_spec, allow_free_commentary=True)
+    assert not any(i.gate == "zero_unanchored_numbers" for i in res_b7.issues)
+
+
+def test_a4_and_b2_b3_claim_renderer_fixes(golden_bundle, site_cfg):
+    # A4: ALG beats BTV (ctr_ratio=0.80, ctp_ratio=0.80) -> "ALG có CTR gấp 1.25x" and never "gấp 0.80x"
+    b_alg = golden_bundle.model_copy(deep=True)
+    fmap = {f.fact_id: f for f in b_alg.facts}
+    for row in b_alg.btv_vs_alg:
+        if row.device == "pc":
+            row.ctr_ratio = 0.80
+            row.ctp_ratio = 0.80
+            row.btv_ctr_pct = 2.00
+            row.alg_ctr_pct = 2.50
+    fmap["btv_vs_alg.pc.ctr_ratio.full"].value = 0.80
+    fmap["btv_vs_alg.pc.ctr_ratio.full"].formatted = "0.80x"
+    fmap["btv_vs_alg.pc.ctp_ratio.full"].value = 0.80
+    fmap["btv_vs_alg.pc.ctp_ratio.full"].formatted = "0.80x"
+
+    draft_alg = StructuredSlideDraft(
+        slide_id="btv_vs_alg",
+        section_key="insights_body",
+        claims=[
+            StructuredClaim(
+                claim_type="btv_vs_alg_matched",
+                fact_ids=["btv_vs_alg.pc.ctr_ratio.full", "btv_vs_alg.pc.ctp_ratio.full", "btv_vs_alg.pc.uv_diff.full"],
+            )
+        ],
+    )
+    rendered_alg = render_slide_draft(draft_alg, b_alg, site_cfg)
+    txt_alg = rendered_alg.bullets[0]
+    assert "gấp 0.80x" not in txt_alg
+    assert "Tin liên quan ALG có CTR gấp 1.25x" in txt_alg
+    assert "CTP gấp 1.25x so với BTV" in txt_alg
+
+    # Mixed case: ALG wins CTR (0.80), BTV wins CTP (1.25)
+    fmap["btv_vs_alg.pc.ctp_ratio.full"].value = 1.25
+    fmap["btv_vs_alg.pc.ctp_ratio.full"].formatted = "1.25x"
+    rendered_mix = render_slide_draft(draft_alg, b_alg, site_cfg)
+    txt_mix = rendered_mix.bullets[0]
+    assert "gấp 0.80x" not in txt_mix
+    assert "ALG có CTR gấp 1.25x" in txt_mix
+    assert "BTV có CTP gấp 1.25x" in txt_mix
+
+    # B2: no nested ((...)), đ.p. included in detail_vs_baseline, Vietnamese non-monotone
+    d_tier = StructuredSlideDraft(
+        slide_id="executive_summary",
+        section_key="tier_neutral",
+        claims=[StructuredClaim(claim_type="tier_box_summary", fact_ids=["box.mob.related_btv.ctr.full", "box.mob.related_btv.ctp.full"])],
+    )
+    txt_tier = render_slide_draft(d_tier, golden_bundle, site_cfg).bullets[0]
+    assert "((" not in txt_tier and "))" not in txt_tier
+
+    d_det = StructuredSlideDraft(
+        slide_id="detail_overview",
+        section_key="insights_body",
+        claims=[
+            StructuredClaim(
+                claim_type="detail_vs_baseline",
+                fact_ids=["detail.pc.click.wow", "detail.pc.ctr.wow", "detail.pc.ctr.w1", "detail.pc.ctr.w2", "traffic.pc.pv.wow"],
+            )
+        ],
+    )
+    txt_det = render_slide_draft(d_det, golden_bundle, site_cfg).bullets[0]
+    assert "đ.p.)" in txt_det
+
+    b_nm = golden_bundle.model_copy(deep=True)
+    fn_f = next(f for f in b_nm.facts if f.fact_id.startswith("funnel.pc."))
+    fn_f.metadata["non_monotone"] = True
+    d_fn = StructuredSlideDraft(
+        slide_id="btv_vs_alg",
+        section_key="insights_body",
+        claims=[StructuredClaim(claim_type="pc_funnel_drop", fact_ids=[fn_f.fact_id])],
+    )
+    txt_fn = render_slide_draft(d_fn, b_nm, site_cfg).bullets[0]
+    assert "non-monotone" not in txt_fn
+    assert "ngược chiều giảm dần dự kiến" in txt_fn
+
+    # B3: outlier_note selects "giảm" when click_value < other_week_same_weekday_click
+    b_out = golden_bundle.model_copy(deep=True)
+    out_f = next(f for f in b_out.facts if f.fact_id == "outlier.mob.foryou1.20261112")
+    out_f.metadata["click_value"] = 500.0
+    out_f.metadata["other_week_same_weekday_click"] = 1200.0
+    d_out = StructuredSlideDraft(
+        slide_id="pc_mob_divergence",
+        section_key="insights_body",
+        claims=[StructuredClaim(claim_type="outlier_note", fact_ids=[out_f.fact_id])],
+    )
+    txt_out = render_slide_draft(d_out, b_out, site_cfg).bullets[0]
+    assert ": giảm " in txt_out
+
+
+def test_b5_b6_analyst_skips_tiers_excludes_duplicate_lever_and_filters_levers(
+    golden_bundle, site_cfg, deck_spec
+):
+    # B6: traffic & detail sections receive zero lever rules
+    for sid in ("site_traffic_overview", "detail_overview", "internal_navigation_share"):
+        _, prompt = slice_context_for_section(sid, "insights_body", golden_bundle, site_cfg, deck_spec)
+        assert "Lever rules:\n(không có)" in prompt
+
+    # B5: generate_deck skips tier_good/tier_neutral/tier_weak & excludes rec_priority_1's lever in rec_priority_2
+    assert ("executive_summary", "tier_good") not in LLM_TARGET_SECTIONS
+    assert ("executive_summary", "tier_neutral") not in LLM_TARGET_SECTIONS
+    assert ("executive_summary", "tier_weak") not in LLM_TARGET_SECTIONS
+
+    seen_targets: list[str] = []
+
+    class _FakeModels:
+        def generate_content(self, *, model, contents, config):
+            header = contents.splitlines()[0]
+            seen_targets.append(header)
+            if "section_key='rec_priority_1'" in header:
+                d = StructuredSlideDraft(
+                    slide_id="executive_summary",
+                    section_key="rec_priority_1",
+                    claims=[StructuredClaim(claim_type="lever_action", fact_ids=["btv_vs_alg.pc.ctr_ratio.full"], lever_id="btv_vs_alg_gap")],
+                )
+                return SimpleNamespace(text=d.model_dump_json())
+            if "section_key='rec_priority_2'" in header:
+                # rec_priority_2 prompt must exclude btv_vs_alg_gap
+                assert "btv_vs_alg_gap" not in contents.split("Lever rules:\n", 1)[1]
+                d = StructuredSlideDraft(
+                    slide_id="executive_summary",
+                    section_key="rec_priority_2",
+                    claims=[StructuredClaim(claim_type="lever_action", fact_ids=["box.pc.boxcate_1_13.efficiency_ratio.full"], lever_id="waste_view_boxcate")],
+                )
+                return SimpleNamespace(text=d.model_dump_json())
+            # Other sections: return minimal valid or force clean fallback
+            d = StructuredSlideDraft(slide_id="x", section_key="y", claims=[])
+            return SimpleNamespace(text=d.model_dump_json())
+
+    analyst = NarrativeAnalyst(
+        GeminiClient(api_key="dummy", load_env=False, sdk_client=SimpleNamespace(models=_FakeModels())),
+        max_retries=0,
+    )
+    res = analyst.generate_deck(golden_bundle, site_cfg, deck_spec, use_llm=True)
+    assert res.llm_sections_total == 9
+    assert not any("tier_good" in t or "tier_neutral" in t or "tier_weak" in t for t in seen_targets)
+    p1_lever = res.drafts[("executive_summary", "rec_priority_1")].claims[0].lever_id
+    p2_lever = res.drafts[("executive_summary", "rec_priority_2")].claims[0].lever_id
+    assert p1_lever != p2_lever

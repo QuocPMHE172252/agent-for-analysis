@@ -231,6 +231,7 @@ def build_fallback_section(
     *,
     period_notes: Optional[str] = None,
     manifest_summary: Optional[dict[str, Any]] = None,
+    excluded_lever_ids: Optional[set[str]] = None,
 ) -> StructuredSlideDraft:
     """Build a deterministic, QA-compliant StructuredSlideDraft for any (slide_id, section_key)."""
     notes_txt = period_notes.strip() if (period_notes and period_notes.strip()) else DEFAULT_EMPTY_PERIOD_NOTES
@@ -296,8 +297,11 @@ def build_fallback_section(
         elif section_key == "tier_weak":
             claims = _pick_tier_claims(bundle, tier_kind="weak", max_bullets=3)
         else:
-            lever_findings = _pick_lever_findings(bundle, site_config)
-            idx = 0 if section_key == "rec_priority_1" else 1
+            excl = excluded_lever_ids or set()
+            lever_findings = [
+                lf for lf in _pick_lever_findings(bundle, site_config) if lf.lever_id not in excl
+            ]
+            idx = 0 if (section_key == "rec_priority_1" or excl) else 1
             if idx < len(lever_findings):
                 lf = lever_findings[idx]
                 ok_fids = [
@@ -311,24 +315,6 @@ def build_fallback_section(
                         lever_id=lf.lever_id,
                     )
                 ]
-            elif site_config.lever_rules:
-                # Fallback to first available lever rule with a valid full fact
-                lr = site_config.lever_rules[idx % len(site_config.lever_rules)]
-                any_fid = next(
-                    (f.fact_id for f in bundle.facts if f.eligible and f.period in {"full", "wow"}),
-                    None,
-                )
-                if any_fid is not None:
-                    claims = [
-                        StructuredClaim(
-                            claim_type="lever_action",
-                            fact_ids=[any_fid],
-                            hedge_level="firm",
-                            lever_id=lr.lever_id,
-                        )
-                    ]
-                else:
-                    claims = [_static_claim("[DATA] Tiếp tục theo dõi biến động các box trọng điểm qua 2 tuần.")]
             else:
                 claims = [_static_claim("[DATA] Tiếp tục theo dõi biến động các box trọng điểm qua 2 tuần.")]
         return StructuredSlideDraft(slide_id=slide_id, section_key=section_key, claims=claims)
@@ -796,7 +782,7 @@ def build_fallback_section(
                 (
                     lr
                     for lr in site_config.lever_rules
-                    if ("retention_proxy" in lr.finding_types or "mover_single_day_dominated" in lr.finding_types)
+                    if ("mover_single_day_dominated" in lr.finding_types)
                     and (not lr.box_ids or ret_box.box_id in lr.box_ids)
                 ),
                 None,
