@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional, Sequence, TypeVar
 
@@ -44,6 +45,28 @@ _T = TypeVar("_T")
 _SITE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _RUN_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 _API_KEY_RE = re.compile(r"AIza[0-9A-Za-z\-_]{20,}")
+_STDOUT_REDIRECT_LOCK = threading.Lock()
+_KPI_SUMMARY_KEYS: tuple[str, ...] = (
+    "device",
+    "box_id",
+    "display_name",
+    "view_per_day",
+    "view_share_pct",
+    "click_per_day",
+    "click_wow_pct",
+    "ctr_pct",
+    "ctp_pct",
+    "ctp_wow_pct",
+    "exit_view_pct",
+    "click_depth",
+    "tier",
+    "verdict",
+    "sub_label",
+    "eligible_for_wow",
+    "robust",
+    "contrib_pp",
+    "days_present",
+)
 
 mcp = FastMCP("thanhnien-report-agent")
 
@@ -114,9 +137,10 @@ def _error_payload(
 
 
 def _run_with_stderr_stdout(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
-    """Protect MCP JSON-RPC stdout by redirecting any library print() calls to stderr."""
-    with contextlib.redirect_stdout(sys.stderr):
-        return fn(*args, **kwargs)
+    """Protect MCP JSON-RPC stdout by redirecting any library print() calls to stderr under a lock."""
+    with _STDOUT_REDIRECT_LOCK:
+        with contextlib.redirect_stdout(sys.stderr):
+            return fn(*args, **kwargs)
 
 
 async def _ctx_info(ctx: Optional[Context], message: str) -> None:
@@ -221,33 +245,37 @@ def _build_executive_highlights(result: PipelineResult) -> dict[str, Any]:
 @mcp.tool()
 def list_sites(out_dir: str = "out") -> dict[str, Any]:
     """Liệt kê các site đã cấu hình trong knowledge/sites/*.yaml và 5 lần chạy gần nhất."""
-    sites_dir = ROOT_DIR / "knowledge" / "sites"
-    sites: list[dict[str, Any]] = []
-    if sites_dir.exists():
-        for yaml_path in sorted(sites_dir.glob("*.yaml")):
-            if yaml_path.stem.startswith("_"):
-                continue
-            try:
-                cfg = load_site_config(yaml_path)
-            except Exception as exc:
-                logger.warning("Không thể đọc cấu hình site %s: %s", yaml_path.name, exc)
-                continue
-            sites.append(
-                {
-                    "site_id": cfg.metadata.site_id,
-                    "site_display_name": cfg.metadata.site_display_name,
-                    "layout_version": cfg.metadata.layout_version,
-                    "ui_pc_status": cfg.ui_layout.pc.status,
-                    "ui_mob_status": cfg.ui_layout.mob.status,
-                    "config_path": str(yaml_path),
-                }
-            )
-    out_base = _resolve_path(out_dir, "out")
-    return {
-        "status": "ok",
-        "sites": sites,
-        "recent_runs": _scan_runs(out_base)[:5],
-    }
+
+    def _impl() -> dict[str, Any]:
+        sites_dir = ROOT_DIR / "knowledge" / "sites"
+        sites: list[dict[str, Any]] = []
+        if sites_dir.exists():
+            for yaml_path in sorted(sites_dir.glob("*.yaml")):
+                if yaml_path.stem.startswith("_"):
+                    continue
+                try:
+                    cfg = load_site_config(yaml_path)
+                except Exception as exc:
+                    logger.warning("Không thể đọc cấu hình site %s: %s", yaml_path.name, exc)
+                    continue
+                sites.append(
+                    {
+                        "site_id": cfg.metadata.site_id,
+                        "site_display_name": cfg.metadata.site_display_name,
+                        "layout_version": cfg.metadata.layout_version,
+                        "ui_pc_status": cfg.ui_layout.pc.status,
+                        "ui_mob_status": cfg.ui_layout.mob.status,
+                        "config_path": str(yaml_path),
+                    }
+                )
+        out_base = _resolve_path(out_dir, "out")
+        return {
+            "status": "ok",
+            "sites": sites,
+            "recent_runs": _scan_runs(out_base)[:5],
+        }
+
+    return _run_with_stderr_stdout(_impl)
 
 
 @mcp.tool()
@@ -395,8 +423,8 @@ async def generate_report(
     date_to: Optional[str] = None,
     latest: Optional[bool] = None,
     output_format: Literal["both", "docx", "pptx"] = "both",
-    use_llm: bool = True,
-    verify_strict: bool = True,
+    use_llm: bool = False,
+    verify_strict: bool = False,
     charts_only: bool = False,
     skip_doc: bool = False,
     period_notes: Optional[str] = None,
@@ -411,6 +439,27 @@ async def generate_report(
         f"Bắt đầu chạy báo cáo cho site '{site_id}' (output_format={output_format}, use_llm={use_llm})...",
     )
     temp_notes_path: Optional[Path] = None
+    loop = asyncio.get_running_loop()
+
+    def _progress_cb(current: int, total: int, message: str) -> None:
+        if ctx is None:
+            return
+
+        async def _emit() -> None:
+            try:
+                await ctx.report_progress(float(current), float(total), message)
+            except TypeError:
+                try:
+                    await ctx.report_progress(float(current), float(total))
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+        try:
+            asyncio.run_coroutine_threadsafe(_emit(), loop)
+        except Exception:
+            pass
 
     def _execute() -> PipelineResult:
         nonlocal temp_notes_path
@@ -464,7 +513,7 @@ async def generate_report(
             llm_model=(model.strip() if (model is not None and model.strip()) else None),
             llm_delay_sec=llm_delay_sec,
         )
-        return run_pipeline(options)
+        return run_pipeline(options, progress_callback=_progress_cb)
 
     try:
         result = await asyncio.to_thread(_run_with_stderr_stdout, _execute)
@@ -505,8 +554,10 @@ async def generate_report(
     }
 
     narrative: dict[str, Any]
+    qa_warning_msg: Optional[str] = None
     if result.audit_result is not None:
         m = result.audit_result.manifest
+        qa_sum = dict(m.qa_summary)
         narrative = {
             "narrative_source": m.narrative_source,
             "model_id": m.model_id,
@@ -514,7 +565,14 @@ async def generate_report(
             "llm_sections_total": m.llm_sections_total,
             "fallback_sections": list(m.fallback_sections),
             "token_usage": dict(m.token_usage),
+            "qa_summary": qa_sum,
         }
+        if qa_sum.get("sections_failed", 0) > 0:
+            fail_names = [item.get("section", "?") for item in qa_sum.get("failed_sections", [])]
+            qa_warning_msg = (
+                f"Cảnh báo QA: {qa_sum['sections_failed']}/{qa_sum.get('sections_total', 0)} "
+                f"mục chưa đạt QA: {', '.join(fail_names)}"
+            )
     else:
         narrative = {
             "narrative_source": "charts_only",
@@ -523,6 +581,7 @@ async def generate_report(
             "llm_sections_total": 0,
             "fallback_sections": [],
             "token_usage": {},
+            "qa_summary": {},
         }
 
     warnings = [
@@ -535,7 +594,7 @@ async def generate_report(
         if issue.severity == "WARN"
     ]
 
-    return {
+    payload: dict[str, Any] = {
         "status": "ok",
         "run_id": result.run_dir.name,
         "site_id": result.site_config.metadata.site_id,
@@ -552,19 +611,26 @@ async def generate_report(
         "quality_warnings": warnings,
         "executive_highlights": _build_executive_highlights(result),
     }
+    if qa_warning_msg:
+        payload["qa_warning"] = qa_warning_msg
+    return payload
 
 
 @mcp.tool()
 def list_reports(out_dir: str = "out") -> dict[str, Any]:
     """Liệt kê tất cả các kỳ báo cáo đã chạy trong thư mục out/ (mới nhất lên đầu)."""
-    out_base = _resolve_path(out_dir, "out")
-    runs = _scan_runs(out_base)
-    return {
-        "status": "ok",
-        "out_dir": str(out_base),
-        "count": len(runs),
-        "reports": runs,
-    }
+
+    def _impl() -> dict[str, Any]:
+        out_base = _resolve_path(out_dir, "out")
+        runs = _scan_runs(out_base)
+        return {
+            "status": "ok",
+            "out_dir": str(out_base),
+            "count": len(runs),
+            "reports": runs,
+        }
+
+    return _run_with_stderr_stdout(_impl)
 
 
 @mcp.tool()
@@ -576,132 +642,140 @@ def query_report_facts(
     keyword: Optional[str] = None,
     include_findings: bool = True,
     include_kpi_rows: bool = True,
-    limit: int = 40,
+    limit: int = 15,
     out_dir: str = "out",
 ) -> dict[str, Any]:
     """Tra cứu trực tiếp facts.json, findings.json và bảng KPI từ một lần chạy để trả lời không ảo giác."""
-    try:
-        out_base = _resolve_path(out_dir, "out")
-        if run_id is not None and run_id.strip():
-            clean_run_id = _validate_run_id(run_id)
-            run_dir = out_base / clean_run_id
-        else:
-            runs = _scan_runs(out_base)
-            if not runs:
+
+    def _impl() -> dict[str, Any]:
+        try:
+            out_base = _resolve_path(out_dir, "out")
+            if run_id is not None and run_id.strip():
+                clean_run_id = _validate_run_id(run_id)
+                run_dir = out_base / clean_run_id
+            else:
+                runs = _scan_runs(out_base)
+                if not runs:
+                    raise FileNotFoundError(
+                        f"Chưa tìm thấy kỳ báo cáo nào trong '{out_base}'. Hãy chạy generate_report trước."
+                    )
+                clean_run_id = str(runs[0]["run_id"])
+                run_dir = Path(str(runs[0]["run_dir"]))
+
+            audit_dir = run_dir / "audit"
+            manifest_path = audit_dir / "run_manifest.json"
+            facts_path = audit_dir / "facts.json"
+            if not manifest_path.exists() or not facts_path.exists():
                 raise FileNotFoundError(
-                    f"Chưa tìm thấy kỳ báo cáo nào trong '{out_base}'. Hãy chạy generate_report trước."
+                    f"Không tìm thấy dữ liệu audit tại '{audit_dir}' cho run_id='{clean_run_id}'."
                 )
-            clean_run_id = str(runs[0]["run_id"])
-            run_dir = Path(str(runs[0]["run_dir"]))
 
-        audit_dir = run_dir / "audit"
-        manifest_path = audit_dir / "run_manifest.json"
-        facts_path = audit_dir / "facts.json"
-        if not manifest_path.exists() or not facts_path.exists():
-            raise FileNotFoundError(
-                f"Không tìm thấy dữ liệu audit tại '{audit_dir}' cho run_id='{clean_run_id}'."
-            )
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            facts_raw: list[dict[str, Any]] = json.loads(facts_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError) as exc:
+            return _error_payload(exc)
 
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        facts_raw: list[dict[str, Any]] = json.loads(facts_path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, ValueError) as exc:
-        return _error_payload(exc)
+        kw_lower = keyword.strip().lower() if (keyword is not None and keyword.strip()) else None
+        dev_filter = device.strip().lower() if (device is not None and device.strip()) else None
+        box_filter = box_id.strip().lower() if (box_id is not None and box_id.strip()) else None
+        ent_filter = entity.strip().lower() if (entity is not None and entity.strip()) else None
+        capped_limit = max(1, min(int(limit), 200))
 
-    kw_lower = keyword.strip().lower() if (keyword is not None and keyword.strip()) else None
-    dev_filter = device.strip().lower() if (device is not None and device.strip()) else None
-    box_filter = box_id.strip().lower() if (box_id is not None and box_id.strip()) else None
-    ent_filter = entity.strip().lower() if (entity is not None and entity.strip()) else None
-    capped_limit = max(1, min(int(limit), 200))
-
-    matching_facts: list[dict[str, Any]] = []
-    for fact in facts_raw:
-        if dev_filter and str(fact.get("device") or "").lower() != dev_filter:
-            continue
-        if box_filter and str(fact.get("box_id") or "").lower() != box_filter:
-            continue
-        if ent_filter and str(fact.get("entity") or "").lower() != ent_filter:
-            continue
-        if kw_lower:
-            haystack = " ".join(
-                [
-                    str(fact.get("fact_id") or ""),
-                    str(fact.get("metric") or ""),
-                    str(fact.get("box_id") or ""),
-                    str(fact.get("formatted") or ""),
-                    json.dumps(fact.get("metadata") or {}, ensure_ascii=False),
-                ]
-            ).lower()
-            if kw_lower not in haystack:
+        matching_facts: list[dict[str, Any]] = []
+        for fact in facts_raw:
+            if dev_filter and str(fact.get("device") or "").lower() != dev_filter:
                 continue
-        matching_facts.append(fact)
-
-    findings_out: list[dict[str, Any]] = []
-    findings_path = audit_dir / "findings.json"
-    if include_findings and findings_path.exists():
-        findings_raw: list[dict[str, Any]] = json.loads(findings_path.read_text(encoding="utf-8"))
-        for fn in findings_raw:
-            if dev_filter and str(fn.get("device") or "").lower() != dev_filter:
+            if box_filter and str(fact.get("box_id") or "").lower() != box_filter:
                 continue
-            if box_filter and str(fn.get("box_id") or "").lower() != box_filter:
+            if ent_filter and str(fact.get("entity") or "").lower() != ent_filter:
                 continue
             if kw_lower:
                 haystack = " ".join(
                     [
-                        str(fn.get("finding_id") or ""),
-                        str(fn.get("finding_type") or ""),
-                        str(fn.get("box_id") or ""),
-                        str(fn.get("lever_id") or ""),
-                        " ".join(fn.get("fact_ids") or []),
-                        json.dumps(fn.get("metadata") or {}, ensure_ascii=False),
+                        str(fact.get("fact_id") or ""),
+                        str(fact.get("metric") or ""),
+                        str(fact.get("box_id") or ""),
+                        str(fact.get("formatted") or ""),
+                        json.dumps(fact.get("metadata") or {}, ensure_ascii=False),
                     ]
                 ).lower()
                 if kw_lower not in haystack:
                     continue
-            findings_out.append(fn)
+            matching_facts.append(fact)
 
-    kpi_rows_out: list[dict[str, Any]] = []
-    bundle_path = audit_dir / "metrics_bundle.json"
-    if include_kpi_rows and bundle_path.exists():
-        bundle_raw: dict[str, Any] = json.loads(bundle_path.read_text(encoding="utf-8"))
-        for row in bundle_raw.get("kpi_rows") or []:
-            if dev_filter and str(row.get("device") or "").lower() != dev_filter:
-                continue
-            if box_filter and str(row.get("box_id") or "").lower() != box_filter:
-                continue
-            if kw_lower:
-                haystack = " ".join(
-                    [
-                        str(row.get("box_id") or ""),
-                        str(row.get("display_name") or ""),
-                        str(row.get("tier") or ""),
-                        str(row.get("verdict") or ""),
-                    ]
-                ).lower()
-                if kw_lower not in haystack:
+        findings_out: list[dict[str, Any]] = []
+        findings_path = audit_dir / "findings.json"
+        if include_findings and findings_path.exists():
+            findings_raw: list[dict[str, Any]] = json.loads(findings_path.read_text(encoding="utf-8"))
+            for fn in findings_raw:
+                if dev_filter and str(fn.get("device") or "").lower() != dev_filter:
                     continue
-            kpi_rows_out.append(row)
+                if box_filter and str(fn.get("box_id") or "").lower() != box_filter:
+                    continue
+                if kw_lower:
+                    haystack = " ".join(
+                        [
+                            str(fn.get("finding_id") or ""),
+                            str(fn.get("finding_type") or ""),
+                            str(fn.get("box_id") or ""),
+                            str(fn.get("lever_id") or ""),
+                            " ".join(fn.get("fact_ids") or []),
+                            json.dumps(fn.get("metadata") or {}, ensure_ascii=False),
+                        ]
+                    ).lower()
+                    if kw_lower not in haystack:
+                        continue
+                findings_out.append(fn)
 
-    quality_warnings: list[dict[str, Any]] = []
-    dq_path = audit_dir / "data_quality.json"
-    if dq_path.exists():
-        dq_raw: dict[str, Any] = json.loads(dq_path.read_text(encoding="utf-8"))
-        quality_warnings = [
-            issue
-            for issue in (dq_raw.get("issues") or [])
-            if issue.get("severity") == "WARN"
-        ]
+        kpi_rows_out: list[dict[str, Any]] = []
+        bundle_path = audit_dir / "metrics_bundle.json"
+        if include_kpi_rows and bundle_path.exists():
+            bundle_raw: dict[str, Any] = json.loads(bundle_path.read_text(encoding="utf-8"))
+            for row in bundle_raw.get("kpi_rows") or []:
+                if dev_filter and str(row.get("device") or "").lower() != dev_filter:
+                    continue
+                if box_filter and str(row.get("box_id") or "").lower() != box_filter:
+                    continue
+                if kw_lower:
+                    haystack = " ".join(
+                        [
+                            str(row.get("box_id") or ""),
+                            str(row.get("display_name") or ""),
+                            str(row.get("tier") or ""),
+                            str(row.get("verdict") or ""),
+                        ]
+                    ).lower()
+                    if kw_lower not in haystack:
+                        continue
+                kpi_rows_out.append({k: row.get(k) for k in _KPI_SUMMARY_KEYS})
 
-    return {
-        "status": "ok",
-        "run_id": clean_run_id,
-        "site_id": manifest.get("site_id"),
-        "period": manifest.get("period"),
-        "total_matching_facts": len(matching_facts),
-        "facts": matching_facts[:capped_limit],
-        "findings": findings_out[:capped_limit],
-        "kpi_rows": kpi_rows_out[:capped_limit],
-        "quality_warnings": quality_warnings,
-    }
+        quality_warnings: list[dict[str, Any]] = []
+        dq_path = audit_dir / "data_quality.json"
+        if dq_path.exists():
+            dq_raw: dict[str, Any] = json.loads(dq_path.read_text(encoding="utf-8"))
+            quality_warnings = [
+                {
+                    "gate": issue.get("gate"),
+                    "code": issue.get("code"),
+                    "message": issue.get("message"),
+                }
+                for issue in (dq_raw.get("issues") or [])
+                if issue.get("severity") == "WARN"
+            ]
+
+        return {
+            "status": "ok",
+            "run_id": clean_run_id,
+            "site_id": manifest.get("site_id"),
+            "period": manifest.get("period"),
+            "total_matching_facts": len(matching_facts),
+            "facts": matching_facts[:capped_limit],
+            "findings": findings_out[:capped_limit],
+            "kpi_rows": kpi_rows_out[:capped_limit],
+            "quality_warnings": quality_warnings,
+        }
+
+    return _run_with_stderr_stdout(_impl)
 
 
 @mcp.resource("report://sites")

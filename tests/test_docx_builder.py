@@ -64,13 +64,26 @@ def test_docx_builder_sections_landscape_kpi_colors_charts_and_manifest(tmp_path
 
     doc = Document(str(result.docx_path))
 
-    # 1. Font Segoe UI & Header/Footer with dynamic PAGE / NUMPAGES XML fields
+    # 1. Font Segoe UI, A4 geometry (Portrait 8.27x11.69, Landscape 11.69x8.27), Heading 1/2 styles & Header/Footer
     assert doc.styles["Normal"].font.name == "Segoe UI"
+    assert doc.styles["Heading 1"].font.name == "Segoe UI"
+    assert doc.styles["Heading 2"].font.name == "Segoe UI"
     assert len(doc.sections) == 3
     assert doc.sections[0].orientation == WD_ORIENT.PORTRAIT
+    assert abs(doc.sections[0].page_width.inches - 8.27) < 0.02
+    assert abs(doc.sections[0].page_height.inches - 11.69) < 0.02
     assert doc.sections[1].orientation == WD_ORIENT.LANDSCAPE
-    assert doc.sections[1].page_width > doc.sections[1].page_height
+    assert abs(doc.sections[1].page_width.inches - 11.69) < 0.02
+    assert abs(doc.sections[1].page_height.inches - 8.27) < 0.02
     assert doc.sections[2].orientation == WD_ORIENT.PORTRAIT
+    assert abs(doc.sections[2].page_width.inches - 8.27) < 0.02
+    assert abs(doc.sections[2].page_height.inches - 11.69) < 0.02
+
+    h1_texts = [p.text for p in doc.paragraphs if p.style.name == "Heading 1"]
+    h2_texts = [p.text for p in doc.paragraphs if p.style.name == "Heading 2"]
+    assert len(h1_texts) == 5
+    assert all(f"Mục {i} —" in h1_texts[i - 1] for i in range(1, 6))
+    assert len(h2_texts) >= 10
 
     hdr_text = doc.sections[0].header.paragraphs[0].text
     ftr_text = doc.sections[0].footer.paragraphs[0].text
@@ -172,3 +185,13 @@ def test_docx_builder_sections_landscape_kpi_colors_charts_and_manifest(tmp_path
     assert "Other_Site" in man_text
     assert str(manifest["audit_dir"]) in man_text
     assert str(result.charts_result.output_dir) in man_text
+
+    # 6. B1: UI Layout PC bullet uses Vietnamese display_name instead of raw box_id/role
+    ui_pc_paras = [p.text for p in doc.paragraphs if "Sơ đồ UI PC (verified" in p.text or "Tầng dưới PC:" in p.text]
+    assert ui_pc_paras
+    ui_pc_txt = "\n".join(ui_pc_paras)
+    assert "Tin liên quan (BTV)" in ui_pc_txt
+    assert "Tin liên quan (ALG)" in ui_pc_txt
+    assert "related_btv" not in ui_pc_txt
+    assert "related_alg" not in ui_pc_txt
+    assert "boxcate_1_13" not in ui_pc_txt

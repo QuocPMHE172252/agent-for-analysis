@@ -339,3 +339,73 @@ def test_stdio_subprocess_jsonrpc_smoke(tmp_path):
         extra_line = out_queue.get_nowait().strip()
         if extra_line:
             json.loads(extra_line)
+
+
+def test_mcp_defaults_compact_payload_and_progress_reporting(tmp_path, monkeypatch):
+    import inspect
+    from types import SimpleNamespace
+    from report_agent.llm.client import GeminiClient
+    from report_agent.schemas import StructuredClaim, StructuredSlideDraft
+
+    # A5: generate_report defaults must match CLI (use_llm=False, verify_strict=False)
+    sig_gen = inspect.signature(generate_report)
+    assert sig_gen.parameters["use_llm"].default is False
+    assert sig_gen.parameters["verify_strict"].default is False
+
+    # B11: query_report_facts defaults to limit=15 and strips *_legacy & warning details
+    sig_q = inspect.signature(query_report_facts)
+    assert sig_q.parameters["limit"].default == 15
+
+    # Run default generate_report (no args other than out_dir)
+    res_def = asyncio.run(generate_report(out_dir=str(tmp_path)))
+    assert res_def["status"] == "ok"
+    assert res_def["narrative"]["narrative_source"] == "fallback"
+    assert res_def["narrative"]["qa_summary"]["sections_failed"] == 0
+    assert res_def["narrative"]["qa_summary"]["sections_total"] > 0
+
+    q_def = query_report_facts(out_dir=str(tmp_path))
+    assert q_def["status"] == "ok"
+    assert len(q_def["facts"]) <= 15
+    assert q_def["kpi_rows"]
+    assert "exit_view_pct_legacy" not in q_def["kpi_rows"][0]
+    assert "click_depth_legacy" not in q_def["kpi_rows"][0]
+    for w in q_def["quality_warnings"]:
+        assert set(w.keys()) == {"gate", "code", "message"}
+
+    # A5: progress callback reports per-section progress when use_llm=True
+    progress_calls: list[tuple[float, float]] = []
+
+    class _FakeCtx:
+        async def info(self, msg: str) -> None:
+            pass
+
+        async def report_progress(self, progress: float, total: float | None = None, message: str | None = None) -> None:
+            progress_calls.append((progress, float(total or 0)))
+
+    class _FakeModels:
+        def generate_content(self, *, model, contents, config):
+            # Force fast parse/fallback or valid minimal draft
+            d = StructuredSlideDraft(slide_id="site_traffic_overview", section_key="insights_body", claims=[])
+            return SimpleNamespace(text=d.model_dump_json())
+
+    monkeypatch.setattr(
+        "report_agent.orchestrator.GeminiClient",
+        lambda **kw: GeminiClient(
+            api_key="dummy",
+            load_env=False,
+            sdk_client=SimpleNamespace(models=_FakeModels()),
+            **{k: v for k, v in kw.items() if k not in {"api_key", "load_env", "sdk_client"}},
+        ),
+    )
+    res_llm = asyncio.run(
+        generate_report(
+            out_dir=str(tmp_path / "llm_prog"),
+            use_llm=True,
+            skip_doc=True,
+            llm_delay_sec=0.0,
+            ctx=_FakeCtx(),  # type: ignore[arg-type]
+        )
+    )
+    assert res_llm["status"] == "ok"
+    assert len(progress_calls) == 9
+    assert progress_calls[-1] == (9.0, 9.0)

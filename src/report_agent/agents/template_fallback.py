@@ -481,7 +481,15 @@ def build_fallback_section(
             ]
         else:
             if pc_layout.status == "verified" and pc_layout.tiers:
-                pc_tiers = [f"Tầng {tr.tier} ({tr.zone}): {', '.join(tr.boxes)}" for tr in pc_layout.tiers]
+                box_label_map: dict[str, str] = {}
+                for b in site_config.registry.boxes:
+                    box_label_map[b.box_id] = b.display_name
+                    if b.role:
+                        box_label_map.setdefault(b.role, b.display_name)
+                pc_tiers = [
+                    f"Tầng {tr.tier} ({tr.zone}): {', '.join(box_label_map.get(bid, bid) for bid in tr.boxes)}"
+                    for tr in pc_layout.tiers
+                ]
                 split_idx = min(3, len(pc_tiers))
                 top_txt = "; ".join(pc_tiers[:split_idx])
                 rest_txt = "; ".join(pc_tiers[split_idx:])

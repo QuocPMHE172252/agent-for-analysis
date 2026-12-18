@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import date
 import os
 from pathlib import Path
+import sys
 from typing import Any, Callable, Literal, Optional, Sequence, Union
 
 from report_agent.agents.analyst import NarrativeAnalyst, NarrativeGenerationResult
@@ -15,7 +16,7 @@ from report_agent.data.base import LoadedDataset
 from report_agent.data.local_provider import LocalDataProvider, load_site_config, load_slide_spec
 from report_agent.llm.client import GeminiClient
 from report_agent.render.audit_exporter import AuditExportResult, export_audit_bundle
-from report_agent.render.claim_renderer import load_period_notes
+from report_agent.render.claim_renderer import DEFAULT_EMPTY_PERIOD_NOTES, load_period_notes
 from report_agent.render.docx_builder import build_docx_report
 from report_agent.render.slide_builder import build_presentation
 from report_agent.render.template_generator import ensure_template
@@ -112,6 +113,7 @@ def run_pipeline(
     llm_client: Optional[GeminiClient] = None,
     slide_builder_hook: Optional[Callable[..., Path]] = None,
     docx_builder_hook: Optional[Callable[..., Path]] = None,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
 ) -> PipelineResult:
     """Execute the complete reporting pipeline up to enabled output stages."""
     knowledge_dir = Path(options.knowledge_dir) if options.knowledge_dir else (ROOT_DIR / "knowledge")
@@ -122,12 +124,17 @@ def run_pipeline(
     site_config = load_site_config(site_yaml)
     deck_spec = load_slide_spec(slide_spec_yaml)
 
-    notes_path = (
-        Path(options.period_notes_path)
-        if options.period_notes_path is not None
-        else (ROOT_DIR / "context" / "period_notes.md")
-    )
-    period_notes = load_period_notes(notes_path)
+    if options.period_notes_path is not None:
+        period_notes = load_period_notes(Path(options.period_notes_path))
+    else:
+        default_notes_path = ROOT_DIR / "context" / "period_notes.md"
+        if default_notes_path.exists() and load_period_notes(default_notes_path) != DEFAULT_EMPTY_PERIOD_NOTES:
+            print(
+                "Cảnh báo: Bỏ qua file mặc định context/period_notes.md (đang có nội dung); "
+                "truyền --period-notes nếu muốn đưa ghi chú này vào báo cáo.",
+                file=sys.stderr,
+            )
+        period_notes = DEFAULT_EMPTY_PERIOD_NOTES
 
     if options.web_files or options.box_files:
         if not (options.web_files and options.box_files):
@@ -207,7 +214,23 @@ def run_pipeline(
         use_llm=(not options.no_llm),
         period_notes=period_notes,
         manifest_summary=manifest_summary,
+        progress_callback=progress_callback,
     )
+
+    failed_sections = [
+        {
+            "section": f"{sid}.{sec}",
+            "issues": [iss.model_dump(mode="python") for iss in qa_res.issues],
+        }
+        for (sid, sec), qa_res in sorted(narrative_result.qa_results.items())
+        if not qa_res.passed
+    ]
+    qa_summary = {
+        "sections_total": len(narrative_result.qa_results),
+        "sections_passed": len(narrative_result.qa_results) - len(failed_sections),
+        "sections_failed": len(failed_sections),
+        "failed_sections": failed_sections,
+    }
 
     audit_result = export_audit_bundle(
         dataset=dataset,
@@ -227,7 +250,13 @@ def run_pipeline(
         llm_sections_total=narrative_result.llm_sections_total,
         fallback_sections=narrative_result.fallback_sections,
         token_usage=narrative_result.token_usage,
+        qa_summary=qa_summary,
     )
+
+    if options.skip_slides or options.output_format == "pptx":
+        (run_dir / "report.docx").unlink(missing_ok=True)
+    if options.skip_slides or options.output_format == "docx":
+        (run_dir / "report.pptx").unlink(missing_ok=True)
 
     pptx_path: Optional[Path] = None
     docx_path: Optional[Path] = None

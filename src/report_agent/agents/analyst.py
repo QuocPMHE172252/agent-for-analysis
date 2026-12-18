@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from report_agent.agents.qa_validator import validate_slide_draft
 from report_agent.agents.template_fallback import build_fallback_deck, build_fallback_section
@@ -15,7 +15,9 @@ from report_agent.llm.client import (
     LlmCallTrace,
     LlmClientError,
     LlmModelNotFoundError,
+    LlmRateLimitError,
     LlmResponseParseError,
+    LlmTimeoutError,
 )
 from report_agent.render.claim_renderer import DEFAULT_EMPTY_PERIOD_NOTES, RenderedDraft, render_slide_draft
 from report_agent.schemas import (
@@ -476,11 +478,13 @@ class NarrativeAnalyst:
         max_retries: int = 2,
         request_delay_sec: float = 0.0,
         fail_fast_on_auth_error: bool = True,
+        circuit_breaker_threshold: int = 2,
     ) -> None:
         self.llm_client = llm_client
         self.max_retries = int(max_retries)
         self.request_delay_sec = max(0.0, float(request_delay_sec))
         self.fail_fast_on_auth_error = bool(fail_fast_on_auth_error)
+        self.circuit_breaker_threshold = max(0, int(circuit_breaker_threshold))
 
     def generate_section(
         self,
@@ -573,6 +577,19 @@ class NarrativeAnalyst:
                 last_parse_error = str(exc)
                 last_issues = []
                 continue
+            except (LlmRateLimitError, LlmTimeoutError) as exc:
+                trace_entry = {
+                    "slide_id": slide_id,
+                    "section_key": section_key,
+                    "attempt": attempt + 1,
+                    "qa_passed": False,
+                    "error": str(exc),
+                    "transient_limit_or_timeout": True,
+                }
+                if self.llm_client.traces:
+                    trace_entry["llm_trace"] = self.llm_client.traces[-1].model_dump()
+                section_traces.append(trace_entry)
+                break
             except LlmClientError as exc:
                 trace_entry = {
                     "slide_id": slide_id,
@@ -646,6 +663,7 @@ class NarrativeAnalyst:
         use_llm: bool = True,
         period_notes: Optional[str] = None,
         manifest_summary: Optional[dict[str, Any]] = None,
+        progress_callback: Optional[Callable[[int, int, str], None]] = None,
     ) -> NarrativeGenerationResult:
         """Generate drafts, rendered bullets, and QA results for all 14 slides."""
         drafts = build_fallback_deck(
@@ -666,37 +684,79 @@ class NarrativeAnalyst:
         if use_llm and self.llm_client is not None:
             llm_sections_total = len(LLM_TARGET_SECTIONS)
             used_rec_levers: set[str] = set()
+            consecutive_transient_errors = 0
+            circuit_open = False
             for idx, (slide_id, section_key) in enumerate(LLM_TARGET_SECTIONS):
                 excl = (
                     set(used_rec_levers)
                     if (slide_id == "executive_summary" and section_key == "rec_priority_2" and used_rec_levers)
                     else None
                 )
-                draft, rendered, qa_res, used_fb, sec_traces = self.generate_section(
-                    slide_id,
-                    section_key,
-                    bundle,
-                    site_config,
-                    deck_spec,
-                    period_notes=period_notes,
-                    manifest_summary=manifest_summary,
-                    excluded_lever_ids=excl,
-                )
-                if slide_id == "executive_summary" and section_key == "rec_priority_1":
-                    for cl in draft.claims:
-                        if cl.lever_id:
-                            used_rec_levers.add(cl.lever_id)
                 key = (slide_id, section_key)
-                drafts[key] = draft
-                rendered_drafts[key] = rendered
-                qa_results[key] = qa_res
-                all_traces.extend(sec_traces)
-                if used_fb:
+                if circuit_open:
+                    draft = build_fallback_section(
+                        slide_id,
+                        section_key,
+                        bundle,
+                        site_config,
+                        deck_spec,
+                        period_notes=period_notes,
+                        manifest_summary=manifest_summary,
+                        excluded_lever_ids=excl,
+                    )
+                    rendered = render_slide_draft(draft, bundle, site_config)
+                    qa_res = validate_slide_draft(draft, bundle, site_config, deck_spec, rendered=rendered)
+                    drafts[key] = draft
+                    rendered_drafts[key] = rendered
+                    qa_results[key] = qa_res
                     fallback_sections.append(f"{slide_id}.{section_key}")
+                    if slide_id == "executive_summary" and section_key == "rec_priority_1":
+                        for cl in draft.claims:
+                            if cl.lever_id:
+                                used_rec_levers.add(cl.lever_id)
                 else:
-                    llm_success_count += 1
-                if self.request_delay_sec > 0.0 and idx < llm_sections_total - 1:
-                    time.sleep(self.request_delay_sec)
+                    draft, rendered, qa_res, used_fb, sec_traces = self.generate_section(
+                        slide_id,
+                        section_key,
+                        bundle,
+                        site_config,
+                        deck_spec,
+                        period_notes=period_notes,
+                        manifest_summary=manifest_summary,
+                        excluded_lever_ids=excl,
+                    )
+                    if slide_id == "executive_summary" and section_key == "rec_priority_1":
+                        for cl in draft.claims:
+                            if cl.lever_id:
+                                used_rec_levers.add(cl.lever_id)
+                    drafts[key] = draft
+                    rendered_drafts[key] = rendered
+                    qa_results[key] = qa_res
+                    all_traces.extend(sec_traces)
+                    if used_fb:
+                        fallback_sections.append(f"{slide_id}.{section_key}")
+                        hit_transient = bool(sec_traces) and bool(sec_traces[-1].get("transient_limit_or_timeout"))
+                        if hit_transient:
+                            consecutive_transient_errors += 1
+                            if (
+                                self.circuit_breaker_threshold > 0
+                                and consecutive_transient_errors >= self.circuit_breaker_threshold
+                            ):
+                                circuit_open = True
+                        else:
+                            consecutive_transient_errors = 0
+                    else:
+                        llm_success_count += 1
+                        consecutive_transient_errors = 0
+                    if not circuit_open and self.request_delay_sec > 0.0 and idx < llm_sections_total - 1:
+                        time.sleep(self.request_delay_sec)
+
+                if progress_callback is not None:
+                    progress_callback(
+                        idx + 1,
+                        llm_sections_total,
+                        f"Xong mục {idx + 1}/{llm_sections_total}: {slide_id}.{section_key}",
+                    )
 
         # Render & QA every remaining (or fallback-only) section across all 14 slides
         for key, draft in drafts.items():

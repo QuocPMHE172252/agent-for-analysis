@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -124,9 +125,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         result = run_pipeline(options)
+    except DataQualityError as exc:
+        print(f"Lỗi: {exc}", file=sys.stderr)
+        for iss in exc.report.issues:
+            if iss.severity == "FAIL" and iss.details:
+                print(
+                    f"  Chi tiết [Gate #{iss.gate}:{iss.code}]: {json.dumps(iss.details, ensure_ascii=False)}",
+                    file=sys.stderr,
+                )
+        return 1
     except (
         PeriodValidationError,
-        DataQualityError,
         MissingApiKeyError,
         LlmClientError,
         FileNotFoundError,
@@ -180,6 +189,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
         print(f"Audit JSON ({len(result.audit_result.json_files)} files) & CSV ({len(result.audit_result.csv_files)} files): {result.audit_result.audit_dir}")
         print(f"  - run_manifest.json: {result.audit_result.json_files['run_manifest.json']}")
+        qa_sum = m.qa_summary or {}
+        if qa_sum.get("sections_failed", 0) > 0:
+            fail_names = [item.get("section", "?") for item in qa_sum.get("failed_sections", [])]
+            print(
+                f"Cảnh báo QA: {qa_sum['sections_failed']}/{qa_sum.get('sections_total', 0)} mục chưa đạt QA: "
+                f"{', '.join(fail_names)}",
+                file=sys.stderr,
+            )
 
     if result.docx_path is not None:
         print(f"Đã xuất báo cáo Word (.docx) tại: {result.docx_path}")

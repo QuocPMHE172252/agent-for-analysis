@@ -988,3 +988,4 @@ class RunManifest(BaseModel):
     llm_sections_total: int = 0
     fallback_sections: list[str] = Field(default_factory=list)
     token_usage: dict[str, int] = Field(default_factory=dict)
+    qa_summary: dict[str, Any] = Field(default_factory=dict)

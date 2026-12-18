@@ -407,3 +407,57 @@ def test_e2e_cli_format_flags_docx_and_pptx_only(tmp_path):
     assert not (dir_skip / "report.pptx").exists()
     assert (dir_skip / "charts" / "fig1_traffic.png").exists()
     assert (dir_skip / "audit" / "run_manifest.json").exists()
+
+
+def test_a6_stale_file_cleanup_qa_manifest_and_b10_cli_details(tmp_path, capsys):
+    from report_agent.mcp_server import list_reports
+
+    out_stale = tmp_path / "out_stale"
+    # 1. Run --format both -> both report.docx and report.pptx exist
+    c_both = cli.main(
+        ["--site", "thanhnien", "--latest", "--no-llm", "--format", "both", "--out-dir", str(out_stale)]
+    )
+    assert c_both == 0
+    run_dir = out_stale / "thanhnien_20261102_20261115"
+    assert (run_dir / "report.docx").exists()
+    assert (run_dir / "report.pptx").exists()
+
+    # Check qa_summary recorded in run_manifest.json
+    manifest = json.loads((run_dir / "audit" / "run_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["qa_summary"]["sections_total"] > 0
+    assert manifest["qa_summary"]["sections_failed"] == 0
+
+    # 2. Re-run --format docx on same out_dir -> stale report.pptx must be removed
+    c_docx = cli.main(
+        ["--site", "thanhnien", "--latest", "--no-llm", "--format", "docx", "--out-dir", str(out_stale)]
+    )
+    assert c_docx == 0
+    assert (run_dir / "report.docx").exists()
+    assert not (run_dir / "report.pptx").exists()
+    rep = list_reports(out_dir=str(out_stale))
+    assert rep["reports"][0]["has_docx"] is True
+    assert rep["reports"][0]["has_pptx"] is False
+
+    # 3. Re-run --format pptx -> stale report.docx must be removed
+    c_pptx = cli.main(
+        ["--site", "thanhnien", "--latest", "--no-llm", "--format", "pptx", "--out-dir", str(out_stale)]
+    )
+    assert c_pptx == 0
+    assert (run_dir / "report.pptx").exists()
+    assert not (run_dir / "report.docx").exists()
+
+    # 4. B10: CLI prints DataQualityError details JSON to stderr
+    raw_web = pd.read_excel(GOLDEN_WEB, engine="openpyxl")
+    raw_box = pd.read_excel(GOLDEN_BOX, engine="openpyxl")
+    raw_web.loc[0, "Pageview"] = -100
+    bad_dir = tmp_path / "bad_data"
+    bad_dir.mkdir()
+    raw_web.to_excel(bad_dir / "website_bad.xlsx", index=False, sheet_name="Query result")
+    raw_box.to_excel(bad_dir / "box_bad.xlsx", index=False, sheet_name="Query result")
+    capsys.readouterr()
+    c_err = cli.main(
+        ["--site", "thanhnien", "--data-dir", str(bad_dir), "--latest", "--no-llm", "--out-dir", str(tmp_path / "bad_out")]
+    )
+    err_txt = capsys.readouterr().err
+    assert c_err != 0
+    assert "Chi tiết [Gate #4:NEGATIVE_WEB_VALUE]" in err_txt

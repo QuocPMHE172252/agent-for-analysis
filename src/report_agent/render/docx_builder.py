@@ -165,18 +165,18 @@ def _configure_section_header_footer(
 
 def _apply_portrait_geometry(section) -> None:
     section.orientation = WD_ORIENT.PORTRAIT
-    section.page_width = Inches(8.5)
-    section.page_height = Inches(11.0)
-    section.left_margin = Inches(0.85)
-    section.right_margin = Inches(0.85)
+    section.page_width = Inches(8.27)
+    section.page_height = Inches(11.69)
+    section.left_margin = Inches(0.75)
+    section.right_margin = Inches(0.75)
     section.top_margin = Inches(0.75)
     section.bottom_margin = Inches(0.75)
 
 
 def _apply_landscape_geometry(section) -> None:
     section.orientation = WD_ORIENT.LANDSCAPE
-    section.page_width = Inches(11.0)
-    section.page_height = Inches(8.5)
+    section.page_width = Inches(11.69)
+    section.page_height = Inches(8.27)
     section.left_margin = Inches(0.50)
     section.right_margin = Inches(0.50)
     section.top_margin = Inches(0.55)
@@ -206,7 +206,8 @@ def _add_section_heading(
     level: int = 1,
 ) -> None:
     pal = deck_spec.palette
-    p = doc.add_paragraph()
+    style_name = "Heading 1" if level == 1 else "Heading 2"
+    p = doc.add_paragraph(style=style_name)
     p.paragraph_format.keep_with_next = True
     if level == 1:
         p.paragraph_format.space_before = Pt(12)
@@ -494,10 +495,10 @@ def _render_kpi_table_docx(
     rows = [r for r in bundle.kpi_rows if r.device == device and r.show_in_kpi_table]
     formatted_rows = [_format_kpi_row_texts(r) for r in rows]
 
-    # Scale slide_spec column widths proportionally to fit 10.0" landscape content area
+    # Scale slide_spec column widths proportionally to fit 10.65" A4 landscape content area (11.69" - 1.0" margins)
     raw_widths = [c.width_in for c in table_spec.columns]
     raw_sum = sum(raw_widths) or 1.0
-    landscape_widths = [w * (10.0 / raw_sum) for w in raw_widths]
+    landscape_widths = [w * (10.65 / raw_sum) for w in raw_widths]
 
     table = doc.add_table(rows=len(rows) + 1, cols=len(table_spec.columns))
     col_dxas = _configure_fixed_table_widths(table, landscape_widths)
@@ -605,12 +606,20 @@ def build_docx_report(
 
     doc = Document()
 
-    # Configure Normal style font cleanly to Segoe UI
+    # Configure Normal, Heading 1, and Heading 2 styles cleanly to Segoe UI & brand palette
     normal_style = doc.styles["Normal"]
     normal_style.font.name = font_family
     normal_style.font.size = Pt(10.0)
     normal_style.font.color.rgb = _docx_rgb(pal.text_dark)
     _set_element_rfonts(normal_style.element.get_or_add_rPr(), font_family)
+
+    for h_name, h_pt in (("Heading 1", 14.0), ("Heading 2", 11.5)):
+        h_style = doc.styles[h_name]
+        h_style.font.name = font_family
+        h_style.font.size = Pt(h_pt)
+        h_style.font.bold = True
+        h_style.font.color.rgb = _docx_rgb(pal.header_navy)
+        _set_element_rfonts(h_style.element.get_or_add_rPr(), font_family)
 
     # ------------------------------------------------------------------
     # Section 0 (Portrait): Cover + Scope + Mục 1 + Mục 2
@@ -812,7 +821,7 @@ def build_docx_report(
     )
 
     m_table = doc.add_table(rows=len(manifest_rows) + 1, cols=2)
-    m_dxas = _configure_fixed_table_widths(m_table, [2.1, 4.7])
+    m_dxas = _configure_fixed_table_widths(m_table, [2.1, 4.65])
     m_hdr = m_table.rows[0]
     _set_row_xml_props(m_hdr, cant_split=True, is_header=True)
     for c_idx, col_spec in enumerate(manifest_spec.tables[0].columns):

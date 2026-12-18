@@ -161,6 +161,7 @@ def export_audit_bundle(
     llm_sections_total: int = 0,
     fallback_sections: Optional[list[str]] = None,
     token_usage: Optional[dict[str, int]] = None,
+    qa_summary: Optional[dict[str, Any]] = None,
 ) -> AuditExportResult:
     """Write all strict JSON audit artifacts, 7 CSV tables, and run_manifest.json."""
     out_audit = Path(audit_dir)
@@ -195,6 +196,7 @@ def export_audit_bundle(
         llm_sections_total=llm_sections_total,
         fallback_sections=list(fallback_sections or []),
         token_usage=dict(token_usage or {}),
+        qa_summary=dict(qa_summary or {}),
     )
 
     json_files: dict[str, Path] = {

@@ -247,11 +247,17 @@ def test_analyst_parse_error_retries_and_pacing(golden_bundle, site_cfg, deck_sp
 
 def test_partial_fallback_manifest_tokens_and_cli_check_api(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("cli.load_dotenv", lambda **kw: False)
-    # Partial LLM run: only 1/12 sections succeeds, rest fail with 429; manifest & CLI report honestly
-    good_s5 = StructuredSlideDraft(
-        slide_id="site_traffic_overview",
-        section_key="insights_body",
-        claims=[StructuredClaim(claim_type="traffic_baseline", fact_ids=["traffic.pc.pv.wow"])],
+    # Partial LLM run: section #1 succeeds, sections #2-#3 hit 429 -> circuit breaker stops LLM calls early; manifest & CLI report honestly
+    good_p1 = StructuredSlideDraft(
+        slide_id="executive_summary",
+        section_key="rec_priority_1",
+        claims=[
+            StructuredClaim(
+                claim_type="lever_action",
+                fact_ids=["btv_vs_alg.pc.ctr_ratio.full"],
+                lever_id="btv_vs_alg_gap",
+            )
+        ],
     )
 
     class _FakePartialModels:
@@ -259,9 +265,9 @@ def test_partial_fallback_manifest_tokens_and_cli_check_api(tmp_path, monkeypatc
             return SimpleNamespace(name=f"models/{model}", display_name="Gemini 2.5 Flash Test")
 
         def generate_content(self, *, model, contents, config):
-            if "slide_id='site_traffic_overview'" in contents:
+            if "section_key='rec_priority_1'" in contents:
                 return SimpleNamespace(
-                    text=good_s5.model_dump_json(),
+                    text=good_p1.model_dump_json(),
                     usage_metadata=SimpleNamespace(
                         prompt_token_count=300,
                         candidates_token_count=60,
@@ -386,3 +392,45 @@ def test_slice_context_prompt_guards_bullet_budget_and_lever_action(golden_bundl
     assert "len(claims) + (1 nếu free_commentary khác null)" in prompt_div
     claim_line = next(line for line in prompt_div.splitlines() if line.startswith("claim_type phù hợp:"))
     assert "lever_action" not in claim_line
+
+
+def test_analyst_circuit_breaker_stops_after_2_consecutive_rate_limits_or_timeouts(
+    golden_bundle, site_cfg, deck_spec, monkeypatch
+):
+    for exc_factory in (
+        lambda: genai_errors.APIError(429, {"error": {"message": "rate limit"}}),
+        lambda: TimeoutError("timed out"),
+    ):
+        calls = 0
+        sleeps: list[float] = []
+        progress_events: list[tuple[int, int]] = []
+        monkeypatch.setattr("report_agent.agents.analyst.time.sleep", lambda s: sleeps.append(s))
+
+        class _FakeTransientModels:
+            def generate_content(self, *, model, contents, config):
+                nonlocal calls
+                calls += 1
+                raise exc_factory()
+
+        analyst = NarrativeAnalyst(
+            GeminiClient(api_key="k", load_env=False, sdk_client=SimpleNamespace(models=_FakeTransientModels())),
+            max_retries=1,
+            request_delay_sec=5.0,
+            circuit_breaker_threshold=2,
+        )
+        res = analyst.generate_deck(
+            golden_bundle,
+            site_cfg,
+            deck_spec,
+            use_llm=True,
+            progress_callback=lambda cur, tot, _msg: progress_events.append((cur, tot)),
+        )
+        # Stops after 2 consecutive sections fail with rate limit / timeout (instead of calling all 9)
+        assert calls == 2
+        # Sleeps only between section 1 -> 2, never for skipped sections
+        assert len(sleeps) == 1
+        assert res.llm_sections_total == len(LLM_TARGET_SECTIONS)
+        assert res.llm_sections_succeeded == 0
+        assert len(res.fallback_sections) == len(LLM_TARGET_SECTIONS)
+        assert len(progress_events) == len(LLM_TARGET_SECTIONS)
+        assert all(qa.passed for qa in res.qa_results.values())
