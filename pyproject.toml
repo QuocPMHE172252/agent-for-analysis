@@ -1,7 +1,7 @@
 [project]
 name = "report-agent"
 version = "0.1.0"
-description = "End-to-End Analytics Report Agent for Bao Thanh Nien Detail Page"
+description = "Config-driven Multi-Site Analytics Report Agent (Word, PowerPoint, Charts & MCP Server)"
 requires-python = ">=3.11,<3.12"
 dependencies = [
     "pandas>=2.2,<3.0",
