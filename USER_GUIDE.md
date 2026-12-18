@@ -1,7 +1,8 @@
 # Hướng dẫn Sử dụng & Bộ Mẫu Prompt qua AI Agent (MCP Server)
 
 > **Dành cho:** Người dùng cuối (Analyst, Biên tập, Designer Canva, Quản lý) muốn chạy báo cáo **không cần mở PowerShell** và kỹ sư tích hợp dự án vào các AI Agent (**Antigravity, Claude Desktop, Cursor, VS Code, Gemini CLI, Claude Code, n8n, Open WebUI**).  
-> **Nguyên tắc an toàn số liệu:** AI Agent **chỉ gọi tool**; 100% phép tính KPI, phân loại tier, vẽ 5 biểu đồ PNG (200 DPI) và xuất `report.docx` / `report.pptx` vẫn chạy bằng lõi Python đã kiểm định (`Zero LLM Math`).
+> **Nguyên tắc an toàn số liệu:** AI Agent **chỉ gọi tool**; 100% phép tính KPI, phân loại tier, vẽ 5 biểu đồ PNG (200 DPI) và xuất `report.docx` / `report.pptx` vẫn chạy bằng lõi Python đã kiểm định (`Zero LLM Math`).  
+> **Hệ thống đa đầu báo:** Hỗ trợ nhiều site qua cấu hình `knowledge/sites/<site_id>.yaml` (mặc định cấu hình sẵn `thanhnien`; giữ tên MCP server `"thanhnien-report-agent"` để ổn định cấu hình kết nối). Cần tra 20 cờ CLI, cấu trúc `audit/` hoặc kiến trúc kỹ thuật? Xem [`README.md`](README.md).
 
 ---
 
@@ -59,7 +60,9 @@ Hầu hết các AI Agent chạy trên máy Windows đều dùng chung khối c�
 | **Windsurf** | `%USERPROFILE%\.codeium\windsurf\mcp_config.json` | Dán trực tiếp khối `"mcpServers"`. |
 | **Gemini CLI** | `%USERPROFILE%\.gemini\settings.json` | Thêm khóa `"mcpServers"` vào JSON cài đặt. |
 | **VS Code (Copilot Agent Mode)** | `.vscode\mcp.json` | **Lưu ý:** đổi khóa gốc `"mcpServers"` thành `"servers"`. |
-| **Claude Code** | Chạy 1 lệnh trong terminal:<br>`claude mcp add thanhnien-report-agent -- C:\agent-for-analysis-local\.venv\Scripts\python.exe -m report_agent.mcp_server` | Không cần sửa file JSON bằng tay. |
+| **Claude Code** | Chạy 1 lệnh trong terminal:<br>`claude mcp add -e PYTHONPATH=C:\agent-for-analysis-local\src thanhnien-report-agent -- C:\agent-for-analysis-local\.venv\Scripts\python.exe -m report_agent.mcp_server` | Không cần sửa file JSON bằng tay. |
+
+*(Lưu ý: Sau khi chạy `uv sync`, bạn cũng có thể dùng trực tiếp `.venv\Scripts\report-agent-mcp.exe` thay cho `python.exe -m report_agent.mcp_server`.)*
 
 **Sau khi lưu cấu hình:** Khởi động lại Agent (hoặc mở **cuộc trò chuyện mới**) và kiểm tra đã hiện đủ **7 tools**: `list_sites`, `check_api_health`, `inspect_raw_boxes`, `inspect_data_coverage`, `generate_report`, `list_reports`, `query_report_facts`.
 
@@ -98,7 +101,7 @@ Hầu hết các AI Agent chạy trên máy Windows đều dùng chung khối c�
 | **Tool 5** | `generate_report` | Chạy trọn pipeline cho bất kỳ `site_id` nào: 8 Data Quality Gates → Analytics → 5 PNG → `.docx`/`.pptx` → `audit/`. |
 | **Tool 6** | `list_reports` | Liệt kê tất cả các kỳ đã xuất trong `out/` kèm `narrative_source`, token và đường dẫn file. |
 | **Tool 7** | `query_report_facts` | Lọc trực tiếp `facts.json`, `findings.json`, bảng KPI để trả lời câu hỏi đào sâu **0% bịa số**. |
-| **Resources** | `report://sites`, `report://runs/{run_id}/manifest` | Đọc nhanh cấu hình các site hoặc `run_manifest.json` của một kỳ chạy cụ thể. |
+| **Resources** | `report://sites`, `report://runs/{run_id}/manifest` | Đọc nhanh cấu hình các site hoặc `run_manifest.json` của một kỳ chạy cụ thể (mặc định đọc trong thư mục `out/`). |
 | **Prompt** | `weekly_report_workflow` | Workflow mẫu 3 bước cho `site_id` bất kỳ: kiểm tra ngày → chạy báo cáo → tóm tắt & trả link file. |
 
 ### Mã `box_id` & `entity` mẫu (áp dụng cho site `thanhnien` — mỗi đầu báo có `box_id` riêng trong `knowledge/sites/<site_id>.yaml`)
@@ -115,7 +118,8 @@ Hầu hết các AI Agent chạy trên máy Windows đều dùng chung khối c�
 | `dongsukien` | Dòng sự kiện (dongsukien) |
 | `boxcate_1_13` | Cụm 13 box chuyên mục (boxcate1–13) |
 
-*Các giá trị `entity` hữu ích khi lọc facts:* `site`, `detail`, `chart3`, `box`, `btv_vs_alg`, `funnel`, `outlier`, `movers`.
+*9 giá trị `entity` hợp lệ khi lọc `facts`:* `traffic` (traffic nền toàn site), `detail`, `chart3`, `alg_group` (nhóm ALG vs phi thuật toán), `box`, `btv_vs_alg`, `funnel`, `outlier`, `movers`.  
+*Lưu ý hành vi tool `query_report_facts`:* tham số `entity` nhận **1 chuỗi đơn** mỗi lần gọi và chỉ lọc mảng `facts` (không lọc `findings` hay `kpi_rows`; đặt `include_kpi_rows=false` nếu chỉ muốn tra facts gọn nhẹ).
 
 ---
 
@@ -132,12 +136,13 @@ Hầu hết các AI Agent chạy trên máy Windows đều dùng chung khối c�
 
 ### Kịch bản 2 — Kiểm tra dữ liệu Excel mới trước khi xuất báo cáo
 **2A. Khi để 2 file Excel trong 1 thư mục (VD: `data/ky_moi` hoặc `data/golden`):**
+*(Lưu ý quy tắc nhận diện tự động: tên file Website bắt buộc chứa từ khóa `website` và tên file Box Rec chứa `box_rec` hoặc `box`, không phân biệt hoa/thường; nếu đặt tên khác, dùng cách 2B truyền thẳng `web_files` + `box_files`.)*
 > *"Dùng tool `inspect_data_coverage` kiểm tra thư mục `data/golden` cho site `thanhnien` xem dữ liệu có những ngày nào và đã đủ 14 ngày Thứ 2–Chủ nhật mới nhất chưa."*
 
 **2B. Khi chỉ định thẳng đường dẫn 2 file Excel riêng lẻ:**
 > *"Kiểm tra vùng phủ ngày của 2 file sau bằng `inspect_data_coverage`:*
-> *- File Website: `C:\Users\admin\Downloads\website_overview.xlsx`*
-> *- File Box Rec: `C:\Users\admin\Downloads\box_rec_overview.xlsx`"*
+> *- File Website: `C:\Users\<tên_user>\Downloads\website_overview.xlsx`*
+> *- File Box Rec: `C:\Users\<tên_user>\Downloads\box_rec_overview.xlsx`"*
 
 * **Kết quả nhận được:** Ngày min/max của từng bảng, số ngày chung và kỳ 14 ngày T2–CN đề xuất (hoặc thông báo rõ nếu thiếu ngày Chủ nhật).
 
@@ -156,9 +161,9 @@ Hầu hết các AI Agent chạy trên máy Windows đều dùng chung khối c�
 
 ### Kịch bản 4 — Chạy nhanh ~3 giây không tốn Gemini API (để duyệt số liệu & bảng)
 **Prompt mẫu:**
-> *"Chạy nhanh báo cáo Thanh Niên kỳ mới nhất trong `data/golden` ở chế độ offline (`use_llm=false`), chỉ xuất file Word (`output_format="docx"`), lưu vào thư mục riêng `out_preview`. Sau khi xong, gửi đường dẫn `report.docx` và tóm tắt các chỉ số chính."*
+> *"Chạy nhanh báo cáo Thanh Niên kỳ mới nhất trong `data/golden` ở chế độ offline (`use_llm=false`), chỉ xuất file Word (`output_format="docx"`), lưu vào thư mục riêng `out/preview`. Sau khi xong, gửi đường dẫn `report.docx` và tóm tắt các chỉ số chính."*
 
-* **Lợi ích:** Trả kết quả sau ~3 giây, không tốn quota API, không ghi đè báo cáo chính thức trong `out/`.
+* **Lợi ích:** Trả kết quả sau ~3 giây, không tốn quota API, không ghi đè báo cáo chính thức trực tiếp trong `out/` và vẫn nằm trong vùng ignore của `.gitignore`. *(Lưu ý: Nếu dùng `out_dir` khác `"out"`, các câu hỏi `list_reports` / `query_report_facts` sau đó cần truyền kèm đúng `out_dir` này.)*
 
 ---
 
@@ -167,7 +172,7 @@ Hầu hết các AI Agent chạy trên máy Windows đều dùng chung khối c�
 > *"Chạy báo cáo Thanh Niên kỳ mới nhất trong `data/golden` bằng Gemini API (`use_llm=true`), chỉ xuất Word (`output_format="docx"`), bật `verify_strict=true`, gắn ghi chú kỳ chạy: `Ngày 10/11 thử nghiệm vị trí mới ở box Tin liên quan`.*
 > *Lưu ý: Chỉ dùng tool của MCP `thanhnien-report-agent`, không mở PowerShell. Sau khi xong hãy báo tỷ lệ `llm_sections_succeeded/total`, tổng token đã dùng, và đường dẫn tới `report.docx` cùng 5 ảnh PNG trong `charts/`."*
 
-* **Lưu ý:** Tham số `period_notes` được MCP Server xử lý qua file tạm và tự dọn dẹp sau khi chạy, **không làm thay đổi** file `context/period_notes.md` gốc.
+* **Lưu ý:** Tham số `period_notes` được MCP Server xử lý qua file tạm và tự dọn dẹp sau khi chạy, **không làm thay đổi** file `context/period_notes.md` gốc. Nếu không truyền `period_notes`, pipeline sẽ mặc định đọc `context/period_notes.md`, vì vậy hãy giữ file gốc này trống (chỉ chứa comment) nếu không muốn ghi chú cũ áp dụng cho các kỳ sau.
 
 ---
 
@@ -184,16 +189,16 @@ Hầu hết các AI Agent chạy trên máy Windows đều dùng chung khối c�
 ---
 
 ### Kịch bản 7 — Hỏi-đáp kiểm toán & đào sâu số liệu (0% bịa số)
-*(Chạy sau khi đã có báo cáo trong `out/` hoặc `out_mcp_test/`.)*
+*(Chạy sau khi đã có báo cáo trong `out/` hoặc `out/preview/`.)*
 
 **7A. Hỏi chi tiết về 1 box cụ thể trên PC hoặc Mobile:**
 > *"Dùng tool `query_report_facts` lọc `device="mob"` và `box_id="related_btv"` (trong `out_dir="out"`), trình bày rõ View/ngày, Click/ngày, CTR, CTP, đóng góp điểm phần trăm (`contrib_pp`), độ bền `days_up/7` và giải thích nguyên nhân box này kéo tụt hiệu quả Mobile."*
 
 **7B. Kiểm tra bẫy ngày đột biến (`foryou1` Mobile) hoặc `outlier`:**
-> *"Dùng `query_report_facts` tìm toàn bộ `facts` và `findings` của `box_id="foryou1"` trên `device="mob"` và các bản ghi có `entity="outlier"`. Cho biết nếu bỏ cặp ngày đột biến thì biến động thực tế còn bao nhiêu phần trăm?"*
+> *"Dùng `query_report_facts` lọc `device="mob"` và `box_id="foryou1"` (không gộp `entity="outlier"` vào cùng lệnh để giữ cả chỉ số `leave_one_pair_out` thuộc `entity="box"` lẫn bản ghi `outlier`). Cho biết ngày đột biến cụ thể là ngày nào, chiếm bao nhiêu phần trăm, và nếu bỏ cặp ngày đột biến thì biến động thực tế còn bao nhiêu phần trăm? (Nếu cần quét mọi box có ngày đột biến trên toàn kỳ, gọi thêm một lượt riêng `query_report_facts` với `entity="outlier"` và `include_kpi_rows=false`.)"*
 
 **7C. Đối chiếu BTV vs ALG và Funnel PC:**
-> *"Dùng `query_report_facts` với `entity="btv_vs_alg"` và `entity="funnel"`, so sánh hiệu quả Tin liên quan BTV vs ALG trên cả PC và Mobile, nêu rõ trường hợp nào được phép so sánh `exposure_matched` và trường hợp nào không."*
+> *"Gọi `query_report_facts` hai lượt riêng cho `entity="btv_vs_alg"` và `entity="funnel"` (đặt `include_kpi_rows=false`), sau đó so sánh hiệu quả Tin liên quan BTV vs ALG trên cả PC và Mobile, nêu rõ trường hợp nào được phép so sánh `exposure_matched` và trường hợp nào không."*
 
 **7D. Kiểm tra toàn bộ bảng KPI 12 cột và cảnh báo chất lượng dữ liệu:**
 > *"Dùng `query_report_facts` lấy toàn bộ `kpi_rows` trên PC (`device="pc"`, `limit=20`) và `quality_warnings`, cho biết có box nào đạt mức Tốt, Cần theo dõi, hoặc cần lưu ý dữ liệu đầu vào không."*
@@ -209,6 +214,7 @@ Hầu hết các AI Agent chạy trên máy Windows đều dùng chung khối c�
 ### Kịch bản 9 — Quy trình 3 bước thêm một đầu báo mới (~10 phút)
 
 **Cách A — Qua AI Agent (MCP):**
+*(Đảm bảo 2 file trong `data/<site_id>` đặt tên có chứa `website` và `box_rec`/`box`, hoặc truyền trực tiếp `web_files` + `box_files`.)*
 > *"Tôi có dữ liệu Metabase của đầu báo mới `<site_id>` tại thư mục `data/<site_id>`:*
 > *1) Dùng `inspect_raw_boxes(data_dir="data/<site_id>")` để khảo sát `Domain`, `Box Name`, số lượng ngày và tiền tố Detail.*
 > *2) Dựa theo `knowledge/sites/_template.yaml`, giúp tôi hoàn thiện file `knowledge/sites/<site_id>.yaml` (đặt `ui_layout.pc.status="unknown"`, gán đúng `group: rec/other_detail` và không chồng lấn regex).*
@@ -216,7 +222,7 @@ Hầu hết các AI Agent chạy trên máy Windows đều dùng chung khối c�
 
 **Cách B — Qua PowerShell CLI:**
 ```powershell
-# Bước 1: Sinh khung YAML tự động từ file export raw
+# Bước 1: Sinh khung YAML tự động từ file export raw (dùng --detail-pattern nếu cần, thêm --overwrite nếu ghi đè)
 .\.venv\Scripts\python.exe scripts\scaffold_site_yaml.py --site <site_id> --display-name "<Tên hiển thị>" --data-dir "data\<site_id>"
 
 # Bước 2: Mở knowledge/sites/<site_id>.yaml để chỉnh display_name / group (rec vs other_detail) / role (nếu có BTV vs ALG)
@@ -236,7 +242,7 @@ Hầu hết các AI Agent chạy trên máy Windows đều dùng chung khối c�
    * **Kỳ chạy:** mới nhất (`latest`) hay `YYYY-MM-DD → YYYY-MM-DD`.
    * **Định dạng:** `docx`, `pptx`, hoặc `both`.
    * **Chế độ:** Gemini (`use_llm=true`) hay offline nhanh (`use_llm=false`).
-4. **Đóng Word/PowerPoint trước khi chạy đè cùng kỳ:** Hoặc yêu cầu lưu sang thư mục khác (`out_dir="out_test"`) để tránh lỗi Windows khóa ghi đè `report.docx`.
+4. **Đóng Word/PowerPoint trước khi chạy đè cùng kỳ:** Hoặc yêu cầu lưu sang thư mục khác (`out_dir="out/test"`, và nhớ truyền kèm `out_dir` tương ứng nếu tra cứu lại bằng `list_reports` / `query_report_facts`) để tránh lỗi Windows khóa ghi đè `report.docx`.
 5. **Luôn soi trước bằng `inspect_data_coverage`:** Tránh tốn thời gian khi file Metabase mới export còn thiếu ngày Chủ nhật.
 
 ---
@@ -250,4 +256,4 @@ Hầu hết các AI Agent chạy trên máy Windows đều dùng chung khối c�
 | **`MissingApiKeyError` hoặc `LlmAuthError`** | Chưa tạo `.env`, chưa điền `GEMINI_API_KEY`, hoặc key sai/hết hạn. | Kiểm tra `.env`, chạy lại prompt *"Kiểm tra kết nối bằng `check_api_health`"*, hoặc chạy tạm *"Chạy với `use_llm=false` để xuất báo cáo offline."* |
 | **Tool `generate_report` bị timeout khi dùng Gemini Free Tier** | Free Tier dùng `llm_delay_sec=8` (12 section mất ~110–130s), một số client đặt timeout mỗi tool call là 60s. | Chuyển sang Paid Tier và nhắn *"chạy với `llm_delay_sec=1`"*, hoặc chạy *"với `use_llm=false`"* (~3 giây), hoặc tăng `GEMINI_REQUEST_DELAY_SEC` / timeout trong cấu hình MCP client. |
 | **Agent trả lời không thấy MCP `thanhnien-report-agent`** | File JSON sai cú pháp (thiếu escape `\\` trên Windows, dư dấu phẩy cuối), hoặc chưa mở **New Conversation** / khởi động lại Agent sau khi lưu file. | Kiểm tra JSON theo [`mcp_config.example.json`](mcp_config.example.json), kiểm tra mục `MCP Servers` trong UI Agent xem có trạng thái xanh đủ **7 tools** chưa. |
-| **`PermissionError` khi ghi `report.docx` / `report.pptx`** | Bạn đang mở sẵn file báo cáo cũ trong Microsoft Word / PowerPoint nên Windows khóa ghi file. | Đóng file Word/PowerPoint đang mở, hoặc yêu cầu Agent: *"Lưu vào `out_dir='out_v2'`"*. |
+| **`PermissionError` khi ghi `report.docx` / `report.pptx`** | Bạn đang mở sẵn file báo cáo cũ trong Microsoft Word / PowerPoint nên Windows khóa ghi file. | Đóng file Word/PowerPoint đang mở, hoặc yêu cầu Agent: *"Lưu vào `out_dir='out/v2'`"* (và nhớ truyền kèm `out_dir` khi tra cứu lại). |
