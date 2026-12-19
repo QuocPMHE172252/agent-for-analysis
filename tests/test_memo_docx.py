@@ -1,0 +1,183 @@
+"""Unit tests for render.memo_docx, knowledge files, MCP save_memo, and weekly_analyst_memo prompt."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from docx import Document
+from PIL import Image
+
+from report_agent import mcp_server
+from report_agent.render.memo_docx import render_memo_docx
+
+ROOT = Path(__file__).resolve().parents[1]
+PLAYBOOK_MD = ROOT / "knowledge" / "analyst_playbook.md"
+THANHNIEN_CTX_MD = ROOT / "knowledge" / "site_context" / "thanhnien.md"
+
+
+def test_render_memo_docx_headings_tables_bullets_font_and_image(tmp_path: Path):
+    # Create a tiny valid PNG inside tmp_path/charts/
+    charts_dir = tmp_path / "charts"
+    charts_dir.mkdir(parents=True)
+    png_path = charts_dir / "fig_test.png"
+    Image.new("RGB", (400, 200), color=(31, 78, 121)).save(png_path)
+
+    memo_md = (
+        "# Weekly Analyst Memo\n\n"
+        "## Headline\n"
+        "Tổng click Mobile **giảm 5.60%** so với tuần trước (c-0001).\n\n"
+        "### Phát hiện 1\n"
+        "- **Mức độ:** `[SỐ LIỆU]`\n"
+        "- **Người phụ trách:** ___\n\n"
+        "1. Bước một kiểm tra log\n"
+        "2. Bước hai đối chứng BTV\n\n"
+        "| Box | Click/ngày | WoW |\n"
+        "| --- | ---: | ---: |\n"
+        "| foryou2 | 5,230 | -14.88% |\n"
+        "| related_btv | 5,057 | -8.30% |\n\n"
+        "![Biểu đồ minh họa](charts/fig_test.png)\n\n"
+        "> Lưu ý: user_views là user-box-days.\n"
+    )
+    out_docx = tmp_path / "memo.docx"
+    saved = render_memo_docx(memo_md, out_docx, base_dir=tmp_path)
+    assert saved.exists()
+
+    doc = Document(str(saved))
+    assert doc.styles["Normal"].font.name == "Segoe UI"
+    assert doc.styles["Heading 1"].font.name == "Segoe UI"
+    assert doc.styles["Heading 2"].font.name == "Segoe UI"
+    assert doc.styles["Heading 3"].font.name == "Segoe UI"
+    assert abs(doc.sections[0].page_width.inches - 8.27) < 0.02
+    assert abs(doc.sections[0].page_height.inches - 11.69) < 0.02
+
+    h1 = [p.text for p in doc.paragraphs if p.style.name == "Heading 1"]
+    h2 = [p.text for p in doc.paragraphs if p.style.name == "Heading 2"]
+    h3 = [p.text for p in doc.paragraphs if p.style.name == "Heading 3"]
+    bullets = [p.text for p in doc.paragraphs if p.style.name == "List Bullet"]
+    ordered = [p.text for p in doc.paragraphs if p.style.name == "List Number"]
+
+    assert h1 == ["Weekly Analyst Memo"]
+    assert h2 == ["Headline"]
+    assert h3 == ["Phát hiện 1"]
+    assert len(bullets) == 2
+    assert len(ordered) == 2
+    assert len(doc.tables) == 1
+    assert len(doc.tables[0].rows) == 3
+    assert doc.tables[0].rows[0].cells[0].text == "Box"
+    assert doc.tables[0].rows[1].cells[2].text == "-14.88%"
+    assert len(doc.inline_shapes) == 1
+
+
+def test_knowledge_playbook_and_thanhnien_context_contracts():
+    assert PLAYBOOK_MD.exists()
+    pb = PLAYBOOK_MD.read_text(encoding="utf-8")
+    for required in (
+        "[SỐ LIỆU]",
+        "[GIẢ THUYẾT]",
+        "[CẦN XÁC NHẬN]",
+        "click/ngày",
+        "calc",
+        "Tự phản biện",
+        "save_memo",
+        "user-box-days",
+        "unknown",
+        "Headline",
+        "Đã kiểm tra nhưng không đáng lo",
+        "Câu hỏi cần người trả lời",
+    ):
+        assert required in pb
+
+    assert THANHNIEN_CTX_MD.exists()
+    ctx = THANHNIEN_CTX_MD.read_text(encoding="utf-8")
+    for required in (
+        "Tầng 1",
+        "Tầng 5",
+        "3 banner",
+        "KHÔNG đề xuất xóa hoặc giảm",
+        "unknown",
+        "foryou1",
+        "retention_proxy",
+        "dongsukien",
+        "user-box-days",
+    ):
+        assert required in ctx
+
+    # ZERO golden period dates or measured numbers allowed in site_context markdown
+    for forbidden in (
+        "2026-11-02",
+        "2026-11-15",
+        "02/11",
+        "15/11",
+        "46328",
+        "606716",
+        "146090",
+        "-14.88",
+        "-8.30",
+        "-5.60",
+        "+3.77",
+        "-2.93",
+        "-1.53",
+    ):
+        assert forbidden not in ctx
+        assert forbidden not in pb
+
+
+def test_mcp_save_memo_and_weekly_analyst_memo_prompt(tmp_path: Path):
+    mcp_server.reset_session_ledger(session_id="pytest-memo-session")
+
+    # Seed ledger with a real calc result
+    r_calc = mcp_server.calc(expression="round((27099.57 - 28705.71) / 7, 2)")
+    assert r_calc["status"] == "ok"
+
+    # 1. Memo with matching number -> ok, needs_revision=False, all artifacts created
+    ok_md = (
+        "# Weekly Memo\n"
+        f"- Click Mobile thay đổi -229.45 click/ngày ({r_calc['call_id']}).\n"
+    )
+    res_ok = mcp_server.save_memo(
+        markdown=ok_md,
+        site_id="thanhnien",
+        run_id="thanhnien_memo_test_ok",
+        export_docx=True,
+        out_dir=str(tmp_path),
+    )
+    assert res_ok["status"] == "ok"
+    assert res_ok["needs_revision"] is False
+    assert res_ok["verify_numbers"]["ok"] is True
+    assert Path(res_ok["memo_md_path"]).exists()
+    assert Path(res_ok["memo_docx_path"]).exists()
+    assert Path(res_ok["tool_ledger_path"]).exists()
+    assert Path(res_ok["memo_numbers_check_path"]).exists()
+
+    # Check memo_numbers_check.json contents
+    chk = json.loads(Path(res_ok["memo_numbers_check_path"]).read_text(encoding="utf-8"))
+    assert chk["ok"] is True
+
+    # 2. Memo with fabricated number -> needs_revision=True with unmatched list
+    bad_md = "# Weekly Memo\n- Click tăng ảo 77.77%.\n"
+    res_bad = mcp_server.save_memo(
+        markdown=bad_md,
+        site_id="thanhnien",
+        run_id="thanhnien_memo_test_bad",
+        export_docx=False,
+        out_dir=str(tmp_path),
+    )
+    assert res_bad["status"] == "ok"
+    assert res_bad["memo_docx_path"] is None
+    assert res_bad["needs_revision"] is True
+    assert [u["token"] for u in res_bad["verify_numbers"]["unmatched"]] == ["77.77%"]
+
+    # 3. Path traversal blocked
+    assert mcp_server.save_memo(markdown=ok_md, site_id="../evil", out_dir=str(tmp_path))["status"] == "error"
+    assert mcp_server.save_memo(markdown=ok_md, run_id="../evil", out_dir=str(tmp_path))["status"] == "error"
+
+    # 4. Prompt loads both playbook and site context
+    prompt_txt = mcp_server.weekly_analyst_memo(
+        site_id="thanhnien", date_from="2026-11-02", date_to="2026-11-15"
+    )
+    assert "Analyst Playbook" in prompt_txt
+    assert "save_memo" in prompt_txt
+    assert "2026-11-02" in prompt_txt
+    assert "2026-11-15" in prompt_txt
+    assert "retention_proxy" in prompt_txt

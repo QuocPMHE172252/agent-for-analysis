@@ -10,6 +10,7 @@ import re
 import sys
 import tempfile
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional, Sequence, TypeVar
 
@@ -37,8 +38,11 @@ from report_agent.data.local_provider import (
     load_site_config,
 )
 from report_agent.llm.client import GeminiClient, LlmClientError, MissingApiKeyError
+from report_agent.memo import verify_numbers
 from report_agent.orchestrator import PipelineOptions, PipelineResult, run_pipeline
 from report_agent.period import PeriodValidationError, resolve_period
+from report_agent.render.memo_docx import render_memo_docx
+from report_agent.store.repository import get_coverage as store_get_coverage
 from report_agent.toolkit import (
     ToolLedger,
     calc as toolkit_calc,
@@ -938,6 +942,85 @@ def get_site_context(site_id: str = "thanhnien") -> dict[str, Any]:
     )
 
 
+@mcp.tool()
+def save_memo(
+    markdown: str,
+    site_id: str = "thanhnien",
+    run_id: Optional[str] = None,
+    export_docx: bool = True,
+    out_dir: str = "out",
+) -> dict[str, Any]:
+    """Lưu memo.md, tool_ledger.json, chạy verify_numbers ghi memo_numbers_check.json và xuất memo.docx (nếu bật)."""
+
+    def _impl() -> dict[str, Any]:
+        _validate_site_id(site_id)
+        clean_site = site_id.strip()
+        if not markdown or not markdown.strip():
+            raise ValueError("Nội dung markdown của memo rỗng.")
+
+        out_base = _resolve_path(out_dir, "out")
+        if run_id is not None and run_id.strip():
+            clean_run_id = _validate_run_id(run_id)
+        else:
+            cov = store_get_coverage(clean_site, store_root=_DEFAULT_STORE_ROOT)
+            if cov.box_min_date and cov.box_max_date:
+                clean_run_id = (
+                    f"{clean_site}_memo_"
+                    f"{cov.box_min_date.replace('-', '')}_{cov.box_max_date.replace('-', '')}"
+                )
+            else:
+                ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+                clean_run_id = f"{clean_site}_memo_{ts}"
+
+        run_dir = out_base / clean_run_id
+        audit_dir = run_dir / "audit"
+        audit_dir.mkdir(parents=True, exist_ok=True)
+
+        memo_md_path = run_dir / "memo.md"
+        memo_md_path.write_text(markdown, encoding="utf-8")
+
+        ledger_path = audit_dir / "tool_ledger.json"
+        check_path = audit_dir / "memo_numbers_check.json"
+        with _LEDGER_LOCK:
+            _SESSION_LEDGER.save(ledger_path)
+            check_report = verify_numbers(
+                markdown,
+                _SESSION_LEDGER,
+                output_path=check_path,
+                strict=False,
+            )
+
+        memo_docx_path: Optional[str] = None
+        if export_docx:
+            docx_out = render_memo_docx(markdown, run_dir / "memo.docx", base_dir=run_dir)
+            memo_docx_path = str(docx_out)
+
+        needs_revision = not bool(check_report["ok"])
+        revision_hint = (
+            "Còn con số chưa khớp ToolLedger trong `verify_numbers.unmatched`. "
+            "Hãy đối chiếu hoặc gọi `calc`, sửa lại các con số đó và gọi `save_memo` lại (tối đa 2 vòng)."
+            if needs_revision
+            else "Toàn bộ số liệu trong memo đã khớp ToolLedger."
+        )
+        return {
+            "status": "ok",
+            "site_id": clean_site,
+            "run_id": clean_run_id,
+            "memo_md_path": str(memo_md_path),
+            "memo_docx_path": memo_docx_path,
+            "tool_ledger_path": str(ledger_path),
+            "memo_numbers_check_path": str(check_path),
+            "verify_numbers": check_report,
+            "needs_revision": needs_revision,
+            "revision_hint": revision_hint,
+        }
+
+    try:
+        return _run_with_stderr_stdout(_impl)
+    except (FileNotFoundError, ValueError) as exc:
+        return _error_payload(exc)
+
+
 @mcp.resource("report://sites")
 def resource_sites() -> str:
     """Resource JSON liệt kê các site được hỗ trợ và trạng thái UI."""
@@ -982,6 +1065,42 @@ def weekly_report_workflow(
         f"   - {notes_hint}\n"
         "3. Tóm tắt ngắn gọn `executive_highlights`, nêu rõ cảnh báo Quality Gate hoặc mục fallback (nếu có), "
         "và gửi cho người dùng đường dẫn mở file `report.docx` cùng thư mục `charts/`."
+    )
+
+
+@mcp.prompt()
+def weekly_analyst_memo(
+    site_id: str = "thanhnien",
+    date_from: str = "2026-11-02",
+    date_to: str = "2026-11-15",
+) -> str:
+    """Nạp Analyst Playbook + site context để Agent tự điều tra bằng toolkit và lưu memo.md/memo.docx."""
+    clean_site = site_id.strip() or "thanhnien"
+    playbook_path = ROOT_DIR / "knowledge" / "analyst_playbook.md"
+    playbook_text = (
+        playbook_path.read_text(encoding="utf-8")
+        if playbook_path.exists()
+        else "Đọc knowledge/analyst_playbook.md trước khi phân tích."
+    )
+    ctx_res = toolkit_get_site_context(clean_site)
+    if ctx_res.status == "ok" and isinstance(ctx_res.data, dict):
+        site_ctx_text = str(ctx_res.data.get("content") or "")
+    else:
+        site_ctx_text = f"(Chưa tải được site context cho '{clean_site}'; hãy gọi `get_site_context('{clean_site}')`.)"
+
+    return (
+        f"Bạn là Analyst Agent phụ trách viết **Weekly Analyst Memo** cho site `{clean_site}` "
+        f"trong khoảng ngày `{date_from}` → `{date_to}`.\n\n"
+        "Hãy thực hiện tuần tự bằng các MCP tools có sẵn (`get_schema`, `get_site_context`, "
+        "`compare_periods`, `decompose_change`, `query_data`, `calc`) — tuyệt đối KHÔNG tính nhẩm "
+        "và KHÔNG bịa số ngoài `ToolLedger`.\n"
+        "Khi hoàn tất bản nháp, hãy gọi `save_memo(markdown=..., site_id='"
+        f"{clean_site}', export_docx=True)`. Nếu `verify_numbers.unmatched` không rỗng, "
+        "hãy sửa lại số liệu (hoặc tính qua `calc`) và gọi `save_memo` lại tối đa **2 vòng**.\n\n"
+        "---\n\n"
+        f"{playbook_text}\n\n"
+        "---\n\n"
+        f"{site_ctx_text}"
     )
 
 

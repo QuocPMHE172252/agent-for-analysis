@@ -331,11 +331,23 @@ def test_stdio_subprocess_jsonrpc_smoke(tmp_path):
             "decompose_change",
             "calc",
             "get_site_context",
+            "save_memo",
         }
         # Context parameter must never leak into public MCP tool schemas
         for tool in tools:
             props = tool.get("inputSchema", {}).get("properties", {})
             assert "ctx" not in props, f"Internal Context parameter leaked into tool {tool['name']}"
+
+        # 4. prompts/list must expose both weekly_report_workflow and weekly_analyst_memo
+        proc.stdin.write(
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "prompts/list", "params": {}}) + "\n"
+        )
+        proc.stdin.flush()
+        prompts_line = out_queue.get(timeout=15)
+        prompts_resp = json.loads(prompts_line)
+        assert prompts_resp["id"] == 3
+        prompt_names = {p["name"] for p in prompts_resp["result"]["prompts"]}
+        assert {"weekly_report_workflow", "weekly_analyst_memo"}.issubset(prompt_names)
     finally:
         proc.stdin.close()
         proc.wait(timeout=15)
