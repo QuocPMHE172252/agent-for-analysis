@@ -1,0 +1,15 @@
+{
+  "command": ".\\.venv\\Scripts\\python.exe cli.py --site thanhnien --latest --no-llm --verify-strict",
+  "files": {
+    "audit/facts.json": {
+      "bytes": 205920,
+      "sha256": "01a777d0c9201c71a206485be7e799f112ad91e73633dc96978e91c12b546e88"
+    },
+    "audit/findings.json": {
+      "bytes": 9566,
+      "sha256": "2a4f016033c1a172bc7a98178197c4cd6b792a6cfe11bd7ef2678a61f9710c95"
+    }
+  },
+  "period_slug": "20261102_20261115",
+  "site_id": "thanhnien"
+}
