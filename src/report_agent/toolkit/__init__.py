@@ -1,6 +1,8 @@
-"""Analysis toolkit (Phase 2-Lite 1/2): envelope, ledger, sql_guard, query_data, get_schema, calc."""
+"""Analysis toolkit (Phase 2-Lite): envelope, ledger, sql_guard, query, calc, compare, context."""
 
 from report_agent.toolkit.calc import CalcError, calc, safe_eval_expr
+from report_agent.toolkit.compare import compare_periods, decompose_change
+from report_agent.toolkit.context import get_site_context
 from report_agent.toolkit.envelope import (
     DEFAULT_METRIC_CAVEATS,
     LedgerEntry,
@@ -33,8 +35,11 @@ __all__ = [
     "ToolResult",
     "build_number_variants",
     "calc",
+    "compare_periods",
+    "decompose_change",
     "extract_numbers",
     "get_schema",
+    "get_site_context",
     "get_standard_caveats",
     "load_metric_dictionary",
     "query_data",

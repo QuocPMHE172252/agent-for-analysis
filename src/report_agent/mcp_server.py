@@ -39,6 +39,15 @@ from report_agent.data.local_provider import (
 from report_agent.llm.client import GeminiClient, LlmClientError, MissingApiKeyError
 from report_agent.orchestrator import PipelineOptions, PipelineResult, run_pipeline
 from report_agent.period import PeriodValidationError, resolve_period
+from report_agent.toolkit import (
+    ToolLedger,
+    calc as toolkit_calc,
+    compare_periods as toolkit_compare_periods,
+    decompose_change as toolkit_decompose_change,
+    get_schema as toolkit_get_schema,
+    get_site_context as toolkit_get_site_context,
+    query_data as toolkit_query_data,
+)
 
 _T = TypeVar("_T")
 
@@ -46,6 +55,10 @@ _SITE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _RUN_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 _API_KEY_RE = re.compile(r"AIza[0-9A-Za-z\-_]{20,}")
 _STDOUT_REDIRECT_LOCK = threading.Lock()
+_LEDGER_LOCK = threading.Lock()
+_SESSION_LEDGER = ToolLedger(session_id="mcp-session")
+_DEFAULT_STORE_ROOT = ROOT_DIR / "data" / "store"
+_DEFAULT_LEDGER_DIR = ROOT_DIR / "out" / "mcp_sessions"
 _KPI_SUMMARY_KEYS: tuple[str, ...] = (
     "device",
     "box_id",
@@ -776,6 +789,153 @@ def query_report_facts(
         }
 
     return _run_with_stderr_stdout(_impl)
+
+
+def get_session_ledger() -> ToolLedger:
+    """Return the active MCP session ToolLedger instance."""
+    return _SESSION_LEDGER
+
+
+def reset_session_ledger(session_id: Optional[str] = None) -> ToolLedger:
+    """Reset the active MCP session ToolLedger (useful for tests or starting a new memo session)."""
+    global _SESSION_LEDGER
+    with _LEDGER_LOCK:
+        _SESSION_LEDGER = ToolLedger(session_id=session_id)
+        return _SESSION_LEDGER
+
+
+def save_session_ledger(path: Optional[str] = None) -> Path:
+    """Persist the active MCP session ToolLedger to tool_ledger.json."""
+    with _LEDGER_LOCK:
+        if path is not None and path.strip():
+            dst = _resolve_path(path, f"out/mcp_sessions/{_SESSION_LEDGER.session_id}_tool_ledger.json")
+        else:
+            dst = _DEFAULT_LEDGER_DIR / f"{_SESSION_LEDGER.session_id}_tool_ledger.json"
+        return _SESSION_LEDGER.save(dst)
+
+
+def _call_toolkit_tool(
+    fn: Callable[..., Any],
+    *args: Any,
+    validate_site: Optional[str] = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Run a toolkit function safely under stdout redirection and shared session ToolLedger."""
+
+    def _impl() -> dict[str, Any]:
+        if validate_site is not None:
+            _validate_site_id(validate_site)
+        with _LEDGER_LOCK:
+            res = fn(*args, ledger=_SESSION_LEDGER, **kwargs)
+        return res.model_dump(mode="json")
+
+    try:
+        return _run_with_stderr_stdout(_impl)
+    except (FileNotFoundError, ValueError) as exc:
+        return _error_payload(exc)
+
+
+@mcp.tool()
+def get_schema(site_id: str = "thanhnien") -> dict[str, Any]:
+    """Trả schema bảng box_daily/site_daily, mô tả cột, đơn vị, danh sách box_id, thiết bị, vùng phủ ngày và caveats."""
+    return _call_toolkit_tool(
+        toolkit_get_schema,
+        site_id.strip(),
+        validate_site=site_id,
+        store_root=_DEFAULT_STORE_ROOT,
+    )
+
+
+@mcp.tool()
+def query_data(
+    site_id: str = "thanhnien",
+    sql: str = "",
+    limit: int = 500,
+) -> dict[str, Any]:
+    """Chạy truy vấn SQL chỉ đọc (SELECT/WITH) qua DuckDB in-memory trên box_daily và site_daily (giới hạn 500 dòng, có sql_guard)."""
+    return _call_toolkit_tool(
+        toolkit_query_data,
+        site_id.strip(),
+        sql,
+        validate_site=site_id,
+        limit=limit,
+        store_root=_DEFAULT_STORE_ROOT,
+    )
+
+
+@mcp.tool()
+def compare_periods(
+    site_id: str = "thanhnien",
+    a_from: str = "",
+    a_to: str = "",
+    b_from: str = "",
+    b_to: str = "",
+    metrics: Optional[list[str]] = None,
+    group_by: Literal["box", "device", "site"] = "box",
+    device: Optional[Literal["pc", "mob"]] = None,
+    box_ids: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """So sánh 2 khoảng ngày bất kỳ trên kho dữ liệu (delta, %, pp, eligible_for_wow, robust cho cặp 7 ngày)."""
+    return _call_toolkit_tool(
+        toolkit_compare_periods,
+        site_id.strip(),
+        a_from,
+        a_to,
+        b_from,
+        b_to,
+        validate_site=site_id,
+        metrics=metrics,
+        group_by=group_by,
+        device=device,
+        box_ids=box_ids,
+        store_root=_DEFAULT_STORE_ROOT,
+    )
+
+
+@mcp.tool()
+def decompose_change(
+    site_id: str = "thanhnien",
+    a_from: str = "",
+    a_to: str = "",
+    b_from: str = "",
+    b_to: str = "",
+    device: Literal["pc", "mob"] = "mob",
+) -> dict[str, Any]:
+    """Phân rã biến động tổng click Detail theo từng box (contrib_pp, click/ngày, leave_one_pair_out, days_up/7)."""
+    return _call_toolkit_tool(
+        toolkit_decompose_change,
+        site_id.strip(),
+        a_from,
+        a_to,
+        b_from,
+        b_to,
+        validate_site=site_id,
+        device=device,
+        store_root=_DEFAULT_STORE_ROOT,
+    )
+
+
+@mcp.tool()
+def calc(
+    expression: str,
+    inputs: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Tính toán biểu thức số học phái sinh an toàn bằng AST (+, -, *, /, round, abs; cấm eval) và ghi vào ToolLedger."""
+    return _call_toolkit_tool(
+        toolkit_calc,
+        expression,
+        inputs=inputs,
+    )
+
+
+@mcp.tool()
+def get_site_context(site_id: str = "thanhnien") -> dict[str, Any]:
+    """Trả ngữ cảnh tĩnh của site (sơ đồ UI PC, cảnh báo UI Mobile unknown, vai trò box, ngưỡng tham khảo; không chứa số kỳ nào)."""
+    return _call_toolkit_tool(
+        toolkit_get_site_context,
+        site_id.strip(),
+        validate_site=site_id,
+    )
 
 
 @mcp.resource("report://sites")

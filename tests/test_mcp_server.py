@@ -325,6 +325,12 @@ def test_stdio_subprocess_jsonrpc_smoke(tmp_path):
             "generate_report",
             "list_reports",
             "query_report_facts",
+            "get_schema",
+            "query_data",
+            "compare_periods",
+            "decompose_change",
+            "calc",
+            "get_site_context",
         }
         # Context parameter must never leak into public MCP tool schemas
         for tool in tools:
