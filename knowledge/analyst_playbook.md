@@ -7,7 +7,7 @@ Tài liệu hướng dẫn quy trình tư duy, tiêu chuẩn bằng chứng, c�
 ## 1. Quy trình điều tra bắt buộc (6 bước)
 
 1. **Bước 1 — Kiểm tra phạm vi & ngữ cảnh:**
-   - Gọi `get_schema(site_id)` để xem bảng, cột, đơn vị, danh sách `box_id`, `devices`, vùng phủ ngày (`box_min_date..box_max_date`, `box_days`, `box_missing_dates`).
+   - Gọi `get_schema(site_id, reset_ledger=True)` khi bắt đầu kỳ phân tích mới (hoặc `get_schema(site_id)` nếu đang tiếp tục cùng phiên) để dọn sổ kiểm toán cũ và xem bảng, cột, đơn vị, danh sách `box_id`, `devices`, vùng phủ ngày (`box_min_date..box_max_date`, `box_days`, `box_missing_dates`).
    - Gọi `get_site_context(site_id)` để đọc sơ đồ UI, vai trò từng box, ràng buộc doanh thu và trạng thái xác minh UI từng thiết bị.
    - Đọc kỹ mọi cảnh báo `is_partial_day`, `missing_dates`, `caveats`. **Nếu thiếu lịch sử nhiều tuần** (ví dụ chỉ có ít ngày để đánh giá xu hướng/baseline dài hạn), phải nói thẳng `insufficient_history` — tuyệt đối không tự suy diễn trend.
 
@@ -87,7 +87,17 @@ Mỗi nhận định chính phải gắn đúng **1 trong 3 nhãn** sau:
 
 ---
 
-## 6. Lưu memo & tự kiểm tra số liệu
+## 6. Biểu đồ minh họa trong Memo (2–3 biểu đồ *takeaway*)
+
+1. **Số lượng & vai trò:** Mỗi memo chỉ vẽ **2–3 biểu đồ** qua `plot_chart(...)` theo nguyên tắc **1 biểu đồ = 1 Phát hiện chính** (hỗ trợ 5 khuôn: `line_trend`, `waterfall_contrib`, `grouped_bar`, `horizontal_bar`, `stacked_bar`).
+2. **Tiêu đề kết luận & Zero LLM Math:** `title` phải là câu kết luận *takeaway* (>= 12 ký tự, >= 3 từ). **Mọi con số xuất hiện trong `title`, `subtitle`, `footnote` và `alt_text` phải đã tồn tại trong `ToolLedger`** — nếu muốn viết tỷ số dạng `Ax` hoặc hiệu số phái sinh, bắt buộc gọi `calc(...)` trước khi gọi `plot_chart`.
+3. **Ẩn mã kỹ thuật nội bộ khỏi sản phẩm gửi lãnh đạo:** **CẤM** truyền `call_id` (`c-000X`) hay tên tool/bảng nội bộ (`decompose_change`, `compare_periods`, `query_data`, `box_daily`, `site_daily`) vào `title`, `subtitle`, `footnote` của biểu đồ hoặc caption ảnh.
+4. **Chọn nguồn dữ liệu:** Ưu tiên dùng `source_call_id="<source_call_id>"` (tái sử dụng kết quả vừa truy vấn cho `<box_id>`); chỉ truyền `sql` khi cần vẽ chuỗi ngày mới từ `<YYYY-MM-DD>` đến `<YYYY-MM-DD>` chưa truy vấn trước đó.
+5. **Chèn ảnh vào memo:** Dán nguyên văn chuỗi `markdown_embed` do `plot_chart` trả về ngay bên dưới Phát hiện tương ứng. Không tự sửa đường dẫn ảnh hoặc tự thêm con số chưa kiểm định vào phần mô tả ảnh.
+
+---
+
+## 7. Lưu memo & tự kiểm tra số liệu
 
 - Sau khi soạn xong bản nháp Markdown, **bắt buộc gọi `save_memo(markdown, site_id=..., run_id=..., export_docx=True)`**.
 - Nếu kết quả trả về có `verify_numbers.unmatched` không rỗng (`needs_revision == True`), hãy rà soát từng token bị lệch, gọi `calc` hoặc tool dữ liệu tương ứng nếu cần, sửa lại Markdown và gọi `save_memo` lại (**tối đa 2 vòng tự sửa**).

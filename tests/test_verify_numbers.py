@@ -112,3 +112,22 @@ def test_verify_numbers_derived_calc_vs_uncalculated():
     rep_after = verify_numbers(memo, ledger)
     assert rep_after["ok"] is True
     assert rep_after["unmatched"] == []
+
+
+def test_verify_numbers_scans_image_alt_text_but_ignores_image_path():
+    ledger = _make_sample_ledger()
+
+    # Fabricated number inside alt text MUST be caught
+    rep_bad = verify_numbers("![alt có 77.77%](charts/a.png)", ledger)
+    assert rep_bad["ok"] is False
+    assert [item["token"] for item in rep_bad["unmatched"]] == ["77.77%"]
+
+    # Empty alt text with numbers inside file path MUST remain ignored
+    rep_path = verify_numbers("![](charts/fig1_1234.png)", ledger)
+    assert rep_path["ok"] is True
+    assert rep_path["coverage"]["total_tokens"] == 0
+
+    # Verified number inside alt text passes while numbers in path are ignored
+    rep_ok = verify_numbers("![Mobile giảm 8.30%](charts/c0005_20261115.png)", ledger)
+    assert rep_ok["ok"] is True
+    assert rep_ok["coverage"]["total_tokens"] == 1

@@ -331,12 +331,15 @@ def test_stdio_subprocess_jsonrpc_smoke(tmp_path):
             "decompose_change",
             "calc",
             "get_site_context",
+            "plot_chart",
             "save_memo",
         }
         # Context parameter must never leak into public MCP tool schemas
         for tool in tools:
             props = tool.get("inputSchema", {}).get("properties", {})
             assert "ctx" not in props, f"Internal Context parameter leaked into tool {tool['name']}"
+            if tool["name"] == "plot_chart":
+                assert len(props) == 16
 
         # 4. prompts/list must expose both weekly_report_workflow and weekly_analyst_memo
         proc.stdin.write(
@@ -427,3 +430,103 @@ def test_mcp_defaults_compact_payload_and_progress_reporting(tmp_path, monkeypat
     assert res_llm["status"] == "ok"
     assert len(progress_calls) == 9
     assert progress_calls[-1] == (9.0, 9.0)
+
+
+def test_mcp_plot_chart_reset_ledger_security_and_e2e_memo_embed(tmp_path):
+    from docx import Document
+    from report_agent import mcp_server
+
+    # 1. Seed old ledger entry, then verify get_schema(reset_ledger=True) resets to c-0001
+    mcp_server.reset_session_ledger(session_id="pre-reset")
+    old_calc = mcp_server.calc(expression="1 + 1")
+    assert old_calc["status"] == "ok"
+    assert old_calc["call_id"] == "c-0001"
+
+    schema_res = mcp_server.get_schema(site_id="thanhnien", reset_ledger=True)
+    assert schema_res["status"] == "ok"
+    assert schema_res["call_id"] == "c-0001"
+
+    # Bad site_id must NOT wipe existing ledger
+    bad_schema = mcp_server.get_schema(site_id="../evil", reset_ledger=True)
+    assert bad_schema["status"] == "error"
+    assert mcp_server.get_session_ledger().get_entry("c-0001") is not None
+
+    # 2. Path traversal blocked on plot_chart
+    bad_site = mcp_server.plot_chart(
+        chart_type="line_trend",
+        site_id="../evil",
+        sql="SELECT 1 AS a",
+        title="Kiểm tra chặn path traversal trên site_id",
+        out_dir=str(tmp_path),
+    )
+    assert bad_site["status"] == "error"
+    assert bad_site["error_type"] == "ValueError"
+
+    bad_run = mcp_server.plot_chart(
+        chart_type="line_trend",
+        site_id="thanhnien",
+        run_id="../evil",
+        sql="SELECT 1 AS a",
+        title="Kiểm tra chặn path traversal trên run_id",
+        out_dir=str(tmp_path),
+    )
+    assert bad_run["status"] == "error"
+    assert bad_run["error_type"] == "ValueError"
+
+    # 3. E2E: decompose_change -> plot_chart (default run_id) -> save_memo (different run_id)
+    dec_res = mcp_server.decompose_change(
+        site_id="thanhnien",
+        a_from="2026-11-02",
+        a_to="2026-11-08",
+        b_from="2026-11-09",
+        b_to="2026-11-15",
+        device="mob",
+    )
+    assert dec_res["status"] == "ok"
+
+    chart_res = mcp_server.plot_chart(
+        chart_type="waterfall_contrib",
+        site_id="thanhnien",
+        source_call_id=dec_res["call_id"],
+        y_fields=["click_per_day_delta"],
+        top_n=6,
+        title="Mobile giảm 1,606 click/ngày (-5.60%): cả box ALG lẫn BTV đều kéo giảm",
+        out_dir=str(tmp_path),
+    )
+    assert chart_res["status"] == "ok", chart_res
+    embed = chart_res["data"]["markdown_embed"]
+    assert "c-00" not in embed.lower()
+    src_chart_path = Path(chart_res["data"]["chart_path"])
+    assert src_chart_path.exists()
+
+    memo_md = (
+        "# Weekly Analyst Memo\n\n"
+        f"Mobile giảm 1,606 click/ngày (-5.60%) trong kỳ ({dec_res['call_id']}).\n\n"
+        f"{embed}\n"
+    )
+    save_res = mcp_server.save_memo(
+        markdown=memo_md,
+        site_id="thanhnien",
+        run_id="custom_e2e_memo",
+        export_docx=True,
+        out_dir=str(tmp_path),
+    )
+    assert save_res["status"] == "ok"
+    assert save_res["verify_numbers"]["ok"] is True
+
+    # PNG auto-copied into custom_e2e_memo/charts/
+    copied_png = tmp_path / "custom_e2e_memo" / "charts" / src_chart_path.name
+    assert copied_png.exists()
+
+    # Verify docx contains exactly 1 inline image and clean caption (no c-00)
+    doc = Document(save_res["memo_docx_path"])
+    assert len(doc.inline_shapes) == 1
+    non_empty_texts = [p.text for p in doc.paragraphs if p.text.strip()]
+    cap_text = non_empty_texts[-1]
+    assert "Mobile giảm 1,606" in cap_text
+    assert "c-00" not in cap_text.lower()
+
+    # Prompt mentions get_schema(reset_ledger=True) and plot_chart
+    prompt_txt = mcp_server.weekly_analyst_memo(site_id="thanhnien")
+    assert "reset_ledger=True" in prompt_txt
+    assert "plot_chart" in prompt_txt

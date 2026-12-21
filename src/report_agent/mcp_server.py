@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 import tempfile
 import threading
@@ -50,6 +51,7 @@ from report_agent.toolkit import (
     decompose_change as toolkit_decompose_change,
     get_schema as toolkit_get_schema,
     get_site_context as toolkit_get_site_context,
+    plot_chart as toolkit_plot_chart,
     query_data as toolkit_query_data,
 )
 
@@ -61,6 +63,8 @@ _API_KEY_RE = re.compile(r"AIza[0-9A-Za-z\-_]{20,}")
 _STDOUT_REDIRECT_LOCK = threading.Lock()
 _LEDGER_LOCK = threading.Lock()
 _SESSION_LEDGER = ToolLedger(session_id="mcp-session")
+_SESSION_CHART_PATHS: dict[str, Path] = {}
+_IMG_EMBED_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
 _DEFAULT_STORE_ROOT = ROOT_DIR / "data" / "store"
 _DEFAULT_LEDGER_DIR = ROOT_DIR / "out" / "mcp_sessions"
 _KPI_SUMMARY_KEYS: tuple[str, ...] = (
@@ -805,7 +809,27 @@ def reset_session_ledger(session_id: Optional[str] = None) -> ToolLedger:
     global _SESSION_LEDGER
     with _LEDGER_LOCK:
         _SESSION_LEDGER = ToolLedger(session_id=session_id)
+        _SESSION_CHART_PATHS.clear()
         return _SESSION_LEDGER
+
+
+def _resolve_memo_run_id(
+    site_id: str,
+    run_id: Optional[str] = None,
+    store_root: Path = _DEFAULT_STORE_ROOT,
+) -> str:
+    """Shared run_id resolver for plot_chart and save_memo so chart PNGs stay aligned."""
+    clean_site = site_id.strip()
+    if run_id is not None and run_id.strip():
+        return _validate_run_id(run_id)
+    cov = store_get_coverage(clean_site, store_root=store_root)
+    if cov.box_min_date and cov.box_max_date:
+        return (
+            f"{clean_site}_memo_"
+            f"{cov.box_min_date.replace('-', '')}_{cov.box_max_date.replace('-', '')}"
+        )
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    return f"{clean_site}_memo_{ts}"
 
 
 def save_session_ledger(path: Optional[str] = None) -> Path:
@@ -840,14 +864,28 @@ def _call_toolkit_tool(
 
 
 @mcp.tool()
-def get_schema(site_id: str = "thanhnien") -> dict[str, Any]:
+def get_schema(
+    site_id: str = "thanhnien",
+    reset_ledger: bool = False,
+) -> dict[str, Any]:
     """Trả schema bảng box_daily/site_daily, mô tả cột, đơn vị, danh sách box_id, thiết bị, vùng phủ ngày và caveats."""
-    return _call_toolkit_tool(
-        toolkit_get_schema,
-        site_id.strip(),
-        validate_site=site_id,
-        store_root=_DEFAULT_STORE_ROOT,
-    )
+
+    def _impl() -> dict[str, Any]:
+        _validate_site_id(site_id)
+        if reset_ledger:
+            reset_session_ledger(session_id="mcp-session")
+        with _LEDGER_LOCK:
+            res = toolkit_get_schema(
+                site_id.strip(),
+                ledger=_SESSION_LEDGER,
+                store_root=_DEFAULT_STORE_ROOT,
+            )
+        return res.model_dump(mode="json")
+
+    try:
+        return _run_with_stderr_stdout(_impl)
+    except (FileNotFoundError, ValueError) as exc:
+        return _error_payload(exc)
 
 
 @mcp.tool()
@@ -943,6 +981,75 @@ def get_site_context(site_id: str = "thanhnien") -> dict[str, Any]:
 
 
 @mcp.tool()
+def plot_chart(
+    chart_type: Literal[
+        "line_trend",
+        "waterfall_contrib",
+        "grouped_bar",
+        "horizontal_bar",
+        "stacked_bar",
+    ],
+    title: str,
+    site_id: str = "thanhnien",
+    source_call_id: Optional[str] = None,
+    sql: Optional[str] = None,
+    x_field: Optional[str] = None,
+    y_fields: Optional[list[str]] = None,
+    series_field: Optional[str] = None,
+    split_date: Optional[str] = None,
+    highlight_x: Optional[list[str]] = None,
+    top_n: Optional[int] = None,
+    value_format: Literal["auto", "int", "pct", "pp", "float1", "float2"] = "auto",
+    subtitle: Optional[str] = None,
+    footnote: Optional[str] = None,
+    run_id: Optional[str] = None,
+    out_dir: str = "out",
+) -> dict[str, Any]:
+    """Vẽ biểu đồ khai báo Canva-ready (200 DPI, Segoe UI), kiểm tra Zero LLM Math trên tiêu đề/chú thích và ghi plotted_data vào ToolLedger."""
+
+    def _impl() -> dict[str, Any]:
+        _validate_site_id(site_id)
+        clean_site = site_id.strip()
+        resolved_run_id = _resolve_memo_run_id(clean_site, run_id)
+        resolved_out = _resolve_path(out_dir, "out")
+        with _LEDGER_LOCK:
+            res = toolkit_plot_chart(
+                chart_type=chart_type,
+                title=title,
+                site_id=clean_site,
+                source_call_id=source_call_id,
+                sql=sql,
+                x_field=x_field,
+                y_fields=y_fields,
+                series_field=series_field,
+                split_date=split_date,
+                highlight_x=highlight_x,
+                top_n=top_n,
+                value_format=value_format,
+                subtitle=subtitle,
+                footnote=footnote,
+                run_id=resolved_run_id,
+                out_dir=str(resolved_out),
+                ledger=_SESSION_LEDGER,
+                store_root=_DEFAULT_STORE_ROOT,
+            )
+            if res.status == "ok" and isinstance(res.data, dict):
+                raw_chart_path = res.data.get("chart_path")
+                rel_path = res.data.get("relative_path")
+                if raw_chart_path:
+                    cpath = Path(str(raw_chart_path))
+                    if rel_path:
+                        _SESSION_CHART_PATHS[str(rel_path).replace("\\", "/")] = cpath
+                    _SESSION_CHART_PATHS[cpath.name] = cpath
+        return res.model_dump(mode="json")
+
+    try:
+        return _run_with_stderr_stdout(_impl)
+    except (FileNotFoundError, ValueError) as exc:
+        return _error_payload(exc)
+
+
+@mcp.tool()
 def save_memo(
     markdown: str,
     site_id: str = "thanhnien",
@@ -959,22 +1066,29 @@ def save_memo(
             raise ValueError("Nội dung markdown của memo rỗng.")
 
         out_base = _resolve_path(out_dir, "out")
-        if run_id is not None and run_id.strip():
-            clean_run_id = _validate_run_id(run_id)
-        else:
-            cov = store_get_coverage(clean_site, store_root=_DEFAULT_STORE_ROOT)
-            if cov.box_min_date and cov.box_max_date:
-                clean_run_id = (
-                    f"{clean_site}_memo_"
-                    f"{cov.box_min_date.replace('-', '')}_{cov.box_max_date.replace('-', '')}"
-                )
-            else:
-                ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-                clean_run_id = f"{clean_site}_memo_{ts}"
+        clean_run_id = _resolve_memo_run_id(clean_site, run_id)
 
         run_dir = out_base / clean_run_id
         audit_dir = run_dir / "audit"
         audit_dir.mkdir(parents=True, exist_ok=True)
+
+        # Auto-copy referenced session chart PNGs into run_dir/charts/ so output is self-contained
+        charts_dst_dir = run_dir / "charts"
+        with _LEDGER_LOCK:
+            chart_map = dict(_SESSION_CHART_PATHS)
+        for match in _IMG_EMBED_RE.finditer(markdown):
+            raw_target = match.group(1).strip()
+            if raw_target.startswith("<") and ">" in raw_target:
+                raw_target = raw_target[1 : raw_target.index(">")].strip()
+            else:
+                raw_target = re.sub(r"""\s+(?:"[^"]*"|'[^']*')\s*$""", "", raw_target).strip()
+            norm_target = raw_target.replace("\\", "/")
+            src_png = chart_map.get(norm_target) or chart_map.get(Path(norm_target).name)
+            if src_png is not None and src_png.exists() and src_png.is_file():
+                dst_png = charts_dst_dir / src_png.name
+                if src_png.resolve() != dst_png.resolve():
+                    charts_dst_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_png, dst_png)
 
         memo_md_path = run_dir / "memo.md"
         memo_md_path.write_text(markdown, encoding="utf-8")
@@ -992,7 +1106,12 @@ def save_memo(
 
         memo_docx_path: Optional[str] = None
         if export_docx:
-            docx_out = render_memo_docx(markdown, run_dir / "memo.docx", base_dir=run_dir)
+            docx_out = render_memo_docx(
+                markdown,
+                run_dir / "memo.docx",
+                base_dir=run_dir,
+                root_dir=ROOT_DIR,
+            )
             memo_docx_path = str(docx_out)
 
         needs_revision = not bool(check_report["ok"])
@@ -1091,9 +1210,9 @@ def weekly_analyst_memo(
     return (
         f"Bạn là Analyst Agent phụ trách viết **Weekly Analyst Memo** cho site `{clean_site}` "
         f"trong khoảng ngày `{date_from}` → `{date_to}`.\n\n"
-        "Hãy thực hiện tuần tự bằng các MCP tools có sẵn (`get_schema`, `get_site_context`, "
-        "`compare_periods`, `decompose_change`, `query_data`, `calc`) — tuyệt đối KHÔNG tính nhẩm "
-        "và KHÔNG bịa số ngoài `ToolLedger`.\n"
+        "Hãy thực hiện tuần tự bằng các MCP tools có sẵn (`get_schema(site_id=..., reset_ledger=True)` khi bắt đầu kỳ mới, "
+        "`get_site_context`, `compare_periods`, `decompose_change`, `query_data`, `calc`, `plot_chart`) — "
+        "tuyệt đối KHÔNG tính nhẩm và KHÔNG bịa số ngoài `ToolLedger`.\n"
         "Khi hoàn tất bản nháp, hãy gọi `save_memo(markdown=..., site_id='"
         f"{clean_site}', export_docx=True)`. Nếu `verify_numbers.unmatched` không rỗng, "
         "hãy sửa lại số liệu (hoặc tính qua `calc`) và gọi `save_memo` lại tối đa **2 vòng**.\n\n"

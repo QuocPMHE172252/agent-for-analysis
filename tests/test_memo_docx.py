@@ -181,3 +181,89 @@ def test_mcp_save_memo_and_weekly_analyst_memo_prompt(tmp_path: Path):
     assert "2026-11-02" in prompt_txt
     assert "2026-11-15" in prompt_txt
     assert "retention_proxy" in prompt_txt
+
+
+def test_render_memo_docx_image_security_aspect_keep_with_next_nested_inline_and_bullets(tmp_path: Path):
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+
+    run_dir = tmp_path / "out" / "memo_run"
+    charts_dir = run_dir / "charts"
+    charts_dir.mkdir(parents=True)
+
+    # 1. Valid wide image relative to base_dir
+    wide_png = charts_dir / "wide.png"
+    Image.new("RGB", (800, 400), color=(11, 61, 145)).save(wide_png)
+
+    # 2. Valid tall portrait image (400x1200) -> height clamped to <= 6.8" (width <= 2.27")
+    tall_png = charts_dir / "tall.png"
+    Image.new("RGB", (400, 1200), color=(217, 95, 2)).save(tall_png)
+
+    # 3. Valid image under root_dir/out/other_run/charts/
+    other_charts = tmp_path / "out" / "other_run" / "charts"
+    other_charts.mkdir(parents=True)
+    other_png = other_charts / "shared.png"
+    Image.new("RGB", (600, 300), color=(30, 126, 52)).save(other_png)
+
+    # 4. Forbidden image outside allowed roots (both traversal and outside absolute path)
+    outside_dir = tmp_path / "outside_secret"
+    outside_dir.mkdir()
+    secret_png = outside_dir / "secret.png"
+    Image.new("RGB", (200, 200), color=(192, 0, 0)).save(secret_png)
+
+    memo_md = (
+        "# Kiểm tra render Memo DOCX\n\n"
+        "Đoạn có **`[SỐ LIỆU]`**, **`robust == False`**, *Ghi chú: `user_views` là user-box-days.* và *`user_clicks`*.\n\n"
+        "- Cấp 1 với **`[GIẢ THUYẾT]`**\n"
+        "  - Cấp 2 kiểm tra độ thụt\n"
+        "    - Cấp 3 chi tiết con\n\n"
+        "![Ảnh ngang chuẩn](charts/wide.png)\n\n"
+        "![Ảnh dọc giới hạn chiều cao](charts/tall.png)\n\n"
+        "![Ảnh từ root_dir out](<out/other_run/charts/shared.png> \"title\")\n\n"
+        "![Chặn traversal](../../outside_secret/secret.png)\n\n"
+        f"![Chặn absolute ngoài root]({secret_png.as_posix()})\n"
+    )
+    out_docx = run_dir / "memo.docx"
+    saved = render_memo_docx(memo_md, out_docx, base_dir=run_dir, root_dir=tmp_path)
+    assert saved.exists()
+
+    doc = Document(str(saved))
+
+    # Only the 3 allowed images should be embedded
+    assert len(doc.inline_shapes) == 3
+    tall_shape = doc.inline_shapes[1]
+    assert tall_shape.height.inches <= 6.81
+    assert tall_shape.width.inches <= 2.30
+
+    # Image paragraphs centered and keep_with_next=True; captions centered
+    img_paras = [p for p in doc.paragraphs if p._element.xpath(".//w:drawing")]
+    assert len(img_paras) == 3
+    for p in img_paras:
+        assert p.alignment == WD_ALIGN_PARAGRAPH.CENTER
+        assert p.paragraph_format.keep_with_next is True
+
+    cap_paras = [p for p in doc.paragraphs if p.text.startswith("Ảnh ")]
+    assert len(cap_paras) == 3
+    for p in cap_paras:
+        assert p.alignment == WD_ALIGN_PARAGRAPH.CENTER
+
+    # Blocked images emit missing placeholders
+    all_text = "\n".join(p.text for p in doc.paragraphs)
+    assert all_text.count("[Không tìm thấy ảnh:") == 2
+
+    # Zero literal backticks left inside rendered paragraphs
+    assert "`" not in all_text
+    assert "[SỐ LIỆU]" in all_text
+    assert "robust == False" in all_text
+    assert "user_views" in all_text
+    assert "user_clicks" in all_text
+
+    # 3-level bullets map properly with Segoe UI font
+    b1 = [p for p in doc.paragraphs if p.style.name == "List Bullet"]
+    b2 = [p for p in doc.paragraphs if p.style.name == "List Bullet 2"]
+    b3 = [p for p in doc.paragraphs if p.style.name == "List Bullet 3"]
+    assert len(b1) == 1
+    assert len(b2) == 1
+    assert len(b3) == 1
+    for st_name in ("List Bullet", "List Bullet 2", "List Bullet 3", "List Number"):
+        if st_name in doc.styles:
+            assert doc.styles[st_name].font.name == "Segoe UI"
