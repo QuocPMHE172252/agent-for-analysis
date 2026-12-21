@@ -1,6 +1,7 @@
 """Analysis toolkit (Phase 2-Lite): envelope, ledger, sql_guard, query, calc, compare, context."""
 
 from report_agent.toolkit.calc import CalcError, calc, safe_eval_expr
+from report_agent.toolkit.charts import PlotChartRequest, load_chart_palette, plot_chart
 from report_agent.toolkit.compare import compare_periods, decompose_change
 from report_agent.toolkit.context import get_site_context
 from report_agent.toolkit.envelope import (
@@ -31,6 +32,7 @@ __all__ = [
     "SqlGuardError",
     "LedgerEntry",
     "LedgerNumber",
+    "PlotChartRequest",
     "ToolLedger",
     "ToolResult",
     "build_number_variants",
@@ -41,7 +43,9 @@ __all__ = [
     "get_schema",
     "get_site_context",
     "get_standard_caveats",
+    "load_chart_palette",
     "load_metric_dictionary",
+    "plot_chart",
     "query_data",
     "safe_eval_expr",
     "sanitize_json_value",

@@ -23,8 +23,8 @@ class MemoVerificationError(ValueError):
 
 # Patterns masked out (replaced with spaces of equal length to preserve alignment)
 _MASK_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # Markdown images and URLs
-    re.compile(r"!\[[^\]]*\]\([^)]+\)"),
+    # Markdown image paths (keep alt text scannable) and URLs
+    re.compile(r"\]\([^)]+\)"),
     re.compile(r"https?://\S+"),
     # Tool call IDs like c-0001, c-0012
     re.compile(r"\bc-\d{3,}\b", re.IGNORECASE),

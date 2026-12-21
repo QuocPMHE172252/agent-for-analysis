@@ -1,0 +1,900 @@
+"""Tests for Step 1: ToolLedger in-memory cache, verify_numbers alt-text scan, and toolkit.charts."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from report_agent.charts import generate_all_charts
+from report_agent.memo import verify_numbers
+from report_agent.toolkit import (
+    PlotChartRequest,
+    ToolLedger,
+    ToolResult,
+    calc,
+    compare_periods,
+    decompose_change,
+    load_chart_palette,
+    plot_chart,
+    query_data,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+GOLDEN_STORE_ROOT = ROOT / "data" / "store"
+W1_FROM, W1_TO = "2026-11-02", "2026-11-08"
+W2_FROM, W2_TO = "2026-11-09", "2026-11-15"
+
+
+def _assert_valid_png(chart_path_str: str) -> tuple[int, int]:
+    p = Path(chart_path_str)
+    assert p.exists()
+    assert p.stat().st_size > 10_000
+    with Image.open(p) as im:
+        assert im.format == "PNG"
+        dpi = im.info.get("dpi")
+        assert dpi is not None
+        assert dpi[0] == pytest.approx(200.0, abs=1.0)
+        assert dpi[1] == pytest.approx(200.0, abs=1.0)
+        return im.size
+
+
+# ---------------------------------------------------------------------------
+# 1. Golden Chart 1: Mobile waterfall (top_n=6 -> 8 bars)
+# ---------------------------------------------------------------------------
+
+
+def test_plot_golden_chart1_mobile_waterfall_from_ledger_top_n_6_yields_8_bars(tmp_path: Path):
+    ledger = ToolLedger(session_id="chart1-golden")
+    dec = decompose_change(
+        "thanhnien",
+        W1_FROM,
+        W1_TO,
+        W2_FROM,
+        W2_TO,
+        device="mob",
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert dec.status == "ok"
+
+    res = plot_chart(
+        chart_type="waterfall_contrib",
+        site_id="thanhnien",
+        source_call_id=dec.call_id,
+        y_fields=["click_per_day_delta"],
+        top_n=6,
+        title="Mobile giảm 1,606 click/ngày (-5.60%): cả box ALG lẫn BTV đều kéo giảm",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert res.status == "ok", res.error
+    _assert_valid_png(res.data["chart_path"])
+
+    pts = res.data["plotted_data"]["series"][0]["points"]
+    assert len(pts) == 8
+    other_pt = next(p for p in pts if p["x"] == "other_grouped")
+    assert other_pt["label"] == "Nhóm còn lại (4 box)"
+    assert pts[-1]["x"] == "total"
+
+    # Waterfall sum must close exactly to net total
+    non_total_sum = sum(float(p["y"]) for p in pts if p["x"] != "total")
+    assert non_total_sum == pytest.approx(float(pts[-1]["y"]), abs=1e-6)
+
+    # Folded sum must be recorded in ToolLedger
+    other_sum = float(res.data["plotted_data"]["summary_values"]["other_grouped_sum"])
+    assert other_sum == pytest.approx(float(other_pt["y"]), abs=1e-6)
+    assert ledger.contains_value(other_sum, tol=1e-6)
+
+    # Boss-facing fields must have zero call_id or internal tool/table names
+    for field_name in ("title", "subtitle", "footnote", "markdown_embed"):
+        text = str(res.data[field_name])
+        assert not re.search(r"\bc-\d{3,}\b", text, re.IGNORECASE), text
+        for forbidden in ("decompose_change", "compare_periods", "query_data", "box_daily", "site_daily"):
+            assert forbidden not in text.lower(), text
+    assert "\\" not in res.data["relative_path"]
+    assert "\\" not in res.data["markdown_embed"]
+
+
+# ---------------------------------------------------------------------------
+# 2. Synthetic waterfall unmapped residual closure
+# ---------------------------------------------------------------------------
+
+
+def test_plot_waterfall_closes_unmapped_residual_to_zero(tmp_path: Path):
+    ledger = ToolLedger(session_id="wf-residual")
+    dec_cid = ledger.next_call_id()
+    fake_dec = ToolResult(
+        status="ok",
+        call_id=dec_cid,
+        tool="decompose_change",
+        params={"site_id": "thanhnien", "device": "mob"},
+        data={
+            "site_id": "thanhnien",
+            "device": "mob",
+            "period_a": {"from": "2026-11-02", "to": "2026-11-08", "days": 7},
+            "period_b": {"from": "2026-11-09", "to": "2026-11-15", "days": 7},
+            "total_detail_click_per_day_a": 10000.0,
+            "total_detail_click_per_day_b": 9000.0,
+            "total_detail_click_per_day_delta": -1000.0,
+            "total_detail_click_wow_pct": -10.0,
+            "total_contrib_pp": -10.0,
+            "unmapped_contrib_pp": -1.5,
+            "movers": [
+                {"box_id": "foryou2", "display_name": "Dành cho bạn - bot (ALG)", "click_per_day_delta": -600.0, "contrib_pp": -6.0},
+                {"box_id": "related_btv", "display_name": "Tin liên quan (BTV)", "click_per_day_delta": -250.0, "contrib_pp": -2.5},
+            ],
+        },
+        row_count=2,
+    )
+    ledger.record(fake_dec)
+
+    res = plot_chart(
+        chart_type="waterfall_contrib",
+        site_id="thanhnien",
+        source_call_id=dec_cid,
+        y_fields=["click_per_day_delta"],
+        title="Phân rã biến động có box chưa map khép kín sai số về không",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+    )
+    assert res.status == "ok", res.error
+    _assert_valid_png(res.data["chart_path"])
+
+    pts = res.data["plotted_data"]["series"][0]["points"]
+    unm = [p for p in pts if p["x"] == "unmapped"]
+    assert len(unm) == 1
+    assert unm[0]["y"] == pytest.approx(-150.0, abs=1e-6)
+    assert unm[0]["contrib_pp"] == pytest.approx(-1.5, abs=1e-6)
+    total_non_agg = sum(float(p["y"]) for p in pts if p["x"] != "total")
+    assert total_non_agg == pytest.approx(-1000.0, abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 3. Golden Chart 2: foryou1 spike 12/11 via SQL & highlight_x
+# ---------------------------------------------------------------------------
+
+
+def test_plot_golden_chart2_foryou1_spike_1211_via_sql_and_highlight_x(tmp_path: Path):
+    ledger = ToolLedger(session_id="chart2-golden")
+    sql = (
+        "SELECT date, device, SUM(clicks) AS clicks "
+        "FROM box_daily "
+        "WHERE box_id = 'foryou1' AND device IN ('mob','pc') "
+        "AND date BETWEEN DATE '2026-11-02' AND DATE '2026-11-15' "
+        "GROUP BY date, device ORDER BY date, device"
+    )
+    res = plot_chart(
+        chart_type="line_trend",
+        site_id="thanhnien",
+        sql=sql,
+        x_field="date",
+        y_fields=["clicks"],
+        series_field="device",
+        split_date="2026-11-09",
+        highlight_x=["2026-11-05", "2026-11-12"],
+        title="Dành cho bạn - top tăng vọt đồng pha ngày 12/11 trên cả Mobile và PC",
+        footnote="Thiếu dữ liệu nền nhiều tuần nên cần xác nhận sự kiện biên tập hoặc release ngày 12/11.",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert res.status == "ok", res.error
+    _assert_valid_png(res.data["chart_path"])
+    assert res.data["source_mode"] == "sql"
+    assert res.data["layout"] == "2x1"
+    assert res.data["split_marker"] == "x=6.5"
+
+    by_series = {s["name"]: {p["x"]: p for p in s["points"]} for s in res.data["plotted_data"]["series"]}
+    mob_pts = by_series["Mobile Web"]
+    pc_pts = by_series["PC (Desktop)"]
+    assert mob_pts["2026-11-05"]["highlighted"] is True
+    assert mob_pts["2026-11-12"]["highlighted"] is True
+    assert mob_pts["2026-11-05"]["y"] == pytest.approx(5146.0, abs=1.0)
+    assert mob_pts["2026-11-12"]["y"] == pytest.approx(9429.0, abs=1.0)
+    assert pc_pts["2026-11-05"]["y"] == pytest.approx(556.0, abs=1.0)
+    assert pc_pts["2026-11-12"]["y"] == pytest.approx(1114.0, abs=1.0)
+
+
+# ---------------------------------------------------------------------------
+# 4. Golden Chart 3: PC BTV vs ALG grouped_bar (2 metrics + delta_pp)
+# ---------------------------------------------------------------------------
+
+
+def test_plot_golden_chart3_pc_btv_vs_alg_grouped_bar_two_metrics_and_delta_pp(tmp_path: Path):
+    ledger = ToolLedger(session_id="chart3-golden")
+    cmp_res = compare_periods(
+        "thanhnien",
+        W1_FROM,
+        W1_TO,
+        W2_FROM,
+        W2_TO,
+        group_by="box",
+        device="pc",
+        box_ids=["related_btv", "related_alg"],
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert cmp_res.status == "ok"
+
+    # Without calc(), ratio claims 5.78x / 6.0x in title MUST be blocked before writing PNG
+    title = "Trên PC, Tin liên quan BTV vượt ALG 5.78x CTR và gần 6.0x click/ngày"
+    blocked = plot_chart(
+        chart_type="grouped_bar",
+        site_id="thanhnien",
+        source_call_id=cmp_res.call_id,
+        y_fields=["clicks_per_day", "ctr_pct"],
+        title=title,
+        out_dir=str(tmp_path / "blocked"),
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert blocked.status == "error"
+    assert "5.78x" in (blocked.error or "")
+    assert not (tmp_path / "blocked").exists()
+
+    # Compute ratios explicitly via calc() -> now ledger approves
+    rows_by_id = {r["box_id"]: r for r in cmp_res.data["rows"]}
+    r_ctr = calc(
+        f"round({rows_by_id['related_btv']['ctr_pct']} / {rows_by_id['related_alg']['ctr_pct']}, 2)",
+        inputs=[cmp_res.call_id],
+        ledger=ledger,
+    )
+    r_cpd = calc(
+        f"round({rows_by_id['related_btv']['period_b']['clicks_per_day']} / {rows_by_id['related_alg']['period_b']['clicks_per_day']}, 1)",
+        inputs=[cmp_res.call_id],
+        ledger=ledger,
+    )
+    assert r_ctr.status == "ok" and r_cpd.status == "ok"
+
+    ok = plot_chart(
+        chart_type="grouped_bar",
+        site_id="thanhnien",
+        source_call_id=cmp_res.call_id,
+        y_fields=["clicks_per_day", "ctr_pct"],
+        title=title,
+        out_dir=str(tmp_path / "ok"),
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert ok.status == "ok", ok.error
+    _assert_valid_png(ok.data["chart_path"])
+    assert ok.data["layout"] == "1x2"
+    panels = ok.data["plotted_data"]["panels"]
+    assert len(panels) == 2
+    ctr_panel = panels[1]
+    assert ctr_panel["metric"] == "ctr_pct"
+    assert all(str(b["text"]).endswith("pp") for b in ctr_panel["badges"])
+
+
+# ---------------------------------------------------------------------------
+# 5. compare_periods all 3 group_by modes + multi-device disambiguation
+# ---------------------------------------------------------------------------
+
+
+def test_plot_compare_periods_all_group_by_modes_and_multi_device_labels(tmp_path: Path):
+    ledger = ToolLedger(session_id="cmp-modes")
+
+    r_site = compare_periods(
+        "thanhnien", W1_FROM, W1_TO, W2_FROM, W2_TO, group_by="site", ledger=ledger, store_root=GOLDEN_STORE_ROOT
+    )
+    p_site = plot_chart(
+        chart_type="grouped_bar",
+        site_id="thanhnien",
+        source_call_id=r_site.call_id,
+        title="So sánh Pageviews mỗi ngày toàn site giữa hai tuần",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+    )
+    assert p_site.status == "ok", p_site.error
+    _assert_valid_png(p_site.data["chart_path"])
+
+    r_dev = compare_periods(
+        "thanhnien", W1_FROM, W1_TO, W2_FROM, W2_TO, group_by="device", ledger=ledger, store_root=GOLDEN_STORE_ROOT
+    )
+    p_dev = plot_chart(
+        chart_type="grouped_bar",
+        site_id="thanhnien",
+        source_call_id=r_dev.call_id,
+        y_fields=["clicks_per_day", "ctr_pct"],
+        title="So sánh Click mỗi ngày và CTR theo thiết bị",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+    )
+    assert p_dev.status == "ok", p_dev.error
+    _assert_valid_png(p_dev.data["chart_path"])
+
+    r_box_both = compare_periods(
+        "thanhnien",
+        W1_FROM,
+        W1_TO,
+        W2_FROM,
+        W2_TO,
+        group_by="box",
+        box_ids=["related_btv", "foryou2"],
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    p_box = plot_chart(
+        chart_type="grouped_bar",
+        site_id="thanhnien",
+        source_call_id=r_box_both.call_id,
+        y_fields=["clicks_per_day"],
+        title="So sánh đa thiết bị không trùng nhãn giữa PC và Mobile",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+    )
+    assert p_box.status == "ok", p_box.error
+    cats = p_box.data["plotted_data"]["categories"]
+    assert len(cats) == 4
+    assert len(set(cats)) == 4
+    assert any("(PC)" in c for c in cats)
+    assert any("(Mob)" in c for c in cats)
+
+    # Filtered metrics -> requesting missing key returns clear error
+    r_filtered = compare_periods(
+        "thanhnien",
+        W1_FROM,
+        W1_TO,
+        W2_FROM,
+        W2_TO,
+        group_by="box",
+        device="pc",
+        metrics=["clicks_per_day"],
+        box_ids=["related_btv"],
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    p_missing = plot_chart(
+        chart_type="grouped_bar",
+        site_id="thanhnien",
+        source_call_id=r_filtered.call_id,
+        y_fields=["ctr_pct"],
+        title="Yêu cầu metric bị thiếu sau khi lọc metrics",
+        out_dir=str(tmp_path / "missing"),
+        ledger=ledger,
+    )
+    assert p_missing.status == "error"
+    assert "ctr_pct" in (p_missing.error or "")
+    assert "clicks_per_day" in (p_missing.error or "")
+
+
+# ---------------------------------------------------------------------------
+# 6. Zero LLM Math gate on title/subtitle/footnote + verify_numbers alt-text
+# ---------------------------------------------------------------------------
+
+
+def test_plot_rejects_unverified_numbers_in_title_subtitle_footnote(tmp_path: Path):
+    ledger = ToolLedger(session_id="zero-math")
+    r_dev = compare_periods(
+        "thanhnien", W1_FROM, W1_TO, W2_FROM, W2_TO, group_by="device", ledger=ledger, store_root=GOLDEN_STORE_ROOT
+    )
+
+    bad_title = plot_chart(
+        chart_type="grouped_bar",
+        site_id="thanhnien",
+        source_call_id=r_dev.call_id,
+        title="Hiệu quả vượt trội gấp 5.78x và tăng 999 click mỗi ngày",
+        out_dir=str(tmp_path / "t"),
+        ledger=ledger,
+    )
+    assert bad_title.status == "error"
+    assert not (tmp_path / "t").exists()
+
+    bad_sub = plot_chart(
+        chart_type="grouped_bar",
+        site_id="thanhnien",
+        source_call_id=r_dev.call_id,
+        title="So sánh Click mỗi ngày theo thiết bị giữa hai tuần",
+        subtitle="Ước tính tăng 888.88% bất thường",
+        out_dir=str(tmp_path / "s"),
+        ledger=ledger,
+    )
+    assert bad_sub.status == "error"
+    assert not (tmp_path / "s").exists()
+
+    bad_fn = plot_chart(
+        chart_type="grouped_bar",
+        site_id="thanhnien",
+        source_call_id=r_dev.call_id,
+        title="So sánh Click mỗi ngày theo thiết bị giữa hai tuần",
+        footnote="Ghi chú kiểm tra con số bịa 777 click",
+        out_dir=str(tmp_path / "f"),
+        ledger=ledger,
+    )
+    assert bad_fn.status == "error"
+    assert not (tmp_path / "f").exists()
+
+    # verify_numbers must now catch fabricated numbers inside ![alt](path) while masking path
+    check = verify_numbers(
+        "![Biểu đồ bịa tăng 77.77%](charts/fig1_1234.png)\n![](charts/fig2_5678.png)",
+        ledger,
+    )
+    assert check["ok"] is False
+    assert [u["token"] for u in check["unmatched"]] == ["77.77%"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Strip call_ids and internal tool/table names
+# ---------------------------------------------------------------------------
+
+
+def test_plot_strips_call_ids_and_internal_tool_names_from_footnote_and_embed(tmp_path: Path):
+    ledger = ToolLedger(session_id="strip-refs")
+    dec = decompose_change(
+        "thanhnien",
+        W1_FROM,
+        W1_TO,
+        W2_FROM,
+        W2_TO,
+        device="mob",
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    res = plot_chart(
+        chart_type="waterfall_contrib",
+        site_id="thanhnien",
+        source_call_id=dec.call_id,
+        title="Biến động Mobile theo dữ liệu decompose_change (c-0001) từ box_daily",
+        footnote="Nguồn: compare_periods query_data c-0003 trên site_daily và box_daily.",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+    )
+    assert res.status == "ok", res.error
+    _assert_valid_png(res.data["chart_path"])
+    for key in ("title", "subtitle", "footnote", "markdown_embed"):
+        val = str(res.data[key])
+        assert not re.search(r"\bc-\d{3,}\b", val, re.IGNORECASE), f"{key}: {val}"
+        for tok in ("decompose_change", "compare_periods", "query_data", "box_daily", "site_daily"):
+            assert tok not in val.lower(), f"{key}: {val}"
+
+
+# ---------------------------------------------------------------------------
+# 8. horizontal_bar ranking & diverging with n/m handling
+# ---------------------------------------------------------------------------
+
+
+def test_plot_horizontal_bar_ranking_and_diverging_with_nm_handling(tmp_path: Path):
+    ledger = ToolLedger(session_id="hbar")
+    cmp_box = compare_periods(
+        "thanhnien",
+        W1_FROM,
+        W1_TO,
+        W2_FROM,
+        W2_TO,
+        group_by="box",
+        device="mob",
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    # Ranking (all positive clicks_per_day from period_b)
+    r_rank = plot_chart(
+        chart_type="horizontal_bar",
+        site_id="thanhnien",
+        source_call_id=cmp_box.call_id,
+        y_fields=["clicks_per_day"],
+        title="Xếp hạng Click mỗi ngày của các box trên Mobile",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+    )
+    assert r_rank.status == "ok", r_rank.error
+    _assert_valid_png(r_rank.data["chart_path"])
+
+    # Diverging with synthetic n/m row
+    synth_cid = ledger.next_call_id()
+    ledger.record(
+        ToolResult(
+            status="ok",
+            call_id=synth_cid,
+            tool="compare_periods",
+            params={"group_by": "box"},
+            data={
+                "site_id": "thanhnien",
+                "group_by": "box",
+                "period_a": {"from": W1_FROM, "to": W1_TO, "days": 7},
+                "period_b": {"from": W2_FROM, "to": W2_TO, "days": 7},
+                "rows": [
+                    {"device": "mob", "box_id": "foryou1", "display_name": "Foryou1", "click_wow_pct": 12.5, "delta_pct": {"clicks_per_day": 12.5}},
+                    {"device": "mob", "box_id": "foryou2", "display_name": "Foryou2", "click_wow_pct": -8.3, "delta_pct": {"clicks_per_day": -8.3}},
+                    {"device": "mob", "box_id": "dongsukien", "display_name": "Dòng sự kiện", "click_wow_pct": None, "delta_pct": {"clicks_per_day": None}},
+                ],
+            },
+            row_count=3,
+        )
+    )
+    r_div = plot_chart(
+        chart_type="horizontal_bar",
+        site_id="thanhnien",
+        source_call_id=synth_cid,
+        y_fields=["click_wow_pct"],
+        title="So sánh tăng giảm WoW giữa các box có xử lý nhóm thiếu dữ liệu",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+    )
+    assert r_div.status == "ok", r_div.error
+    _assert_valid_png(r_div.data["chart_path"])
+    assert len(r_div.data["plotted_data"]["series"][0]["points"]) == 2
+    assert "n/m" in r_div.data["footnote"].lower()
+
+
+# ---------------------------------------------------------------------------
+# 9. stacked_bar percent_100 and absolute record shares in ToolLedger
+# ---------------------------------------------------------------------------
+
+
+def test_plot_stacked_bar_percent_100_and_absolute_records_shares_in_ledger(tmp_path: Path):
+    ledger = ToolLedger(session_id="stacked")
+    q_cid = ledger.next_call_id()
+    ledger.record(
+        ToolResult(
+            status="ok",
+            call_id=q_cid,
+            tool="query_data",
+            params={},
+            data={
+                "columns": ["device", "chart3_group", "clicks"],
+                "rows": [
+                    {"device": "pc", "chart3_group": "Box rec ở Detail", "clicks": 600.0},
+                    {"device": "pc", "chart3_group": "Home", "clicks": 360.0},
+                    {"device": "pc", "chart3_group": "Other_Site", "clicks": 40.0},
+                    {"device": "mob", "chart3_group": "Box rec ở Detail", "clicks": 700.0},
+                    {"device": "mob", "chart3_group": "Home", "clicks": 270.0},
+                    {"device": "mob", "chart3_group": "Other_Site", "clicks": 30.0},
+                ],
+            },
+            row_count=6,
+        )
+    )
+    r_pct = plot_chart(
+        chart_type="stacked_bar",
+        site_id="thanhnien",
+        source_call_id=q_cid,
+        x_field="device",
+        y_fields=["clicks"],
+        series_field="chart3_group",
+        value_format="pct",
+        title="Cơ cấu tỷ trọng click theo nhóm vị trí trên PC và Mobile",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+    )
+    assert r_pct.status == "ok", r_pct.error
+    _assert_valid_png(r_pct.data["chart_path"])
+    assert r_pct.data["plotted_data"]["stack_mode"] == "percent_100"
+    # Even thin slice (4.0% / 3.0% < 6%) is logged in ToolLedger
+    assert ledger.contains_value(4.0, tol=1e-6)
+    assert ledger.contains_value(3.0, tol=1e-6)
+    assert ledger.contains_value(60.0, tol=1e-6)
+
+    r_abs = plot_chart(
+        chart_type="stacked_bar",
+        site_id="thanhnien",
+        source_call_id=q_cid,
+        x_field="device",
+        y_fields=["clicks"],
+        series_field="chart3_group",
+        value_format="int",
+        title="Tổng số lượt click tuyệt đối theo nhóm vị trí thiết bị",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+    )
+    assert r_abs.status == "ok", r_abs.error
+    _assert_valid_png(r_abs.data["chart_path"])
+    assert r_abs.data["plotted_data"]["stack_mode"] == "absolute"
+    assert ledger.contains_value(1000.0, tol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 10. line_trend arbitrary N days (5d & 21d) and optional split_date
+# ---------------------------------------------------------------------------
+
+
+def test_plot_line_trend_arbitrary_n_days_and_optional_split_date(tmp_path: Path):
+    ledger = ToolLedger(session_id="line-ndays")
+    # 5 days without split_date
+    r5 = plot_chart(
+        chart_type="line_trend",
+        site_id="thanhnien",
+        sql=(
+            "SELECT date, SUM(clicks) AS clicks FROM box_daily "
+            "WHERE device = 'mob' AND date BETWEEN DATE '2026-11-02' AND DATE '2026-11-06' "
+            "GROUP BY date ORDER BY date"
+        ),
+        x_field="date",
+        y_fields=["clicks"],
+        title="Diễn biến tổng click Mobile trong giai đoạn năm ngày đầu kỳ",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert r5.status == "ok", r5.error
+    _assert_valid_png(r5.data["chart_path"])
+    assert "split_marker" not in r5.data
+    assert len(r5.data["plotted_data"]["categories"]) == 5
+
+    # 21 synthetic days with split_date on day 11 (index 10 -> x=9.5)
+    q21 = ledger.next_call_id()
+    rows21 = [
+        {"date": f"2026-11-{d:02d}", "clicks": 1000.0 + d * 25.0}
+        for d in range(1, 22)
+    ]
+    ledger.record(
+        ToolResult(
+            status="ok",
+            call_id=q21,
+            tool="query_data",
+            params={},
+            data={"columns": ["date", "clicks"], "rows": rows21},
+            row_count=21,
+        )
+    )
+    r21 = plot_chart(
+        chart_type="line_trend",
+        site_id="thanhnien",
+        source_call_id=q21,
+        x_field="date",
+        y_fields=["clicks"],
+        split_date="2026-11-11",
+        title="Xu hướng chuỗi dài nhiều ngày có vạch chia kỳ động",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+    )
+    assert r21.status == "ok", r21.error
+    _assert_valid_png(r21.data["chart_path"])
+    assert r21.data["split_marker"] == "x=9.5"
+
+
+# ---------------------------------------------------------------------------
+# 11. SQL guard enforcement & truncated rejection
+# ---------------------------------------------------------------------------
+
+
+def test_plot_chart_sql_source_enforces_sql_guard_and_rejects_truncated(tmp_path: Path):
+    ledger = ToolLedger(session_id="sql-guard")
+    for bad_sql in (
+        "DROP TABLE box_daily",
+        "SELECT * FROM read_csv('C:/Windows/win.ini')",
+        "SELECT 1 AS a; SELECT 2 AS b",
+    ):
+        res = plot_chart(
+            chart_type="line_trend",
+            site_id="thanhnien",
+            sql=bad_sql,
+            title="Kiểm tra chặn truy vấn SQL nguy hiểm không an toàn",
+            out_dir=str(tmp_path),
+            ledger=ledger,
+            store_root=GOLDEN_STORE_ROOT,
+        )
+        assert res.status == "error"
+        assert "sql_guard" in (res.error or "")
+
+    # Truncated query_data must be rejected
+    q_trunc = query_data(
+        "thanhnien",
+        "SELECT date, device, box_id, clicks FROM box_daily",
+        limit=5,
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert q_trunc.status == "ok" and q_trunc.truncated is True
+    r_trunc = plot_chart(
+        chart_type="line_trend",
+        site_id="thanhnien",
+        source_call_id=q_trunc.call_id,
+        x_field="date",
+        y_fields=["clicks"],
+        title="Từ chối vẽ biểu đồ khi dữ liệu truy vấn bị cắt dòng",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert r_trunc.status == "error"
+    assert "truncated" in (r_trunc.error or "").lower()
+
+
+# ---------------------------------------------------------------------------
+# 12. Ledger cache not serialized, FIFO cap=50, no dpi/pixel pollution
+# ---------------------------------------------------------------------------
+
+
+def test_plot_chart_ledger_cache_not_serialized_and_no_dpi_pollution(tmp_path: Path):
+    ledger = ToolLedger(session_id="cache-check")
+    dec = decompose_change(
+        "thanhnien", W1_FROM, W1_TO, W2_FROM, W2_TO, device="mob", ledger=ledger, store_root=GOLDEN_STORE_ROOT
+    )
+    res = plot_chart(
+        chart_type="waterfall_contrib",
+        site_id="thanhnien",
+        source_call_id=dec.call_id,
+        y_fields=["click_per_day_delta"],
+        top_n=6,
+        title="Kiểm tra không rò rỉ thông số ảnh vào bộ số kiểm toán",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+    )
+    assert res.status == "ok", res.error
+    w_px, h_px = _assert_valid_png(res.data["chart_path"])
+    assert "actual=" in res.data["render_spec"]
+    assert f"{w_px}x{h_px}px" in res.data["render_spec"]
+    assert "200dpi" in res.data["render_spec"]
+
+    # Ensure render metadata numbers never enter ToolResult.data numeric fields
+    for forbidden_key in ("dpi", "width_px", "height_px", "panel_count", "split_x"):
+        assert forbidden_key not in res.data
+    plot_entry = ledger.get_entry(res.call_id)
+    assert plot_entry is not None
+    plot_raw_vals = [n.raw for n in plot_entry.numbers]
+    assert 200.0 not in plot_raw_vals
+    assert float(w_px) not in plot_raw_vals
+    assert float(h_px) not in plot_raw_vals
+
+    # Save ledger -> JSON must NOT contain 'data' field on any entry
+    ledger_file = tmp_path / "tool_ledger.json"
+    ledger.save(ledger_file)
+    raw_json = json.loads(ledger_file.read_text(encoding="utf-8"))
+    for entry_dict in raw_json["entries"]:
+        assert "data" not in entry_dict
+
+    # Reloaded ledger loses in-memory cache -> clear error message
+    reloaded = ToolLedger.load(ledger_file)
+    assert reloaded.get_data(dec.call_id) is None
+    r_miss = plot_chart(
+        chart_type="waterfall_contrib",
+        site_id="thanhnien",
+        source_call_id=dec.call_id,
+        title="Báo lỗi rõ ràng khi cache không còn trong bộ nhớ",
+        out_dir=str(tmp_path),
+        ledger=reloaded,
+    )
+    assert r_miss.status == "error"
+    assert "cache" in (r_miss.error or "").lower()
+
+    # FIFO cap at 50 cacheable entries
+    fifo_ledger = ToolLedger(session_id="fifo-50")
+    cids = []
+    for i in range(55):
+        cid = fifo_ledger.next_call_id()
+        cids.append(cid)
+        fifo_ledger.record(
+            ToolResult(
+                status="ok",
+                call_id=cid,
+                tool="query_data",
+                params={},
+                data={"columns": ["x"], "rows": [{"x": i}]},
+                row_count=1,
+            )
+        )
+    for old_cid in cids[:5]:
+        assert fifo_ledger.get_data(old_cid) is None
+    for kept_cid in cids[5:]:
+        assert fifo_ledger.get_data(kept_cid) is not None
+
+
+# ---------------------------------------------------------------------------
+# 13. Request validation, cwd independence, OO API check, legacy untouched
+# ---------------------------------------------------------------------------
+
+
+def test_plot_chart_validation_errors_xor_missing_cache_bad_title_and_top_n(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Exactly 16 flat fields on PlotChartRequest
+    assert len(PlotChartRequest.model_fields) == 16
+
+    ledger = ToolLedger(session_id="validation")
+    # XOR violations: neither or both
+    r_none = plot_chart(
+        chart_type="line_trend",
+        title="Tiêu đề đủ dài nhưng không truyền nguồn dữ liệu",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+    )
+    assert r_none.status == "error"
+    r_both = plot_chart(
+        chart_type="line_trend",
+        title="Tiêu đề đủ dài nhưng truyền đồng thời cả hai nguồn",
+        source_call_id="c-0001",
+        sql="SELECT 1 AS a",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+    )
+    assert r_both.status == "error"
+
+    # Bad title (< 12 chars or < 3 words)
+    assert plot_chart(chart_type="line_trend", title="Ngắn quá", sql="SELECT 1 AS a", ledger=ledger).status == "error"
+
+    # Bad top_n (bool / 1 / 16)
+    for bad_n in (True, 1, 16):
+        r_tn = plot_chart(
+            chart_type="waterfall_contrib",
+            title="Kiểm tra giới hạn tham số top_n ngoài khoảng hợp lệ",
+            sql="SELECT 1 AS a",
+            top_n=bad_n,  # type: ignore[arg-type]
+            ledger=ledger,
+        )
+        assert r_tn.status == "error"
+
+    # Path traversal blocked on site_id and run_id
+    assert (
+        plot_chart(
+            chart_type="line_trend",
+            site_id="../evil",
+            title="Kiểm tra chặn path traversal trên site_id",
+            sql="SELECT 1 AS a",
+            ledger=ledger,
+        ).status
+        == "error"
+    )
+    assert (
+        plot_chart(
+            chart_type="line_trend",
+            run_id="../evil",
+            title="Kiểm tra chặn path traversal trên run_id",
+            sql="SELECT 1 AS a",
+            ledger=ledger,
+        ).status
+        == "error"
+    )
+
+    # Missing cache entry
+    assert (
+        plot_chart(
+            chart_type="line_trend",
+            source_call_id="c-9999",
+            title="Kiểm tra lỗi khi source_call_id không tồn tại",
+            ledger=ledger,
+        ).status
+        == "error"
+    )
+
+    # Invalid highlight_x key rejected cleanly
+    q_cid = ledger.next_call_id()
+    ledger.record(
+        ToolResult(
+            status="ok",
+            call_id=q_cid,
+            tool="query_data",
+            params={},
+            data={"columns": ["date", "clicks"], "rows": [{"date": "2026-11-02", "clicks": 100.0}, {"date": "2026-11-03", "clicks": 120.0}]},
+            row_count=2,
+        )
+    )
+    r_hl = plot_chart(
+        chart_type="line_trend",
+        source_call_id=q_cid,
+        x_field="date",
+        y_fields=["clicks"],
+        highlight_x=["2026-12-31"],
+        title="Kiểm tra báo lỗi khi mốc highlight_x không có trong dữ liệu",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+    )
+    assert r_hl.status == "error"
+    assert "2026-12-31" in (r_hl.error or "")
+
+    # load_chart_palette is independent of cwd
+    monkeypatch.chdir(tmp_path)
+    pal = load_chart_palette()
+    assert pal["header_navy"] == "#0B3D91"
+    assert pal["accent_orange"] == "#D95F02"
+
+    # OO API invariant: toolkit/charts.py must never import matplotlib.pyplot
+    import ast
+
+    charts_src = (ROOT / "src" / "report_agent" / "toolkit" / "charts.py").read_text(encoding="utf-8")
+    tree = ast.parse(charts_src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert "pyplot" not in alias.name
+        elif isinstance(node, ast.ImportFrom):
+            assert "pyplot" not in (node.module or "")
+            for alias in node.names:
+                assert alias.name != "pyplot"
+
+    # Legacy generator still intact and callable
+    assert callable(generate_all_charts)

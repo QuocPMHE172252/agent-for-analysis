@@ -19,6 +19,9 @@ from report_agent.formatting import round_half_even
 
 DEFAULT_METRIC_DICT_PATH = Path(__file__).resolve().parents[3] / "knowledge" / "metric_dictionary.yaml"
 
+_CACHEABLE_TOOLS: frozenset[str] = frozenset({"query_data", "compare_periods", "decompose_change"})
+_MAX_RESULT_CACHE_ENTRIES: int = 50
+
 DEFAULT_METRIC_CAVEATS: tuple[str, ...] = (
     "User View / User Click cấp box (user_views, user_clicks) là user-box-days (cộng dồn qua box và ngày), KHÔNG phải số người dùng độc nhất (unique users).",
     "Exit View (%) tính theo trọng số Total View: sum(exit_view_rate * views) / sum(views) * 100.",
@@ -260,6 +263,7 @@ class ToolLedger:
         self.session_id: str = session_id or f"session-{uuid4().hex[:8]}"
         self.entries: list[LedgerEntry] = []
         self._counter: int = 0
+        self._result_cache: dict[str, tuple[str, Any]] = {}
 
     def next_call_id(self) -> str:
         """Allocate the next sequential call_id (e.g., 'c-0001')."""
@@ -280,6 +284,11 @@ class ToolLedger:
             numbers=numbers,
         )
         self.entries.append(entry)
+        if result.status == "ok" and result.tool in _CACHEABLE_TOOLS:
+            self._result_cache[result.call_id] = (result.tool, sanitize_json_value(result.data))
+            while len(self._result_cache) > _MAX_RESULT_CACHE_ENTRIES:
+                oldest_key = next(iter(self._result_cache))
+                self._result_cache.pop(oldest_key, None)
         return entry
 
     def get_entry(self, call_id: str) -> Optional[LedgerEntry]:
@@ -287,6 +296,11 @@ class ToolLedger:
             if entry.call_id == call_id:
                 return entry
         return None
+
+    def get_data(self, call_id: str) -> Optional[Any]:
+        """Return in-memory cached data payload for a cacheable tool call, if still retained."""
+        hit = self._result_cache.get(call_id)
+        return hit[1] if hit is not None else None
 
     def all_numbers(self) -> list[LedgerNumber]:
         out: list[LedgerNumber] = []
