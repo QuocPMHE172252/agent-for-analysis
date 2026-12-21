@@ -1,12 +1,18 @@
 # End-to-End Analytics Report Agent (`report-agent`)
 
-Hệ thống đa đầu báo (config-driven qua `knowledge/sites/<site_id>.yaml`, mặc định `thanhnien`) tự động nạp dữ liệu export từ Metabase (`.xlsx` hoặc `.csv`) cho kỳ báo cáo **14 ngày căn Thứ 2 – Chủ nhật (Tuần 1 vs Tuần 2)** (PC & Mobile Detail Page) và xuất trọn bộ:
-1. **Microsoft Word (`report.docx`)** — trình bày theo 5 mục mạch lạc, trang Landscape riêng cho 2 bảng KPI 12 cột, tô màu theo float gốc, thuận tiện đọc duyệt và copy-paste sang Canva.
-2. **PowerPoint 14 slides (`report.pptx`, khổ 16:9)** — xuất song song (mặc định `--format both`), đúng số liệu, không vỡ layout, thuận tiện thử Import PPTX trên Canva.
-3. **5 biểu đồ PNG (`charts/fig1_traffic.png` .. `fig5_divergence.png`, 200 DPI)** — tiêu đề và nhãn trục động theo kỳ.
-4. **Thư mục kiểm toán `audit/`** (`metrics_bundle.json`, `facts.json`, `findings.json`, `data_quality.json`, `run_manifest.json`, `llm_trace.json` khi dùng LLM, và 7 bảng `tables/*.csv`).
+Hệ thống đa đầu báo (config-driven qua `knowledge/sites/<site_id>.yaml`, mặc định `thanhnien`) hỗ trợ **2 chế độ đầu ra** trên dữ liệu export từ Metabase (`.xlsx` hoặc `.csv`, PC & Mobile Detail Page):
 
-> **Muốn chạy bằng AI Agent (không cần mở PowerShell)?** Xem hướng dẫn cài đặt đa nền tảng (Antigravity, Claude Desktop, Cursor, VS Code, Claude Code, n8n...) và 9 bộ prompt mẫu tại [`USER_GUIDE.md`](USER_GUIDE.md).
+* **Nhánh 1 — Pipeline báo cáo cố định 14 ngày** (`cli.py` hoặc MCP `generate_report`, căn Thứ 2 – Chủ nhật, Tuần 1 vs Tuần 2):
+  1. **Microsoft Word (`report.docx`)** — trình bày theo 5 mục mạch lạc, trang Landscape riêng cho 2 bảng KPI 12 cột, tô màu theo float gốc, thuận tiện đọc duyệt và copy-paste sang Canva.
+  2. **PowerPoint 14 slides (`report.pptx`, khổ 16:9)** — xuất song song (mặc định `--format both`), đúng số liệu, không vỡ layout, thuận tiện thử Import PPTX trên Canva.
+  3. **5 biểu đồ PNG (`charts/fig1_traffic.png` .. `fig5_divergence.png`, 200 DPI)** — tiêu đề và nhãn trục động theo kỳ.
+  4. **Thư mục kiểm toán `audit/`** (`metrics_bundle.json`, `facts.json`, `findings.json`, `data_quality.json`, `run_manifest.json`, `llm_trace.json` khi dùng LLM, và 7 bảng `tables/*.csv`).
+* **Nhánh 2 — Analyst Agent & Weekly Memo qua MCP** (`get_schema`, `query_data`, `compare_periods`, `decompose_change`, `calc`, `get_site_context`, `plot_chart`, `save_memo`):
+  * Tự điều tra theo `knowledge/analyst_playbook.md` trên kho CSV `data/store/<site_id>/` (DuckDB in-memory chỉ đọc có `sql_guard`).
+  * Vẽ biểu đồ động Canva-ready (200 DPI, 5 khuôn), kiểm định 100% số liệu bằng `ToolLedger` + `verify_numbers`.
+  * Xuất trọn bộ `memo.md`, `memo.docx`, `charts/`, `audit/tool_ledger.json` và `audit/memo_numbers_check.json`.
+
+> **Muốn chạy bằng AI Agent (không cần mở PowerShell)?** Xem hướng dẫn cài đặt đa nền tảng (Antigravity, Claude Desktop, Cursor, VS Code, Claude Code, n8n...) và **12 kịch bản prompt mẫu** tại [`USER_GUIDE.md`](USER_GUIDE.md).
 
 ---
 
@@ -15,7 +21,7 @@ Hệ thống đa đầu báo (config-driven qua `knowledge/sites/<site_id>.yaml`
 * **Python:** `3.11` (quản lý qua `uv` hoặc `.venv` tại thư mục gốc).
 * **Font bắt buộc trên Windows / Office:** Hệ thống sử dụng font **`Segoe UI`** làm chuẩn chung cho cả 5 biểu đồ PNG, tài liệu Word (`report.docx`) và 14 slides PowerPoint (`report.pptx`, cấu hình tại `knowledge/slide_spec.yaml`). Để hiển thị khớp từng dòng và không tràn khung khi mở file, máy đọc cần có sẵn font **Segoe UI** (mặc định có sẵn trên Windows 10/11).
 
-Cài đặt dependencies (nếu khởi tạo mới):
+Cài đặt dependencies (nếu khởi tạo mới — bao gồm cả `duckdb` phục vụ truy vấn SQL chỉ đọc `query_data` của nhánh Analyst):
 ```powershell
 uv sync
 ```
@@ -30,7 +36,7 @@ Copy-Item .env.example .env
 ```
 
 Các biến môi trường trong `.env`:
-* `GEMINI_API_KEY`: API key cho Google Gemini (`google-genai`). Bắt buộc khi chạy chế độ mặc định (có LLM); **không cần** khi chạy cờ `--no-llm`.
+* `GEMINI_API_KEY`: API key cho Google Gemini (`google-genai`). Bắt buộc khi chạy `cli.py` ở chế độ mặc định (không có `--no-llm`) hoặc MCP `generate_report(use_llm=True)`; **không cần** khi chạy `cli.py --no-llm`, MCP `generate_report` mặc định (`use_llm=False`), hoặc nhánh Analyst Memo (dùng LLM của chính AI Agent kết hợp lõi tính toán Python/DuckDB).
 * `GEMINI_MODEL`: Tên model Gemini (mặc định `gemini-2.5-flash`).
 * Tùy chọn tinh chỉnh Gemini API: `GEMINI_TIMEOUT_SEC` (mặc định `60`), `GEMINI_MAX_RETRIES` (mặc định `3`), `GEMINI_REQUEST_DELAY_SEC` (mặc định `1.0`), `GEMINI_THINKING_BUDGET` (`0` cho `gemini-2.5-flash`), `GEMINI_MAX_OUTPUT_TOKENS` (`2048`), hoặc `GEMINI_USE_VERTEXAI` / `GOOGLE_CLOUD_PROJECT` / `GOOGLE_CLOUD_LOCATION` / `GEMINI_BASE_URL` cho môi trường doanh nghiệp.
 * `DATA_DIR`: Thư mục mặc định tìm cặp file `.xlsx`/`.csv` (mặc định `data/golden`).
@@ -60,7 +66,7 @@ Các biến môi trường trong `.env`:
 | `--verify-strict` | Nâng cảnh báo ngày cuối W2 nạp dở dang (Gate #6, `< 50%` cùng-thứ W1) thành lỗi `FAIL`. |
 | `--legacy-notebook-compat` | In thêm bảng đối soát 1:1 với notebook gốc (`.mean()` Exit/Depth và nhóm ALG `_per` cũ vs định nghĩa sạch). |
 | `--dataset-tag` | Nhãn nguồn dữ liệu ghi vào `run_manifest.json`: `REAL` (mặc định) hoặc `SYNTHETIC`. |
-| `--period-notes` | Đường dẫn file Markdown ghi chú sự kiện/release kỳ chạy (mặc định `context/period_notes.md`). Lưu ý giữ `context/period_notes.md` gốc trống (chỉ chứa comment) nếu không muốn ghi chú cũ tự nạp cho mọi kỳ không truyền `--period-notes`. |
+| `--period-notes` | Đường dẫn file Markdown ghi chú sự kiện/release kỳ chạy (mặc định `None` — không tự nạp `context/period_notes.md`; nếu `context/period_notes.md` có nội dung mà không truyền `--period-notes`, pipeline chỉ in cảnh báo ra `stderr` và bỏ qua). Phải truyền tường minh `--period-notes <đường_dẫn>` để đưa ghi chú vào báo cáo. |
 | `--model` | Ghi đè `GEMINI_MODEL` cho lần chạy hiện tại (VD: `gemini-2.5-flash`, `gemini-2.5-pro`). |
 | `--llm-timeout` | Timeout (giây) cho mỗi lời gọi Gemini API. |
 | `--llm-delay` | Độ trễ giãn cách (giây) giữa các section khi gọi Gemini API (VD: `8` trên Free Tier). |
@@ -157,17 +163,24 @@ Dự án được bọc thành **MCP Server** (`src/report_agent/mcp_server.py`)
    .\.venv\Scripts\python.exe -m report_agent.mcp_server --transport streamable-http --host 127.0.0.1 --port 8000
    ```
 
-### 7 MCP Tools, 2 Resources & 1 Prompt được cung cấp
-* **Tools:** `list_sites`, `check_api_health`, `inspect_raw_boxes`, `inspect_data_coverage`, `generate_report`, `list_reports`, `query_report_facts`.
-* **Resources:** `report://sites`, `report://runs/{run_id}/manifest`.
-* **Prompt mẫu:** `weekly_report_workflow`.
+### 15 MCP Tools, 2 Resources & 2 Prompts (2 nhánh quy trình)
+* **Nhánh 1 — Pipeline báo cáo 14 ngày (7 tools, đọc trực tiếp từ `data_dir` hoặc `web_files` + `box_files`):** `list_sites`, `check_api_health`, `inspect_raw_boxes`, `inspect_data_coverage`, `generate_report` *(mặc định `use_llm=False`, `verify_strict=False`, `output_format="both"`)*, `list_reports` *(chỉ quét kỳ có `audit/run_manifest.json`)*, `query_report_facts`.
+* **Nhánh 2 — Analyst Agent & Weekly Memo (8 tools, đọc kho CSV `data/store/<site_id>/` và ghi sổ kiểm toán phiên `ToolLedger`):** `get_schema` *(hỗ trợ `reset_ledger=True` khi bắt đầu phiên/kỳ mới)*, `query_data` *(DuckDB chỉ đọc, `sql_guard`, tối đa 500 dòng, timeout 10s)*, `compare_periods`, `decompose_change`, `calc` *(AST an toàn, cấm `eval`)*, `get_site_context`, `plot_chart` *(5 khuôn biểu đồ động Canva-ready 200 DPI, kiểm tra Zero LLM Math)*, `save_memo` *(lưu `memo.md`, `memo.docx`, tự gom PNG, xuất `tool_ledger.json` & `memo_numbers_check.json`, vòng tự sửa tối đa 2 lần)*.
+* **2 Resources:** `report://sites`, `report://runs/{run_id}/manifest` *(áp dụng cho kỳ sinh bởi `generate_report`)*.
+* **2 Prompts mẫu:** `weekly_report_workflow` (nhánh 1 — 3 bước), `weekly_analyst_memo` (nhánh 2 — nạp `knowledge/analyst_playbook.md` + site context).
 
-### 3 câu lệnh chat mẫu trong Antigravity
-1. **Kiểm tra dữ liệu trước khi chạy:** *"Kiểm tra dữ liệu trong `data/golden` xem đã đủ 14 ngày T2–CN chưa."*
-2. **Xuất báo cáo kỳ mới:** *"Chạy báo cáo Thanh Niên kỳ mới nhất trong `data/golden`, chỉ xuất Word, ghi chú kỳ này có đổi thuật toán ngày 10/11."*
-3. **Hỏi đáp đào sâu (0% bịa số):** *"Trong kỳ vừa chạy, tại sao box Tin liên quan BTV trên Mobile lại kéo tụt nhiều vậy?"*
+> **Lưu ý nạp dữ liệu vào kho `data/store/<site_id>/` cho Nhánh 2:** Hiện chưa có MCP tool hay lệnh CLI riêng để ingest dữ liệu mới vào kho CSV (đã có sẵn golden `thanhnien` `2026-11-02` → `2026-11-15`); khi có file export kỳ mới, nạp bằng 1 lệnh Python:
+> ```powershell
+> .\.venv\Scripts\python.exe -c "from report_agent.store import ingest_to_csv; print(ingest_to_csv('thanhnien', data_dir='data/golden'))"
+> ```
 
-> Xem hướng dẫn cấu hình chi tiết cho **Claude Desktop, Cursor, Windsurf, Gemini CLI, VS Code, Claude Code, n8n / Open WebUI** và **9 kịch bản prompt** mẫu tại [`USER_GUIDE.md`](USER_GUIDE.md).
+### 4 câu lệnh chat mẫu trong Antigravity
+1. **Kiểm tra dữ liệu trước khi chạy (Nhánh 1):** *"Kiểm tra dữ liệu trong `data/golden` xem đã đủ 14 ngày T2–CN chưa."*
+2. **Xuất báo cáo kỳ mới (Nhánh 1):** *"Chạy báo cáo Thanh Niên kỳ mới nhất trong `data/golden`, chỉ xuất Word, ghi chú kỳ này có đổi thuật toán ngày 10/11."*
+3. **Hỏi đáp đào sâu (0% bịa số, Nhánh 1):** *"Trong kỳ vừa chạy, tại sao box Tin liên quan BTV trên Mobile lại kéo tụt nhiều vậy?"*
+4. **Điều tra & viết Weekly Analyst Memo kèm biểu đồ động (Nhánh 2):** *"Gọi `get_schema(site_id='thanhnien', reset_ledger=True)` và `get_site_context('thanhnien')`, phân rã biến động Mobile tuần 2026-11-02..08 vs 2026-11-09..15, vẽ biểu đồ `waterfall_contrib` bằng `plot_chart` rồi lưu báo cáo Word qua `save_memo`."*
+
+> Xem hướng dẫn cấu hình chi tiết cho **Claude Desktop, Cursor, Windsurf, Gemini CLI, VS Code, Claude Code, n8n / Open WebUI** và **12 kịch bản prompt mẫu** tại [`USER_GUIDE.md`](USER_GUIDE.md).
 
 ---
 
@@ -175,39 +188,51 @@ Dự án được bọc thành **MCP Server** (`src/report_agent/mcp_server.py`)
 
 ```text
 c:\agent-for-analysis-local/
-├── cli.py                            # Entrypoint CLI
-├── USER_GUIDE.md                     # Sổ tay người dùng cuối & 9 kịch bản prompt MCP
+├── .vscode/mcp.json                  # Cấu hình MCP Server cho VS Code (Copilot Agent Mode)
+├── cli.py                            # Entrypoint CLI (Nhánh 1: Pipeline 14 ngày)
+├── USER_GUIDE.md                     # Sổ tay người dùng cuối & 12 kịch bản prompt MCP
 ├── mcp_config.example.json           # Mẫu cấu hình MCP Server (Stdio & Streamable HTTP)
-├── pyproject.toml                    # Cấu hình Python 3.11 + dependencies
+├── pyproject.toml                    # Cấu hình Python 3.11 + dependencies (gồm duckdb)
 ├── .env.example                      # Mẫu biến môi trường
 ├── data/
-│   └── golden/                       # Cặp dữ liệu export mẫu (website & box_rec)
+│   ├── golden/                       # Cặp dữ liệu export mẫu (website & box_rec)
+│   └── store/<site_id>/              # Kho CSV chuẩn hóa cho Nhánh 2 (box_daily.csv, site_daily.csv)
 ├── knowledge/
 │   ├── sites/
 │   │   ├── _template.yaml            # Mẫu chuẩn để onboard đầu báo mới (bị loại khỏi list_sites)
 │   │   └── thanhnien.yaml            # Cấu hình site Báo Thanh Niên (Registry, UI PC, levers, regex cấm)
+│   ├── site_context/
+│   │   └── thanhnien.md              # Ngữ cảnh tĩnh UI/vai trò box cho Analyst Agent
+│   ├── analyst_playbook.md           # Playbook điều tra 6 bước & chuẩn memo cho Nhánh 2
 │   ├── metric_dictionary.yaml        # Công thức chuẩn & footnote động theo từng site
 │   ├── style_guide.md                # Quy ước văn phong & dấu tiếng Việt
 │   └── slide_spec.yaml               # Hình học, font, ngân sách ký tự 14 slides (16:9)
-├── context/period_notes.md           # Ghi chú kỳ chạy (tùy chọn)
+├── context/period_notes.md           # Ghi chú kỳ chạy (tùy chọn — cần truyền tường minh qua --period-notes)
 ├── templates/template.pptx           # Template 16:9 sinh tự động từ slide_spec.yaml
-├── src/report_agent/                 # Core package (data, analytics, charts, llm, agents, render, mcp_server.py)
+├── src/report_agent/                 # Core package (data, analytics, charts, llm, agents, render, store, toolkit, memo, mcp_server.py)
 ├── scripts/
 │   ├── bakeoff_gemini.py             # Script kiểm thử Structured Output Gemini (hỗ trợ --site, --data-dir)
 │   └── scaffold_site_yaml.py         # CLI sinh khung knowledge/sites/<site_id>.yaml từ dữ liệu raw
-├── tests/                            # 10 file kiểm thử tự động (72 test cases, gồm test_multi_site.py)
-└── out/<site>_<YYYYMMDD>_<YYYYMMDD>/ # VD: out/thanhnien_20261102_20261115/
-    ├── report.docx                   # Báo cáo Microsoft Word (Landscape hiện 100% số box)
-    ├── report.pptx                   # Báo cáo PowerPoint 14 slides
-    ├── charts/                       # 5 biểu đồ PNG 200 DPI
+├── tests/                            # 16 file kiểm thử tự động (173 test cases)
+├── out/<site>_<YYYYMMDD>_<YYYYMMDD>/ # Nhánh 1 (cli.py / generate_report), VD: out/thanhnien_20261102_20261115/
+│   ├── report.docx                   # Báo cáo Microsoft Word (Landscape hiện 100% số box)
+│   ├── report.pptx                   # Báo cáo PowerPoint 14 slides
+│   ├── charts/                       # 5 biểu đồ PNG 200 DPI
+│   └── audit/
+│       ├── metrics_bundle.json       # Toàn bộ KPI, robustness, movers, reconciliation
+│       ├── facts.json                # Bảng fact chuẩn có fact_id & cờ eligible
+│       ├── findings.json             # Các phát hiện xếp hạng theo salience
+│       ├── data_quality.json         # Kết quả 8 chốt Data Quality Gate
+│       ├── run_manifest.json         # Hash nguồn, hash cấu hình, overrides, narrative_source
+│       ├── llm_trace.json            # Prompt, raw response & kết quả QA (khi chạy Gemini)
+│       └── tables/*.csv              # 7 bảng CSV đối soát
+└── out/<site>_memo_<YYYYMMDD>_<YYYYMMDD>/ # Nhánh 2 (save_memo), VD: out/thanhnien_memo_20261102_20261115/
+    ├── memo.md                       # Weekly Analyst Memo dạng Markdown
+    ├── memo.docx                     # Weekly Analyst Memo xuất Word (A4, Segoe UI)
+    ├── charts/                       # Các biểu đồ động PNG 200 DPI tự gom từ phiên MCP
     └── audit/
-        ├── metrics_bundle.json       # Toàn bộ KPI, robustness, movers, reconciliation
-        ├── facts.json                # Bảng fact chuẩn có fact_id & cờ eligible
-        ├── findings.json             # Các phát hiện xếp hạng theo salience
-        ├── data_quality.json         # Kết quả 8 chốt Data Quality Gate
-        ├── run_manifest.json         # Hash nguồn, hash cấu hình, overrides, narrative_source
-        ├── llm_trace.json            # Prompt, raw response & kết quả QA (khi chạy Gemini)
-        └── tables/*.csv              # 7 bảng CSV đối soát
+        ├── tool_ledger.json          # Sổ kiểm toán toàn bộ lệnh tool & số liệu phiên
+        └── memo_numbers_check.json   # Kết quả verify_numbers đối chiếu số trong memo với ToolLedger
 ```
 
 ---
@@ -215,6 +240,8 @@ c:\agent-for-analysis-local/
 ## 7. Checklist Phase 2 (Mở rộng tiếp theo)
 
 - [x] **Kiến trúc đa đầu báo config-driven:** Hỗ trợ nhiều site qua `knowledge/sites/<site>.yaml`, mẫu `_template.yaml`, `scripts/scaffold_site_yaml.py` và MCP tool `inspect_raw_boxes`.
+- [x] **Analyst Agent Toolkit, CSV Store, Biểu đồ động & Weekly Memo:** Bổ sung `store/`, `toolkit/` (+ DuckDB `sql_guard`), `plot_chart`, `memo/verify_numbers.py`, `render/memo_docx.py`, 8 MCP tools (`get_schema`, `query_data`, `compare_periods`, `decompose_change`, `calc`, `get_site_context`, `plot_chart`, `save_memo`) và prompt `weekly_analyst_memo`.
+- [ ] **MCP Tool / CLI ingest vào `data/store/`:** Tự động hóa bước `ingest_to_csv` trực tiếp qua MCP/CLI thay vì gọi lệnh Python thủ công.
 - [ ] **Kết nối trực tiếp Metabase REST API:** Hoàn thiện `src/report_agent/data/metabase_provider.py` (hiện đang là stub `NotImplementedError`) với `METABASE_URL`, `METABASE_API_KEY` và Card IDs của 2 bảng nguồn.
 - [ ] **Mở khóa Sơ đồ UI Mobile:** Bổ sung tài liệu vị trí các box rec trên Mobile Detail Page để cập nhật `ui_layout.mob.status` trong `knowledge/sites/thanhnien.yaml` từ `unknown` sang `verified` (mở khóa đánh giá funnel và vị trí trên Mobile).
 - [ ] **Chu kỳ dài hạn & Bộ nhớ đa kỳ:** Hỗ trợ chế độ so sánh `weekly` / `monthly` 90 ngày, chuẩn hóa `source_footer` khỏi `"Metabase Export"` (`HC-10`) và lưu lịch sử đề xuất đa kỳ (`report_memory.json`).
