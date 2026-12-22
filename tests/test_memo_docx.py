@@ -366,3 +366,144 @@ def test_render_memo_docx_image_security_aspect_keep_with_next_nested_inline_and
     for st_name in ("List Bullet", "List Bullet 2", "List Bullet 3", "List Number"):
         if st_name in doc.styles:
             assert doc.styles[st_name].font.name == "Segoe UI"
+
+
+def test_strip_audit_refs_preserves_negative_signs_in_parens(tmp_path: Path):
+    memo_md = (
+        "# Headline\n\n"
+        "Tổng click giảm (-1,606 click/ngày) và (-2.59%) so với tuần trước.\n\n"
+        "Biến động lớn (-1,606 click/ngày) đã xác minh (c-0001) và (-2.59%) ổn định (c-0016, c-0017).\n\n"
+        "Kiểm tra (-4.20%, c-0002) và (-100 click/ngày; c-0003) giữ nguyên dấu âm.\n"
+    )
+    out_docx = render_memo_docx(memo_md, tmp_path / "neg.docx", base_dir=tmp_path, strip_audit_refs=True)
+    doc = Document(str(out_docx))
+    all_text = "\n".join(p.text for p in doc.paragraphs)
+
+    assert "(-1,606 click/ngày)" in all_text
+    assert all_text.count("(-1,606 click/ngày)") == 2
+    assert "(-2.59%)" in all_text
+    assert all_text.count("(-2.59%)") == 2
+    assert "(-4.20%)" in all_text
+    assert "(-100 click/ngày)" in all_text
+    assert "c-000" not in all_text.lower()
+    assert "c-001" not in all_text.lower()
+
+
+def test_render_heading4_and_outer_italic_with_nested_bold_and_code(tmp_path: Path):
+    memo_md = (
+        "# Tiêu đề\n\n"
+        "#### Action Plan\n\n"
+        "*Lưu ý: cột `User View` theo **user-box-days**.*\n\n"
+        "Kiểm tra cụm rời *một* và *hai* không bị gộp.\n"
+    )
+    out_docx = render_memo_docx(memo_md, tmp_path / "fmt.docx", base_dir=tmp_path)
+    doc = Document(str(out_docx))
+
+    h4_paras = [p for p in doc.paragraphs if p.text == "Action Plan"]
+    assert len(h4_paras) == 1
+    assert "####" not in "\n".join(p.text for p in doc.paragraphs)
+    assert h4_paras[0].paragraph_format.keep_with_next is True
+    assert all(r.bold is True for r in h4_paras[0].runs if r.text.strip())
+
+    note_p = next(p for p in doc.paragraphs if "Lưu ý: cột" in p.text)
+    assert "*" not in note_p.text
+    assert "`" not in note_p.text
+    non_empty_runs = [r for r in note_p.runs if r.text]
+    assert non_empty_runs
+    assert all(r.italic is True for r in non_empty_runs)
+    bold_runs = [r for r in non_empty_runs if r.bold is True]
+    assert any("user-box-days" in r.text for r in bold_runs)
+
+    sep_p = next(p for p in doc.paragraphs if "Kiểm tra cụm rời" in p.text)
+    assert "*" not in sep_p.text
+    plain_and = [r for r in sep_p.runs if "và" in r.text]
+    assert plain_and and all(not r.italic for r in plain_and)
+    italic_words = [r.text.strip() for r in sep_p.runs if r.italic is True and r.text.strip()]
+    assert "một" in italic_words and "hai" in italic_words
+
+
+def test_appendix_landscape_hr_border_widths_alignment_and_signal_colors(tmp_path: Path):
+    from docx.enum.section import WD_ORIENT
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml.ns import qn
+    from docx.shared import RGBColor
+
+    memo_md = (
+        "# Weekly Analyst Memo\n\n"
+        "Nội dung chính trên khổ dọc.\n\n"
+        "---\n\n"
+        "| Ưu tiên | Hạng mục việc cụ thể | Bộ phận đầu mối | Tên cá nhân | Hạn chốt đề xuất | Tiêu chí xong |\n"
+        "| :---: | :--- | :--- | :---: | :---: | :--- |\n"
+        "| P0 | Xuất log click/view theo giờ và kiểm tra các bài nóng | BI / Tracking | `___` | Thứ Ba | Có bảng đối chiếu theo giờ |\n\n"
+        "## Phụ lục\n\n"
+        "| Box | Tỷ trọng View (%) | View/ngày | User View/ngày | Click/ngày | CTR | Click WoW | CTP | CTP WoW | Đóng góp (pp) | Độ bền |\n"
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |\n"
+        "| Dành cho bạn - bot | 12.50% | 250,000 | 50,000 | 5,000 | 2.00% | -14.88% | 6.50% | +4.09% | -2.93pp | Bền (giảm 6/7) |\n"
+        "| Cụm 13 box chuyên mục | 0.50% | 10,000 | 2,000 | 20 | 0.20% | n/m | 1.00% | n/m | n/m | Chưa đủ ngưỡng |\n"
+    )
+    out_docx = render_memo_docx(memo_md, tmp_path / "landscape.docx", base_dir=tmp_path)
+    doc = Document(str(out_docx))
+
+    # 1. Portrait main section + Landscape appendix section
+    assert len(doc.sections) == 2
+    assert doc.sections[0].orientation == WD_ORIENT.PORTRAIT
+    assert abs(doc.sections[0].page_width.inches - 8.27) < 0.05
+    assert doc.sections[1].orientation == WD_ORIENT.LANDSCAPE
+    assert doc.sections[1].page_width.inches > 11.5
+    assert abs(doc.sections[1].page_height.inches - 8.27) < 0.05
+    assert abs(doc.sections[1].left_margin.inches - 0.60) < 0.02
+    assert abs(doc.sections[1].top_margin.inches - 0.55) < 0.02
+
+    # 2. XML bottom border HR instead of box-drawing "─"
+    assert "─" not in "\n".join(p.text for p in doc.paragraphs)
+    hr_borders = [
+        p._p.find(qn("w:pPr")).find(qn("w:pBdr")).find(qn("w:bottom"))
+        for p in doc.paragraphs
+        if p._p.find(qn("w:pPr")) is not None
+        and p._p.find(qn("w:pPr")).find(qn("w:pBdr")) is not None
+        and p._p.find(qn("w:pPr")).find(qn("w:pBdr")).find(qn("w:bottom")) is not None
+    ]
+    assert len(hr_borders) == 1
+    assert hr_borders[0].get(qn("w:sz")) == "4"
+    assert hr_borders[0].get(qn("w:color")) == "D0D7DE"
+
+    # 3. Fixed column widths on both Action Plan & Appendix tables
+    action_tbl, app_tbl = doc.tables[0], doc.tables[1]
+    assert action_tbl.autofit is False
+    assert app_tbl.autofit is False
+    assert action_tbl.columns[1].width > action_tbl.columns[3].width
+    assert action_tbl.rows[0].cells[0].paragraphs[0].alignment == WD_ALIGN_PARAGRAPH.CENTER
+    assert app_tbl.columns[0].width > app_tbl.columns[2].width
+    assert app_tbl.columns[10].width > app_tbl.columns[2].width
+
+    # 4. Alignments & signal colors
+    assert app_tbl.rows[0].cells[6].paragraphs[0].alignment == WD_ALIGN_PARAGRAPH.RIGHT
+    assert app_tbl.rows[1].cells[6].paragraphs[0].alignment == WD_ALIGN_PARAGRAPH.RIGHT
+    assert app_tbl.rows[1].cells[6].paragraphs[0].runs[0].font.color.rgb == RGBColor(0xC0, 0x39, 0x2B)
+    assert app_tbl.rows[1].cells[8].paragraphs[0].runs[0].font.color.rgb == RGBColor(0x1E, 0x7E, 0x34)
+    assert app_tbl.rows[1].cells[9].paragraphs[0].runs[0].font.color.rgb == RGBColor(0xC0, 0x39, 0x2B)
+    assert app_tbl.rows[2].cells[6].paragraphs[0].runs[0].font.color.rgb == RGBColor(0x6C, 0x75, 0x7D)
+    assert app_tbl.rows[2].cells[8].paragraphs[0].runs[0].font.color.rgb == RGBColor(0x6C, 0x75, 0x7D)
+    assert app_tbl.rows[2].cells[9].paragraphs[0].runs[0].font.color.rgb == RGBColor(0x6C, 0x75, 0x7D)
+
+
+def test_compact_robust_label_lint_and_prompt_sync():
+    from report_agent.data.local_provider import load_site_config
+    from report_agent.memo import lint_executive
+
+    site_cfg = load_site_config(ROOT / "knowledge" / "sites" / "thanhnien.yaml")
+    md = (
+        "## Phụ lục\n"
+        "| Box | Độ bền |\n"
+        "| :--- | :--- |\n"
+        "| Dành cho bạn - top | Chưa bền — do T5 (*1) |\n"
+        "| Tin khác | Chưa bền (tăng 6/7) — do T3 (*2) |\n"
+    )
+    rep = lint_executive(md, site_cfg=site_cfg)
+    assert rep["ok"] is True
+    assert rep["warnings"] == []
+
+    prompt_txt = mcp_server.weekly_analyst_memo(site_id="thanhnien")
+    assert "chart3_group" in prompt_txt
+    assert "view_share_pct" in prompt_txt
+    assert "1,200 từ" in prompt_txt

@@ -605,6 +605,8 @@ def weekly_analyst_memo(
         "làm tròn số nguyên cho số lượng >= 10, dùng `robust_summary_vi` cho cột Độ bền, "
         "không lặp chuỗi `%` trong mục Câu hỏi, tính Opportunity Sizing bằng `calc` khi có khoảng cách hiệu suất lớn, "
         "và tách rõ đầu mối Action Plan (`BI / Tracking`, `Product / Frontend`, `RecSys / Biên tập`) kèm hạn chốt đề xuất.\n"
+        "Khóa khung **đọc 3 phút**: thân memo trước Phụ lục **≤ 1,200 từ** (Headline ≤ 65 từ, mỗi bullet ≤ 40 từ và không nhồi > 6 con số; dùng ngày định dạng Việt Nam trong văn bản, bỏ lặp tiêu đề PNG ở caption ảnh).\n"
+        "Chạy thêm `query_data` nhóm theo `chart3_group` (`!= 'Other_Site'`) cho khối **Bối cảnh 30 giây** ngay sau Headline; gom Action Plan thành **1 bảng giao việc tuần duy nhất**; và bảng KPI Phụ lục có đủ `Tỷ trọng View (%)` (`view_share_pct`), `CTP WoW` (`ctp_wow_pct`), cột Độ bền gọn kèm ghi chú `(*1)`, đồng nhất `n/m` cho cột `Đóng góp (pp)`.\n"
         "Khi hoàn tất bản nháp, hãy gọi `save_memo(markdown=..., site_id='"
         f"{clean_site}', export_docx=True)`. Nếu `verify_numbers.unmatched` không rỗng hoặc "
         "`needs_style_polish` là `True` (`style_warnings` không rỗng), hãy sửa lại số liệu/văn phong "

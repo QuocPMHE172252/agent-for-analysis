@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from docx import Document
-from docx.enum.section import WD_ORIENT
+from docx.enum.section import WD_ORIENT, WD_SECTION
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
@@ -15,15 +15,24 @@ from docx.shared import Inches, Pt, RGBColor
 from PIL import Image
 
 _FONT_NAME = "Segoe UI"
-_HEADING_RE = re.compile(r"^(#{1,3})\s+(.*)$")
+_HEADING_RE = re.compile(r"^(#{1,4})\s+(.*)$")
+_APPENDIX_HEADING_RE = re.compile(r"\bphụ\s+lục\b", re.IGNORECASE)
 _IMAGE_RE = re.compile(r"^!\[([^\]]*)\]\(([^)]+)\)\s*$")
 _BULLET_RE = re.compile(r"^[-*]\s+(.*)$")
 _ORDERED_RE = re.compile(r"^\d+\.\s+(.*)$")
 _INLINE_RE = re.compile(
     r"(\*\*(?!\s)(?:(?!\*\*).)+(?<!\s)\*\*|`[^`]+`|\*(?!\s)(?:[^*\n`]|`[^`\n]+`)+(?<!\s)\*)"
 )
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_INLINE_BOLD_RE = re.compile(r"\*\*(?!\s)(?:(?!\*\*).)+(?<!\s)\*\*")
+_FOOTNOTE_STAR_RE = re.compile(r"\(\*\d+\)")
 _HR_RE = re.compile(r"^[-*_]{3,}\s*$")
 _TABLE_SEP_RE = re.compile(r"^\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$")
+_SIGNAL_POS_RE = re.compile(r"^\+\s*(\d+(?:,\d{3})*(?:\.\d+)?)")
+_SIGNAL_NEG_RE = re.compile(r"^[-−]\s*(\d+(?:,\d{3})*(?:\.\d+)?)")
+_COLOR_SIGNAL_UP = RGBColor(0x1E, 0x7E, 0x34)
+_COLOR_SIGNAL_DOWN = RGBColor(0xC0, 0x39, 0x2B)
+_COLOR_SIGNAL_NM = RGBColor(0x6C, 0x75, 0x7D)
 _MAX_IMAGE_WIDTH_IN = 6.2
 _MAX_IMAGE_HEIGHT_IN = 6.8
 _PROTECT_SPAN_RE = re.compile(r"\]\([^)]+\)|https?://\S+")
@@ -44,9 +53,11 @@ def _strip_audit_refs_from_text(text: str) -> str:
         return f"\x00LINK{idx}\x00"
 
     cleaned = _PROTECT_SPAN_RE.sub(_stash, text)
+    if not _PAREN_CALL_IDS_RE.search(cleaned) and not _BARE_CALL_ID_RE.search(cleaned):
+        return text.rstrip()
     cleaned = _PAREN_CALL_IDS_RE.sub("", cleaned)
     cleaned = _BARE_CALL_ID_RE.sub("", cleaned)
-    cleaned = re.sub(r"\(\s*[,;:\-–—·]+\s*", "(", cleaned)
+    cleaned = re.sub(r"\(\s*[,;:–—·]+\s*|\(\s*-\s+(?!\d)", "(", cleaned)
     cleaned = re.sub(r"\s*[,;:\-–—·]+\s*\)", ")", cleaned)
     cleaned = re.sub(r"\(\s*\)", "", cleaned)
     cleaned = re.sub(r"\[\s*\]", "", cleaned)
@@ -107,6 +118,208 @@ def _apply_font(style_or_run, font_name: str = _FONT_NAME, size_pt: Optional[flo
 def _shade_cell(cell, fill_hex: str) -> None:
     shading = parse_xml(f'<w:shd {nsdecls("w")} w:fill="{fill_hex}"/>')
     cell._tc.get_or_add_tcPr().append(shading)
+
+
+def _unwrap_outer_italic(text: str) -> tuple[str, bool]:
+    """Unwrap paragraph-level *...* italic wrapper while allowing nested **bold** and `code`."""
+    if len(text) < 3:
+        return text, False
+    if not (text.startswith("*") and not text.startswith("**")):
+        return text, False
+    if not (text.endswith("*") and not text.endswith("**")):
+        return text, False
+    inner = text[1:-1]
+    if not inner or inner[0].isspace() or inner[-1].isspace():
+        return text, False
+    # Reject separate italic spans like "*một* và *hai*" by checking for stray single '*'
+    residual = _INLINE_CODE_RE.sub("", inner)
+    residual = _INLINE_BOLD_RE.sub("", residual)
+    residual = _FOOTNOTE_STAR_RE.sub("", residual)
+    if "*" in residual:
+        return text, False
+    return inner, True
+
+
+def _ensure_landscape_section(doc: Document) -> None:
+    """Switch active document section to A4 Landscape (0.60in L/R, 0.55in T/B margins)."""
+    current = doc.sections[-1]
+    if current.orientation == WD_ORIENT.LANDSCAPE:
+        return
+    if len(doc.paragraphs) > 0 or len(doc.tables) > 0:
+        sec = doc.add_section(WD_SECTION.NEW_PAGE)
+    else:
+        sec = current
+    sec.orientation = WD_ORIENT.LANDSCAPE
+    sec.page_width = Inches(11.69)
+    sec.page_height = Inches(8.27)
+    sec.left_margin = Inches(0.60)
+    sec.right_margin = Inches(0.60)
+    sec.top_margin = Inches(0.55)
+    sec.bottom_margin = Inches(0.55)
+
+
+def _add_horizontal_rule(doc: Document) -> None:
+    """Insert a subtle XML bottom-border horizontal rule (copy-clean without box-drawing chars)."""
+    p = doc.add_paragraph()
+    p.paragraph_format.space_before = Pt(2)
+    p.paragraph_format.space_after = Pt(6)
+    p_pr = p._p.get_or_add_pPr()
+    p_bdr = parse_xml(
+        f'<w:pBdr {nsdecls("w")}>'
+        '<w:bottom w:val="single" w:sz="4" w:space="1" w:color="D0D7DE"/>'
+        "</w:pBdr>"
+    )
+    p_pr.append(p_bdr)
+
+
+def _parse_table_alignments(sep_line: str, col_count: int) -> list[WD_ALIGN_PARAGRAPH]:
+    """Parse column alignments from a Markdown table separator line."""
+    cells = _split_table_row(sep_line)
+    aligns: list[WD_ALIGN_PARAGRAPH] = []
+    for raw in cells[:col_count]:
+        tok = raw.strip()
+        if tok.startswith(":") and tok.endswith(":"):
+            aligns.append(WD_ALIGN_PARAGRAPH.CENTER)
+        elif tok.endswith(":"):
+            aligns.append(WD_ALIGN_PARAGRAPH.RIGHT)
+        else:
+            aligns.append(WD_ALIGN_PARAGRAPH.LEFT)
+    while len(aligns) < col_count:
+        aligns.append(WD_ALIGN_PARAGRAPH.LEFT)
+    return aligns
+
+
+def _normalize_header_label(text: str) -> str:
+    return re.sub(r"[*`]+", "", text).strip().lower()
+
+
+def _compute_table_col_widths(header_cells: list[str], usable_width_in: float) -> list[float]:
+    """Compute proportional column widths in inches for Appendix, Action Plan, and general tables."""
+    col_count = len(header_cells)
+    if col_count <= 0:
+        return []
+    norms = [_normalize_header_label(h) for h in header_cells]
+    weights: list[float] = []
+
+    if col_count >= 8:
+        for h in norms:
+            if "độ bền" in h or "do ben" in h or "bền" in h or "robust" in h:
+                weights.append(1.65)
+            elif "box" in h and "user" not in h:
+                weights.append(1.55)
+            elif "tỷ trọng" in h or "ty trong" in h or "user view" in h or "đóng góp" in h or "dong gop" in h:
+                weights.append(0.80)
+            else:
+                weights.append(0.72)
+    elif 5 <= col_count <= 6 and any(
+        kw in " ".join(norms)
+        for kw in ("hạng mục", "bộ phận", "tiêu chí", "ưu tiên", "đầu mối", "hạn chốt", "cá nhân")
+    ):
+        for h in norms:
+            if "ưu tiên" in h or "mức độ" in h:
+                weights.append(0.55)
+            elif "cá nhân" in h or "phụ trách" in h:
+                weights.append(0.80)
+            elif "hạn chốt" in h or h == "hạn" or "deadline" in h:
+                weights.append(0.85)
+            elif "bộ phận" in h or "đầu mối" in h:
+                weights.append(1.10)
+            elif "hạng mục" in h or "việc" in h or "hành động" in h:
+                weights.append(2.15)
+            elif "tiêu chí" in h or "xong" in h or "kết quả" in h:
+                weights.append(1.60)
+            else:
+                weights.append(1.00)
+    else:
+        for h in norms:
+            weights.append(max(0.8, min(3.0, len(h) * 0.08 + 0.8)))
+
+    total_w = sum(weights) or float(col_count)
+    return [usable_width_in * (w / total_w) for w in weights]
+
+
+def _apply_table_widths(tbl, col_widths_in: list[float]) -> None:
+    """Apply fixed table layout, explicit tblW, tblGrid, and cell widths."""
+    tbl.autofit = False
+    dxa_widths = [max(240, int(round(w * 1440.0))) for w in col_widths_in]
+    total_dxa = sum(dxa_widths)
+
+    tbl_pr = tbl._tbl.tblPr
+    if tbl_pr is not None:
+        for tag in ("w:tblW", "w:tblLayout"):
+            existing = tbl_pr.find(qn(tag))
+            if existing is not None:
+                tbl_pr.remove(existing)
+        tbl_pr.append(parse_xml(f'<w:tblW {nsdecls("w")} w:w="{total_dxa}" w:type="dxa"/>'))
+        tbl_pr.append(parse_xml(f'<w:tblLayout {nsdecls("w")} w:type="fixed"/>'))
+
+    tbl_grid = tbl._tbl.find(qn("w:tblGrid"))
+    if tbl_grid is not None:
+        tbl._tbl.remove(tbl_grid)
+    new_grid = OxmlElement("w:tblGrid")
+    for w_dxa in dxa_widths:
+        grid_col = OxmlElement("w:gridCol")
+        grid_col.set(qn("w:w"), str(w_dxa))
+        new_grid.append(grid_col)
+    if tbl_pr is not None:
+        tbl_pr.addnext(new_grid)
+    else:
+        tbl._tbl.insert(0, new_grid)
+
+    for c_idx, w_in in enumerate(col_widths_in):
+        if c_idx < len(tbl.columns):
+            tbl.columns[c_idx].width = Inches(w_in)
+
+    for r_idx, row in enumerate(tbl.rows):
+        tr_pr = row._tr.get_or_add_trPr()
+        if r_idx == 0 and tr_pr.find(qn("w:tblHeader")) is None:
+            tr_pr.append(OxmlElement("w:tblHeader"))
+        if tr_pr.find(qn("w:cantSplit")) is None:
+            tr_pr.append(OxmlElement("w:cantSplit"))
+        for c_idx, w_in in enumerate(col_widths_in):
+            cell = row.cells[c_idx]
+            cell.width = Inches(w_in)
+            tc_pr = cell._tc.get_or_add_tcPr()
+            existing_tcw = tc_pr.find(qn("w:tcW"))
+            if existing_tcw is not None:
+                tc_pr.remove(existing_tcw)
+            tc_pr.append(
+                parse_xml(f'<w:tcW {nsdecls("w")} w:w="{dxa_widths[c_idx]}" w:type="dxa"/>')
+            )
+
+
+def _is_signal_column(header_text: str) -> bool:
+    h = _normalize_header_label(header_text)
+    return (
+        "click wow" in h
+        or "ctp wow" in h
+        or "đóng góp" in h
+        or "dong gop" in h
+        or "(pp)" in h
+    )
+
+
+def _signal_color_for_value(val: str) -> Optional[RGBColor]:
+    clean = re.sub(r"[*`]+", "", val).strip()
+    if not clean:
+        return None
+    if clean.lower() == "n/m" or clean == "—":
+        return _COLOR_SIGNAL_NM
+    m_pos = _SIGNAL_POS_RE.match(clean)
+    if m_pos:
+        try:
+            if float(m_pos.group(1).replace(",", "")) > 0.0:
+                return _COLOR_SIGNAL_UP
+        except ValueError:
+            return None
+    m_neg = _SIGNAL_NEG_RE.match(clean)
+    if m_neg:
+        try:
+            if float(m_neg.group(1).replace(",", "")) > 0.0:
+                return _COLOR_SIGNAL_DOWN
+        except ValueError:
+            return None
+    return None
 
 
 def _append_inline_runs(
@@ -224,6 +437,7 @@ def _configure_document_styles(doc: Document) -> None:
         "Heading 1": (16.0, True, RGBColor(0x0F, 0x3D, 0x6E)),
         "Heading 2": (13.0, True, RGBColor(0x1B, 0x4F, 0x72)),
         "Heading 3": (11.0, True, RGBColor(0x2E, 0x40, 0x53)),
+        "Heading 4": (10.5, True, RGBColor(0x2E, 0x40, 0x53)),
     }
     for name, (sz, bold, color) in style_specs.items():
         if name in doc.styles:
@@ -266,24 +480,32 @@ def render_memo_docx(
             i += 1
             continue
 
-        # Horizontal rule
+        # Horizontal rule (XML bottom border — zero box-drawing characters)
         if _HR_RE.match(stripped):
-            p = doc.add_paragraph()
-            p.paragraph_format.space_before = Pt(4)
-            p.paragraph_format.space_after = Pt(4)
-            run = p.add_run("─" * 50)
-            _apply_font(run, size_pt=8.0)
-            run.font.color.rgb = RGBColor(0xB0, 0xB8, 0xC1)
+            _add_horizontal_rule(doc)
             i += 1
             continue
 
-        # Headings (#, ##, ###)
+        # Headings (#, ##, ###, ####)
         h_match = _HEADING_RE.match(stripped)
         if h_match:
             level = len(h_match.group(1))
             text = h_match.group(2).strip()
-            p = doc.add_paragraph(style=f"Heading {level}")
-            _append_inline_runs(p, text, base_size_pt={1: 16.0, 2: 13.0, 3: 11.0}[level], base_bold=True)
+            if level <= 2 and _APPENDIX_HEADING_RE.search(text):
+                _ensure_landscape_section(doc)
+            style_name = f"Heading {level}"
+            use_style = style_name if style_name in doc.styles else "Normal"
+            p = doc.add_paragraph(style=use_style)
+            if level == 4:
+                p.paragraph_format.keep_with_next = True
+                p.paragraph_format.space_before = Pt(6)
+                p.paragraph_format.space_after = Pt(2)
+            _append_inline_runs(
+                p,
+                text,
+                base_size_pt={1: 16.0, 2: 13.0, 3: 11.0, 4: 10.5}[level],
+                base_bold=True,
+            )
             i += 1
             continue
 
@@ -327,6 +549,7 @@ def render_memo_docx(
         # Markdown table
         if "|" in stripped and i + 1 < n and _TABLE_SEP_RE.match(lines[i + 1].strip()):
             header_cells = _split_table_row(stripped)
+            sep_line = lines[i + 1].strip()
             i += 2  # skip header & separator
             body_rows: list[list[str]] = []
             while i < n and lines[i].strip().startswith("|"):
@@ -334,24 +557,46 @@ def render_memo_docx(
                 i += 1
 
             col_count = len(header_cells)
+            if col_count >= 8:
+                _ensure_landscape_section(doc)
+            active_sec = doc.sections[-1]
+            usable_width_in = (
+                active_sec.page_width.inches
+                - active_sec.left_margin.inches
+                - active_sec.right_margin.inches
+            )
+            col_alignments = _parse_table_alignments(sep_line, col_count)
+            col_widths_in = _compute_table_col_widths(header_cells, usable_width_in)
+            signal_cols = [_is_signal_column(h) for h in header_cells]
+            font_sz = 8.5 if col_count >= 8 else 9.0
+
             tbl = doc.add_table(rows=1 + len(body_rows), cols=col_count)
             tbl.style = "Table Grid"
             for c_idx, h_text in enumerate(header_cells):
                 cell = tbl.rows[0].cells[c_idx]
                 _shade_cell(cell, "EBF1F6")
                 p = cell.paragraphs[0]
+                p.alignment = col_alignments[c_idx]
                 p.paragraph_format.space_before = Pt(2)
                 p.paragraph_format.space_after = Pt(2)
-                _append_inline_runs(p, h_text, base_size_pt=9.0, base_bold=True)
+                _append_inline_runs(p, h_text, base_size_pt=font_sz, base_bold=True)
 
             for r_idx, row_vals in enumerate(body_rows, start=1):
                 for c_idx in range(col_count):
                     val = row_vals[c_idx] if c_idx < len(row_vals) else ""
                     cell = tbl.rows[r_idx].cells[c_idx]
                     p = cell.paragraphs[0]
+                    p.alignment = col_alignments[c_idx]
                     p.paragraph_format.space_before = Pt(2)
                     p.paragraph_format.space_after = Pt(2)
-                    _append_inline_runs(p, val, base_size_pt=9.0, base_bold=False)
+                    _append_inline_runs(p, val, base_size_pt=font_sz, base_bold=False)
+                    if signal_cols[c_idx]:
+                        sig_color = _signal_color_for_value(val)
+                        if sig_color is not None:
+                            for run in p.runs:
+                                run.font.color.rgb = sig_color
+
+            _apply_table_widths(tbl, col_widths_in)
 
             p_gap = doc.add_paragraph()
             p_gap.paragraph_format.space_before = Pt(0)
@@ -399,11 +644,12 @@ def render_memo_docx(
             i += 1
             continue
 
-        # Normal paragraph
+        # Normal paragraph (supports outer *...* italic wrapping nested **bold** / `code`)
         p = doc.add_paragraph(style="Normal")
         p.paragraph_format.space_before = Pt(2)
         p.paragraph_format.space_after = Pt(4)
-        _append_inline_runs(p, stripped, base_size_pt=10.0)
+        para_text, is_outer_italic = _unwrap_outer_italic(stripped)
+        _append_inline_runs(p, para_text, base_size_pt=10.0, base_italic=is_outer_italic)
         i += 1
 
     dst.parent.mkdir(parents=True, exist_ok=True)

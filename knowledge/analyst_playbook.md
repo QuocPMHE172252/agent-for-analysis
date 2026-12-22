@@ -11,9 +11,10 @@ Tài liệu hướng dẫn quy trình tư duy, tiêu chuẩn bằng chứng, c�
    - Gọi `get_site_context(site_id)` để đọc sơ đồ UI, vai trò từng box, ràng buộc doanh thu và trạng thái xác minh UI từng thiết bị.
    - Đọc kỹ mọi cảnh báo `is_partial_day`, `missing_dates`, `caveats`. **Nếu thiếu lịch sử nhiều tuần** (ví dụ kho chỉ phủ 14 ngày nên chưa đủ nền nhiều tuần để đánh giá xu hướng dài hạn), phải nói rõ giới hạn đó bằng tiếng Việt tự nhiên trên memo (không tự suy diễn trend dài hạn và **cấm** in token kỹ thuật như `insufficient_history` ra memo).
 
-2. **Bước 2 — Bức tranh tổng (Traffic nền vs Hiệu quả Detail):**
+2. **Bước 2 — Bức tranh tổng (Traffic nền vs Hiệu quả Detail & 4 nguồn nội bộ):**
    - Gọi `compare_periods(..., group_by="site")` để kiểm tra biến động nền (`pageviews`, `users`, `duration_sec`).
    - Gọi `compare_periods(..., group_by="device")` để kiểm tra biến động tổng nhóm box trang chi tiết (`views`, `clicks`, `ctr_pct`).
+   - Gọi thêm 1 truy vấn `query_data` nhóm theo `chart3_group` trên `box_daily` (lọc `chart3_group != 'Other_Site'`) để lấy tỷ trọng click kỳ báo cáo của 4 nguồn nội bộ (`Home`, `Box rec ở Detail`, `Category`, `Box phụ ở Detail`) trên PC và Mobile.
    - Tách bạch rõ: click giảm do traffic nền giảm, do lượt hiển thị box giảm, hay do CTR/CTP nội tại giảm.
 
 3. **Bước 3 — Phân rã nguyên nhân theo box:**
@@ -69,11 +70,14 @@ Mỗi nhận định chính phải gắn đúng **1 trong 3 nhãn** sau:
 - **Quy ước dấu (theo `knowledge/style_guide.md`):**
   - Trong **bảng KPI**: dùng dấu tường minh (`+3.10%`, `-4.20%`, `-1.80pp`).
   - Trong **câu văn sau động từ "tăng"/"giảm"**: dùng giá trị tuyệt đối (Đúng: `"click giảm 4.20%"`; **Cấm**: `"click giảm -4.20%"`).
+- **Quy ước định dạng ngày & bối cảnh UI trên văn bản gửi lãnh đạo:**
+  - **Ngày tháng trong văn bản/tiêu đề:** dùng định dạng tiếng Việt gọn (`01–14/03/2026`, `Thứ 5 11/03`); chỉ dùng `YYYY-MM-DD` khi gọi tham số tool/SQL.
+  - **Bối cảnh UI cạnh tên box (chỉ với thiết bị đã xác minh như PC):** gắn mô tả 4–6 chữ ngay lần đầu nhắc tên box (ví dụ: *inline 3 link giữa bài*, *lưới 6 ảnh cột trái*, *cột phụ 1/3 không ảnh*, *full-width 7 ảnh*). Tuyệt đối không gắn mô tả UI cho thiết bị chưa xác minh (`unknown`).
 - **Quy ước chỉ số (theo `knowledge/metric_dictionary.yaml`):**
   - `user_views` và `user_clicks` cấp box là **user-box-days**, không phải số người dùng độc nhất (unique users).
   - `Exit View (%)` luôn tính theo trọng số `Total View`.
   - `Click Depth` luôn tính theo trọng số `Total Click` trên ngày có click (`n/m` nếu tổng click `< 30`).
-  - Box có `< 50` click/ngày (hoặc `< 350` click/tuần nền) là `n/m` cho WoW.
+  - Box có `< 50` click/ngày (hoặc `< 350` click/tuần nền) là `n/m` cho WoW; khi `Click WoW = n/m` thì cột `Đóng góp (pp)` cũng ghi `n/m` (hoặc `—`), không trộn `n/m` với số pp rất nhỏ như `+0.02pp` hay `-0.01pp`.
   - Khi box chưa bền (`robust` là sai), **cấm** dùng từ mạnh (`"giảm mạnh"`, `"tăng mạnh"`, `"áp đảo"`, `"vững"`, `"duy nhất"`) và phải nêu ngày chi phối kèm WoW sau khi loại ngày đó (dùng trực tiếp `robust_summary_vi`).
 
 ### 3.3. Quy ước Opportunity Sizing (định lượng cơ hội)
@@ -85,24 +89,34 @@ Mỗi nhận định chính phải gắn đúng **1 trong 3 nhãn** sau:
 
 ---
 
-## 4. Cấu trúc Memo chuẩn (tối đa ~1.5 trang + phụ lục)
+## 4. Cấu trúc Memo chuẩn (Đọc 3 phút — thân memo ≤ 1,000–1,200 từ + Phụ lục)
 
-1. **Headline (2–3 câu):** Chuyện gì xảy ra + lớn cỡ nào (click/ngày tròn nguyên, %) + hành động ưu tiên trước.
-2. **3 phát hiện chính:** Mỗi phát hiện gồm:
+Khóa cứng ngân sách độ dài cho phần thân (từ `Headline` đến hết `Câu hỏi cần người trả lời`, trước `Phụ lục`): **≤ 1,000–1,200 từ** (~2–2.5 trang A4 kèm 2–3 biểu đồ).
+
+1. **Headline (tối đa 65 từ, 2–3 câu):** Tách thành 2 ý ngắn:
+   - Dòng 1 (`[SỐ LIỆU]`): biến động chính & quy mô (`click/ngày` tròn nguyên, `%`).
+   - Dòng 2 (`[ƯU TIÊN HÀNH ĐỘNG]`): việc ưu tiên số 1 trong tuần.
+2. **Bối cảnh toàn cục & Bản đồ danh mục (Bối cảnh 30 giây, 3–5 dòng gọn):**
+   - **Vị thế trang Detail:** tỷ trọng click nội bộ so với `Home` / `Category` (từ truy vấn `chart3_group`, loại `Other_Site`) và tỷ lệ quy mô Mobile vs PC kèm traffic nền ngắn.
+   - **Bản đồ nhanh toàn danh mục box (3 dòng):** phân nhóm theo vai trò & sản lượng Click/ngày + CTR/CTP (*Nhóm đầu kéo chính* / *Nhóm cần tối ưu cấu trúc* / *Nhóm giữ mạch đọc & nền nhỏ*) — **tiếp tục cấm** dán nhãn `Tốt` / `Yếu` thay cho insight.
+3. **3 phát hiện chính:** Mỗi phát hiện tối đa **3–4 bullet ngắn (≤ 40 từ/bullet)**. **Cấm nhồi > 5–6 con số liên tiếp vào 1 bullet**; nếu cần tách lớp view vs CTR cho nhiều box/thiết bị, bắt buộc chuyển thành **bảng mini 3–4 dòng**. Mỗi phát hiện gồm:
    - Sự kiện & độ lớn (`[SỐ LIỆU]`, click/ngày tròn nguyên, mức đóng góp `pp`, kèm Opportunity Sizing nếu có chênh lệch hiệu suất lớn)
    - Độ bền & kiểm tra phản biện (lấy trực tiếp `robust_summary_vi`, `direction_days_label`, đối chứng nhóm BTV/Stream/traffic nền)
    - Giả thuyết cạnh tranh (`[GIẢ THUYẾT]`)
-   - **Action Plan** phân tách rõ bộ phận đầu mối, hạn chốt đề xuất và ô trống `___` cho tên cá nhân:
+   - *Không đặt các bảng Action Plan rải rác dưới từng phát hiện.*
+4. **Bảng giao việc tuần (1 bảng duy nhất):** Đặt ngay cuối phần Phát hiện chính (trước `Đã kiểm tra nhưng không đáng lo`), gồm **5–6 đầu việc có tác động `click/ngày` lớn nhất**, xếp theo thứ tự ưu tiên:
 
-     | Hạng mục việc cụ thể | Bộ phận đầu mối | Tên cá nhân | Hạn chốt đề xuất | Tiêu chí xong |
-     |---|---|---|---|---|
-     | *(vd: Xuất log click/view theo giờ & top bài)* | BI / Tracking | `___` | Thứ Ba | *(tiêu chí cụ thể)* |
-     | *(vd: Đối chiếu thứ tự hiển thị & lịch thay đổi UI)* | Product / Frontend | `___` | Thứ Tư | *(tiêu chí cụ thể)* |
-     | *(vd: Rà soát pool gợi ý & luật xếp hạng)* | RecSys / Biên tập | `___` | Thứ Sáu | *(tiêu chí cụ thể)* |
+   | Ưu tiên | Hạng mục việc cụ thể | Bộ phận đầu mối | Tên cá nhân | Hạn chốt đề xuất | Tiêu chí xong |
+   |---|---|---|---|---|---|
+   | P0 | *(vd: Xuất log click/view theo giờ & top bài)* | BI / Tracking | `___` | Thứ Ba | *(tiêu chí cụ thể)* |
+   | P0 | *(vd: Đối chiếu thứ tự hiển thị & lịch thay đổi UI)* | Product / Frontend | `___` | Thứ Tư | *(tiêu chí cụ thể)* |
+   | P1 | *(vd: Rà soát pool gợi ý & luật xếp hạng)* | RecSys / Biên tập | `___` | Thứ Sáu | *(tiêu chí cụ thể)* |
 
-3. **Đã kiểm tra nhưng không đáng lo:** Ít nhất 1 mục (nhiễu 1 ngày chưa bền, box `n/m`, biến động nhỏ dưới ngưỡng).
-4. **Câu hỏi cần người trả lời:** Ít nhất 1 câu hỏi cụ thể gắn `[CẦN XÁC NHẬN]` (ngày spike, release, thay đổi UI chưa xác minh). **Cấm lặp lại chuỗi `%` chi tiết** đã trình bày ở Mục 1; chỉ nêu ngắn gọn mốc ngày + box/thiết bị + hành động cần xác nhận và tham chiếu gọn `(xem Phát hiện X)`.
-5. **Phụ lục:** Bảng KPI rút gọn (chỉ các cột cần đọc nhanh, số lượng làm tròn nguyên, có dấu tường minh, `n/m` cho box nền nhỏ). **Cột Độ bền** phải thể hiện rõ chiều ngày (vd: `Bền (giảm 7/7 ngày)`, `Bền (giảm 6/7 ngày)`) và bắt buộc giải thích lý do trượt khi chưa bền bằng `robust_summary_vi` (cấm viết `Bền (0/7)` hay `Không bền (6/7)` trống lý do).
+5. **Đã kiểm tra nhưng không đáng lo:** Ít nhất 1 mục (nhiễu 1 ngày chưa bền, box `n/m`, biến động nhỏ dưới ngưỡng).
+6. **Câu hỏi cần người trả lời:** Ít nhất 1 câu hỏi cụ thể gắn `[CẦN XÁC NHẬN]` (ngày spike, release, thay đổi UI chưa xác minh). **Cấm lặp lại chuỗi `%` chi tiết** đã trình bày ở Mục 1; chỉ nêu ngắn gọn mốc ngày + box/thiết bị + hành động cần xác nhận và tham chiếu gọn `(xem Phát hiện X)`.
+7. **Phụ lục:** Bảng KPI rút gọn trên khổ ngang A4, bổ sung đủ 2 cột kinh doanh **`Tỷ trọng View (%)`** (đọc từ `view_share_pct` của `compare_periods(..., group_by="box")` hoặc `query_data`) và **`CTP WoW`** (đọc từ `ctp_wow_pct`), số lượng làm tròn nguyên, có dấu tường minh, căn phải cột số.
+   - **Nhất quán dòng `n/m`:** khi `Click WoW = n/m` thì cột `Đóng góp (pp)` cũng ghi `n/m` (hoặc `—`), không trộn `n/m` với số pp nhỏ như `+0.02pp` hay `-0.01pp`.
+   - **Cột `Độ bền` rút gọn thoáng bảng:** box bền ghi rõ hướng (vd: `Bền (giảm 6/7)`, `Bền (tăng 5/7)`, cấm `Bền (0/7)`). Box chưa bền có số ngày cùng chiều `>= 5/7` **bắt buộc giữ từ khóa lý do ngắn** ngay trong ô bảng (vd: `Chưa bền — do T5 (*1)`, `Chưa bền — do T3 (*2)`) để không kích hoạt cảnh báo nhãn độ bền mơ hồ; chi tiết đầy đủ từ `robust_summary_vi` đặt ở ghi chú đánh số `(*1)`, `(*2)` ngay dưới bảng.
 
 ---
 
@@ -127,7 +141,7 @@ Mỗi nhận định chính phải gắn đúng **1 trong 3 nhãn** sau:
 3. **Tiêu đề kết luận tự nhiên & Zero LLM Math:** `title` phải là câu kết luận *takeaway* (>= 12 ký tự, >= 3 từ) dùng tiếng Việt tự nhiên (ưu tiên `"giảm 4.20% lượng click (-1,200 click/ngày)"` thay vì `"giảm 4.20% click/ngày"`). **Mọi con số xuất hiện trong `title`, `subtitle`, `footnote` và `alt_text` phải đã tồn tại trong `ToolLedger`** — nếu muốn viết tỷ số dạng `Ax`, Opportunity Sizing hoặc hiệu số phái sinh, bắt buộc gọi `calc(...)` trước khi gọi `plot_chart`.
 4. **Ẩn mã kỹ thuật nội bộ khỏi sản phẩm gửi lãnh đạo:** **CẤM** truyền `call_id` (`c-000X`), `box_id` thô tiếng Anh hay tên tool/bảng nội bộ (`decompose_change`, `compare_periods`, `query_data`, `box_daily`, `site_daily`) vào `title`, `subtitle`, `footnote` của biểu đồ hoặc caption ảnh.
 5. **Chọn nguồn dữ liệu:** Ưu tiên dùng `source_call_id="<source_call_id>"` (tái sử dụng kết quả vừa truy vấn cho `<box_id>`); chỉ truyền `sql` khi cần vẽ chuỗi ngày mới từ `<YYYY-MM-DD>` đến `<YYYY-MM-DD>` chưa truy vấn trước đó.
-6. **Chèn ảnh vào memo:** Dán nguyên văn chuỗi `markdown_embed` do `plot_chart` trả về ngay bên dưới Phát hiện tương ứng. Không tự sửa đường dẫn ảnh hoặc tự thêm con số chưa kiểm định vào phần mô tả ảnh.
+6. **Chèn ảnh & caption ngắn:** Dán nguyên văn đường dẫn ảnh từ `markdown_embed` do `plot_chart` trả về ngay bên dưới Phát hiện tương ứng (không tự sửa đường dẫn ảnh hoặc tự thêm con số chưa kiểm định). **Caption ảnh** không lặp nguyên văn tiêu đề xanh đậm đã nằm trong ảnh PNG; chỉ viết 1 dòng ghi chú/nguồn ngắn hoặc để alt-text gọn.
 
 ---
 

@@ -4,6 +4,8 @@
 - Ngôn ngữ doanh nghiệp súc tích, trực diện theo kết luận trước — bằng chứng sau.
 - Mỗi bullet tối đa 1–2 ý gọn; tuân thủ chặt giới hạn `max_bullets` và `max_chars` trong `knowledge/slide_spec.yaml`.
 - Trên **Slide 3**, mọi box được nhắc tới **bắt buộc gắn nhãn thiết bị `(PC)` hoặc `(Mob)`** ngay sau tên box, và chỉ trích dẫn fact có `period in {"full", "wow"}` (không trộn số liệu riêng tuần `w2`).
+- **Định dạng ngày trong văn xuôi & tiêu đề:** dùng định dạng tiếng Việt gọn (`01–14/03/2026`, `Thứ 5 11/03`); chỉ dùng `YYYY-MM-DD` khi gọi tham số tool/SQL.
+- **Caption ảnh trong memo:** không lặp nguyên văn tiêu đề xanh đậm đã nằm trong ảnh PNG; chỉ viết 1 dòng ghi chú/nguồn ngắn.
 
 ## 2. Quy ước Dấu & Làm tròn Số liệu
 - Toàn bộ làm tròn sử dụng quy tắc `round()` (half-even) nhất quán với Python/notebook.
@@ -23,8 +25,8 @@ Mọi nhận định phân tích và đề xuất được hệ thống tự đ�
 
 ## 4. Ràng buộc Độ bền, Nền nhỏ & Ngữ cảnh trống
 - Khi `robust == False`: **CẤM** dùng các từ `"tăng mạnh"`, `"giảm mạnh"`, `"duy nhất"`, `"vững"`, `"áp đảo"`. Bắt buộc nêu rõ ngày đột biến chi phối và mức WoW sau khi loại cặp cùng-thứ đó.
-- **Nhãn cột Độ bền rõ chiều ngày:** luôn ghi rõ hướng biến động (ví dụ: `Bền (giảm 7/7 ngày)`, `Bền (giảm 6/7 ngày)`); cấm ghi gây hiểu nhầm ngược kiểu `Bền (0/7)` hay `Bền (1/7)`. Khi trượt độ bền dù đủ số ngày cùng chiều, bắt buộc nêu ngắn lý do (ưu tiên dùng `robust_summary_vi`).
-- Khi box không đủ ngưỡng `eligible_for_wow == False`: hiển thị `n/m` (chữ xám `#6C757D`) ở cả bảng lẫn audit; cấm kéo vào câu insight biến động.
+- **Nhãn cột Độ bền rõ chiều ngày:** luôn ghi rõ hướng biến động (ví dụ: `Bền (giảm 7/7)`, `Bền (giảm 6/7)`); cấm ghi gây hiểu nhầm ngược kiểu `Bền (0/7)` hay `Bền (1/7)`. Khi trượt độ bền dù đủ số ngày cùng chiều (`>= 5/7`), bắt buộc giữ từ khóa lý do ngắn ngay trong ô bảng (ví dụ: `Chưa bền — do T5 (*1)`) và đặt diễn giải đầy đủ từ `robust_summary_vi` ở ghi chú đánh số dưới bảng.
+- Khi box không đủ ngưỡng `eligible_for_wow == False`: hiển thị `n/m` (chữ xám `#6C757D`) ở cả bảng lẫn audit; **cột `Click WoW`, `CTP WoW` và `Đóng góp (pp)` đều nhất quán ghi `n/m` (hoặc `—`)**, không trộn `n/m` với số pp nhỏ như `+0.02pp` hay `-0.01pp`; cấm kéo vào câu insight biến động.
 - Nhóm chuyển động rỗng: dùng nguyên văn *"Không có box nào đóng góp biến động vượt ngưỡng ±0.5 điểm phần trăm trong kỳ"*.
 - Khi `context/period_notes.md` trống hoặc không tồn tại: hiển thị nguyên văn *"Không có ghi chú nào được cung cấp"*.
 - Cấm tuyệt đối cụm `"% người dùng"`, `"người dùng độc nhất"` cạnh KPI cấp box (`user_box_days`).

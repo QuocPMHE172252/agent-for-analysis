@@ -407,3 +407,66 @@ def test_decompose_change_robustness_diagnostics_and_metric_dict_sync():
         assert m["dominant_share_of_net_delta_pct"] is None
         assert m["robust_fail_reasons"] == []
         assert m["robust_summary_vi"] is None
+
+
+def test_compare_periods_view_share_pct_additive_and_filter_invariant():
+    ledger = ToolLedger(session_id="test-view-share")
+
+    res_all = compare_periods(
+        "thanhnien",
+        W1_FROM,
+        W1_TO,
+        W2_FROM,
+        W2_TO,
+        group_by="box",
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert res_all.status == "ok"
+
+    res_dev = compare_periods(
+        "thanhnien",
+        W1_FROM,
+        W1_TO,
+        W2_FROM,
+        W2_TO,
+        group_by="device",
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert res_dev.status == "ok"
+    dev_views = {r["device"]: float(r["combined"]["views"]) for r in res_dev.data["rows"]}
+
+    for dev in ("pc", "mob"):
+        dev_rows = [r for r in res_all.data["rows"] if r["device"] == dev]
+        assert len(dev_rows) == 10
+        share_sum = 0.0
+        for row in dev_rows:
+            assert "view_share_pct" in row
+            expected = float(row["combined"]["views"]) / dev_views[dev] * 100.0
+            assert row["view_share_pct"] == pytest.approx(expected, abs=TOL)
+            assert ledger.contains_value(float(row["view_share_pct"]), tol=1e-6)
+            share_sum += float(row["view_share_pct"])
+        assert 99.99 <= share_sum <= 100.0 + TOL
+
+    # Filtering to a single box must keep view_share_pct anchored to total device Detail views
+    res_one = compare_periods(
+        "thanhnien",
+        W1_FROM,
+        W1_TO,
+        W2_FROM,
+        W2_TO,
+        group_by="box",
+        device="mob",
+        box_ids=["foryou2"],
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert res_one.status == "ok"
+    assert res_one.row_count == 1
+    full_foryou2 = next(
+        r for r in res_all.data["rows"] if r["device"] == "mob" and r["box_id"] == "foryou2"
+    )
+    assert res_one.data["rows"][0]["view_share_pct"] == pytest.approx(
+        full_foryou2["view_share_pct"], abs=TOL
+    )
+    assert res_one.data["rows"][0]["view_share_pct"] < 100.0

@@ -269,6 +269,7 @@ def compare_periods(
         "click_wow_pct = (clicks_per_day_B - clicks_per_day_A) / clicks_per_day_A * 100 (null/n/m nếu !eligible_for_wow).",
         "ctr_pct (combined) = (clicks_A + clicks_B) / (views_A + views_B) * 100 (khớp facts.json ctr.full).",
         "ctp_pct = sum(user_clicks) / sum(user_views) * 100 (user-box-days).",
+        "view_share_pct = views_box_AB / total_detail_views_device_AB * 100 (tỷ trọng view của box trên tổng view Detail cùng thiết bị).",
         "eligible_for_wow áp dụng ngưỡng site_config.thresholds.min_volume_for_wow.",
         "robust chỉ tính khi cả 2 kỳ dài đúng 7 ngày (bọc compute_box_robustness của engine.py).",
     ]
@@ -461,6 +462,9 @@ def compare_periods(
                     ordered_boxes = sorted(site_cfg.registry.boxes, key=lambda b: getattr(b, order_attr))
                     vol_cfg = site_cfg.thresholds.min_volume_for_wow[dev]
                     b_dev = box_df[box_df["device"] == dev]
+                    b_dev_a = b_dev[(b_dev["date"] >= a_from_s) & (b_dev["date"] <= a_to_s)]
+                    b_dev_b = b_dev[(b_dev["date"] >= b_from_s) & (b_dev["date"] <= b_to_s)]
+                    total_detail_views_dev = float(b_dev_a["views"].sum()) + float(b_dev_b["views"].sum())
 
                     box_specs: list[tuple[str, str, str, bool]] = [
                         (b.box_id, b.display_name, b.table_bucket, b.allow_partial_days)
@@ -479,6 +483,7 @@ def compare_periods(
                         pa = _compute_box_period_stats(sub_a, n_days_a, min_clicks_depth)
                         pb = _compute_box_period_stats(sub_b, n_days_b, min_clicks_depth)
                         comb = _compute_box_period_stats(sub_ab, n_days_a + n_days_b, min_clicks_depth)
+                        view_share_pct = safe_div(comb["views"], total_detail_views_dev, scale=100.0)
 
                         days_present = int(sub_ab["date"].nunique()) if not sub_ab.empty else 0
                         has_full_days = allow_partial or (days_present >= expected_union_days)
@@ -535,6 +540,7 @@ def compare_periods(
                                 "ctr_b_pct": pb["ctr_pct"],
                                 "ctp_pct": comb["ctp_pct"],
                                 "ctp_wow_pct": ctp_wow_pct,
+                                "view_share_pct": view_share_pct,
                                 "click_per_day_a": pa["clicks_per_day"],
                                 "click_per_day_b": pb["clicks_per_day"],
                                 "click_per_day_delta": delta["clicks_per_day"],
