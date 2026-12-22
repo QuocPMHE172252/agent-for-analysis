@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from report_agent.memo import MemoVerificationError, verify_numbers
-from report_agent.toolkit import ToolLedger, ToolResult, calc
+from report_agent.toolkit import ToolLedger, ToolResult, build_number_variants, calc
 
 
 def _make_sample_ledger() -> ToolLedger:
@@ -131,3 +131,29 @@ def test_verify_numbers_scans_image_alt_text_but_ignores_image_path():
     rep_ok = verify_numbers("![Mobile giảm 8.30%](charts/c0005_20261115.png)", ledger)
     assert rep_ok["ok"] is True
     assert rep_ok["coverage"]["total_tokens"] == 1
+
+
+def test_build_number_variants_positive_signed_comma_integer_and_verify():
+    assert "+1,606" in build_number_variants(1606.14)
+    assert "+1,606" in build_number_variants(1606.0)
+    assert "+472" in build_number_variants(472.3)
+
+    neg_variants = build_number_variants(-1606.14)
+    assert "-1,606" in neg_variants
+    assert "+1,606" not in neg_variants
+
+    ledger = ToolLedger(session_id="test-signed-comma-ledger")
+    ledger.record(
+        ToolResult(
+            status="ok",
+            call_id=ledger.next_call_id(),
+            tool="compare_periods",
+            params={"site_id": "thanhnien"},
+            data={"click_per_day_delta": 1606.14},
+            row_count=1,
+        )
+    )
+    assert ledger.contains_token("+1,606") is True
+    rep = verify_numbers("Tăng +1,606 click/ngày.", ledger)
+    assert rep["ok"] is True
+    assert rep["unmatched"] == []

@@ -71,7 +71,10 @@ formulas:
     days_up: "count(pair where Click_W2 > Click_W1) out of 7"
     days_down: "count(pair where Click_W2 < Click_W1) out of 7"
     leave_one_pair_out_wow_pct: "Click WoW (%) after dropping the single weekday pair with max abs(Click_W2 - Click_W1)"
-    robust_rule: "same_sign(leave_one_pair_out_wow_pct, click_wow_pct) AND ((days_up >= 5) if click_wow_pct > 0 else (days_down >= 5))"
+    robust_rule: >
+      same_sign(leave_one_pair_out_wow_pct, click_wow_pct)
+      AND abs(leave_one_pair_out_wow_pct) >= 0.5 * abs(click_wow_pct)
+      AND ((days_up >= 5) if click_wow_pct > 0 else (days_down >= 5))
 
 footnotes:
   slide_6: "Phạm vi: toàn bộ box có tiền tố {detail_prefix_label} theo thiết bị; Tỷ lệ Click/PV Site tính trên tổng Pageview toàn site."

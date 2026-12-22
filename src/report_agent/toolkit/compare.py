@@ -15,7 +15,7 @@ from report_agent.analytics.engine import (
 )
 from report_agent.data.local_provider import load_site_config
 from report_agent.formatting import pct_change, safe_div
-from report_agent.schemas import PeriodLabels, PeriodWindow, SiteConfig
+from report_agent.schemas import BoxRobustnessRow, PeriodLabels, PeriodWindow, SiteConfig
 from report_agent.store.repository import load_box_daily, load_site_daily
 from report_agent.toolkit.envelope import (
     ToolLedger,
@@ -590,6 +590,80 @@ def compare_periods(
     )
 
 
+def _build_robustness_diagnostics(
+    rob: Optional[BoxRobustnessRow],
+    click_wow_pct: Optional[float],
+    eligible_for_wow: bool,
+    lopo_wow: Optional[float],
+    robust: Optional[bool],
+    click_w1: float,
+    click_w2: float,
+) -> tuple[Optional[str], Optional[float], list[str], Optional[str]]:
+    """Build direction-aware robustness label, dominant share, fail reasons, and Vietnamese summary."""
+    if rob is None:
+        return None, None, [], None
+
+    net_delta = click_w2 - click_w1
+    dominant_share_of_net_delta_pct = (
+        safe_div(abs(rob.dominant_click_diff), abs(net_delta), scale=100.0)
+        if (rob.dominant_click_diff is not None and net_delta != 0.0)
+        else None
+    )
+
+    if not eligible_for_wow:
+        return "n/m", dominant_share_of_net_delta_pct, [], "Chưa đủ ngưỡng tính WoW (n/m)"
+
+    if click_wow_pct is None or click_wow_pct == 0.0:
+        summary = "Không biến động (0.00%)" if click_wow_pct == 0.0 else "n/m"
+        return "n/m", dominant_share_of_net_delta_pct, [], summary
+
+    wow = float(click_wow_pct)
+    is_up = wow > 0.0
+    consistent_days = rob.days_up if is_up else rob.days_down
+    dir_word = "tăng" if is_up else "giảm"
+    direction_days_label = (
+        f"Tăng {rob.days_up}/7 ngày" if is_up else f"Giảm {rob.days_down}/7 ngày"
+    )
+
+    reasons: list[str] = []
+    if lopo_wow is None:
+        reasons.append("flip_sign")
+    else:
+        same_sign = (wow > 0.0 and lopo_wow > 0.0) or (wow < 0.0 and lopo_wow < 0.0)
+        retains_magnitude = abs(lopo_wow) >= 0.5 * abs(wow)
+        if not same_sign:
+            reasons.append("flip_sign")
+        elif not retains_magnitude:
+            reasons.append("loses_half_magnitude")
+
+    if consistent_days < 5:
+        reasons.append("insufficient_consistent_days")
+
+    if robust is True or not reasons:
+        robust_summary_vi = f"Bền ({dir_word} {consistent_days}/7 ngày)"
+    else:
+        parts: list[str] = []
+        if "insufficient_consistent_days" in reasons:
+            parts.append(f"chỉ {dir_word} {consistent_days}/7 ngày")
+        if "flip_sign" in reasons:
+            if lopo_wow is not None:
+                parts.append(f"bỏ {rob.dominant_weekday_vi} đảo chiều {lopo_wow:+.2f}%")
+            else:
+                parts.append(f"bỏ {rob.dominant_weekday_vi} không đủ dữ liệu đối chứng")
+        elif "loses_half_magnitude" in reasons and lopo_wow is not None:
+            parts.append(
+                f"bỏ {rob.dominant_weekday_vi} còn {lopo_wow:+.2f}% (< 50% mức {wow:+.2f}%)"
+            )
+        robust_summary_vi = ("Chưa bền — " + ", ".join(parts)) if parts else "Chưa bền"
+
+    return (
+        direction_days_label,
+        dominant_share_of_net_delta_pct,
+        reasons,
+        robust_summary_vi,
+    )
+
+
 def decompose_change(
     site_id: str,
     a_from: Union[str, date],
@@ -687,6 +761,20 @@ def decompose_change(
                 if (rob is not None and kpi.eligible_for_wow)
                 else None
             )
+            (
+                direction_days_label,
+                dominant_share_of_net_delta_pct,
+                robust_fail_reasons,
+                robust_summary_vi,
+            ) = _build_robustness_diagnostics(
+                rob,
+                kpi.click_wow_pct,
+                kpi.eligible_for_wow,
+                lopo_wow,
+                kpi.robust,
+                kpi.click_w1,
+                kpi.click_w2,
+            )
             movers_list.append(
                 {
                     "box_id": box_id,
@@ -707,6 +795,10 @@ def decompose_change(
                     "days_up_label": f"{rob.days_up}/7" if rob is not None else None,
                     "dominant_day_label": rob.dominant_day_label if rob is not None else None,
                     "dominant_click_diff": rob.dominant_click_diff if rob is not None else None,
+                    "direction_days_label": direction_days_label,
+                    "dominant_share_of_net_delta_pct": dominant_share_of_net_delta_pct,
+                    "robust_fail_reasons": robust_fail_reasons,
+                    "robust_summary_vi": robust_summary_vi,
                 }
             )
 
@@ -798,6 +890,10 @@ def decompose_change(
                     "days_up_label": None,
                     "dominant_day_label": None,
                     "dominant_click_diff": None,
+                    "direction_days_label": None,
+                    "dominant_share_of_net_delta_pct": None,
+                    "robust_fail_reasons": [],
+                    "robust_summary_vi": None,
                 }
             )
 

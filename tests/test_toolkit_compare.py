@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 
 from report_agent import mcp_server
 from report_agent.toolkit import (
@@ -308,3 +309,101 @@ def test_mcp_new_tools_shared_ledger_save_and_security(tmp_path: Path):
     bad = mcp_server.query_data(site_id="../evil", sql="SELECT 1")
     assert bad["status"] == "error"
     assert bad["error_type"] == "ValueError"
+
+
+def test_decompose_change_robustness_diagnostics_and_metric_dict_sync():
+    metric_dict_path = ROOT / "knowledge" / "metric_dictionary.yaml"
+    metric_dict = yaml.safe_load(metric_dict_path.read_text(encoding="utf-8"))
+    robust_rule = metric_dict["formulas"]["robustness"]["robust_rule"]
+    assert "abs(leave_one_pair_out_wow_pct) >= 0.5 * abs(click_wow_pct)" in robust_rule
+
+    res_pc = decompose_change(
+        "thanhnien",
+        W1_FROM,
+        W1_TO,
+        W2_FROM,
+        W2_TO,
+        device="pc",
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert res_pc.status == "ok"
+    pc_by_id = {m["box_id"]: m for m in res_pc.data["movers"]}
+
+    foryou1_pc = pc_by_id["foryou1"]
+    assert foryou1_pc["days_up_label"] == "6/7"
+    assert foryou1_pc["direction_days_label"] == "Tăng 6/7 ngày"
+    assert foryou1_pc["robust"] is False
+    assert "loses_half_magnitude" in foryou1_pc["robust_fail_reasons"]
+    assert foryou1_pc["robust_fail_reasons"] == ["loses_half_magnitude"]
+    assert foryou1_pc["dominant_share_of_net_delta_pct"] == pytest.approx(
+        558.0 / 933.0 * 100.0, abs=TOL
+    )
+    assert (
+        foryou1_pc["robust_summary_vi"]
+        == "Chưa bền — bỏ Thứ 5 còn +13.65% (< 50% mức +28.25%)"
+    )
+
+    res_mob = decompose_change(
+        "thanhnien",
+        W1_FROM,
+        W1_TO,
+        W2_FROM,
+        W2_TO,
+        device="mob",
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert res_mob.status == "ok"
+    mob_by_id = {m["box_id"]: m for m in res_mob.data["movers"]}
+
+    foryou1_mob = mob_by_id["foryou1"]
+    assert foryou1_mob["direction_days_label"] == "Tăng 3/7 ngày"
+    assert foryou1_mob["robust"] is False
+    assert "flip_sign" in foryou1_mob["robust_fail_reasons"]
+    assert "insufficient_consistent_days" in foryou1_mob["robust_fail_reasons"]
+    assert foryou1_mob["dominant_share_of_net_delta_pct"] == pytest.approx(
+        4283.0 / 3307.0 * 100.0, abs=TOL
+    )
+    assert (
+        foryou1_mob["robust_summary_vi"]
+        == "Chưa bền — chỉ tăng 3/7 ngày, bỏ Thứ 5 đảo chiều -4.14%"
+    )
+
+    related_alg_mob = mob_by_id["related_alg"]
+    assert related_alg_mob["days_up_label"] == "0/7"
+    assert related_alg_mob["direction_days_label"] == "Giảm 7/7 ngày"
+    assert related_alg_mob["robust"] is True
+    assert related_alg_mob["robust_fail_reasons"] == []
+    assert related_alg_mob["robust_summary_vi"] == "Bền (giảm 7/7 ngày)"
+
+    foryou2_mob = mob_by_id["foryou2"]
+    assert foryou2_mob["direction_days_label"] == "Giảm 6/7 ngày"
+    assert foryou2_mob["robust"] is True
+    assert foryou2_mob["robust_fail_reasons"] == []
+    assert foryou2_mob["robust_summary_vi"] == "Bền (giảm 6/7 ngày)"
+
+    boxcate_mob = mob_by_id["boxcate_1_13"]
+    assert boxcate_mob["eligible_for_wow"] is False
+    assert boxcate_mob["direction_days_label"] == "n/m"
+    assert boxcate_mob["robust_fail_reasons"] == []
+
+    cross_mob = mob_by_id["cross_device_known"]
+    assert cross_mob["direction_days_label"] is None
+    assert cross_mob["dominant_share_of_net_delta_pct"] is None
+    assert cross_mob["robust_fail_reasons"] == []
+    assert cross_mob["robust_summary_vi"] is None
+
+    res_short = decompose_change(
+        "thanhnien",
+        "2026-11-02",
+        "2026-11-04",
+        "2026-11-09",
+        "2026-11-11",
+        device="mob",
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert res_short.status == "ok"
+    for m in res_short.data["movers"]:
+        assert m["direction_days_label"] is None
+        assert m["dominant_share_of_net_delta_pct"] is None
+        assert m["robust_fail_reasons"] == []
+        assert m["robust_summary_vi"] is None

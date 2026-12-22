@@ -142,6 +142,8 @@ def build_number_variants(value: float) -> list[str]:
             _add_unique(variants, seen, f"{s_abs}pp")
             _add_unique(variants, seen, f"{s_abs}x")
             if i_signed > 0:
+                _add_unique(variants, seen, f"+{s_signed}")
+                _add_unique(variants, seen, f"+{i_signed:,}")
                 _add_unique(variants, seen, f"+{s_signed}%")
                 _add_unique(variants, seen, f"+{s_signed}pp")
         else:
