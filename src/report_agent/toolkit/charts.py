@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 import textwrap
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Literal, Optional, Sequence, Union
 
@@ -398,6 +398,47 @@ def _strip_internal_refs(text: Optional[str]) -> str:
     return cleaned.strip()
 
 
+def _replace_raw_box_ids(text: Optional[str], site_cfg: Optional[SiteConfig]) -> str:
+    """Replace raw box_id tokens in boss-facing text with Vietnamese short_name/display_name."""
+    if not text:
+        return ""
+    if site_cfg is None:
+        return text
+
+    entries: list[tuple[str, str, str]] = [
+        (b.box_id, b.short_name or b.display_name, b.display_name)
+        for b in site_cfg.registry.boxes
+    ]
+    entries.append(("cross_device_known", "Cross-device (đã biết)", "Cross-device (đã biết)"))
+    entries.sort(key=lambda item: len(item[0]), reverse=True)
+
+    result = text
+    for bid, label, disp in entries:
+        if not bid or not label:
+            continue
+        pattern = re.compile(
+            rf"`(?P<tick>{re.escape(bid)})`|(?<![A-Za-z0-9_])(?P<bare>{re.escape(bid)})(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        )
+
+        def _sub(match: re.Match[str], _label: str = label, _disp: str = disp) -> str:
+            bare = match.group("bare")
+            if bare is not None and bare != bare.lower():
+                win_start = max(0, match.start() - len(_disp) - 4)
+                win_end = min(len(result), match.end() + len(_disp) + 4)
+                if _disp.lower() in result[win_start:win_end].lower():
+                    return match.group(0)
+            return _label
+
+        result = pattern.sub(_sub, result)
+        dup_pat = re.compile(
+            rf"{re.escape(label)}\s*\(\s*{re.escape(label)}\s*\)",
+            re.IGNORECASE,
+        )
+        result = dup_pat.sub(label, result)
+    return result
+
+
 def _format_period_span_vi(period_dict: Optional[dict[str, Any]]) -> str:
     if not isinstance(period_dict, dict):
         return ""
@@ -437,6 +478,8 @@ def _format_value(
             fmt = "float2"
         elif "duration" in m_low:
             fmt = "float1"
+        elif "delta" in m_low and any(k in m_low for k in ("click", "view", "pageview")):
+            fmt = "int" if (abs(value) >= 10 or float(value).is_integer()) else "float2"
         elif "delta" in m_low and abs(value) < 10000 and not float(value).is_integer():
             fmt = "float2"
         elif abs(value) >= 10 or float(value).is_integer():
@@ -1531,6 +1574,38 @@ def _adapt_query_data(
 # ---------------------------------------------------------------------------
 
 
+def _compute_line_ref_indices(
+    x_keys: Sequence[str],
+    is_date_axis: bool,
+    split_date: Optional[str],
+    hl_indices: Sequence[int],
+) -> list[int]:
+    """Return indices for same-weekday prior-week (t - 7d) reference dates behind post-split highlights."""
+    if not is_date_axis or not split_date or not hl_indices:
+        return []
+    try:
+        split_dt = date.fromisoformat(str(split_date).strip()[:10])
+    except ValueError:
+        return []
+
+    key_to_idx = {str(xk).strip()[:10]: i for i, xk in enumerate(x_keys)}
+    hl_set = set(hl_indices)
+    ref_set: set[int] = set()
+    for hi in hl_indices:
+        if hi < 0 or hi >= len(x_keys):
+            continue
+        try:
+            hi_dt = date.fromisoformat(str(x_keys[hi]).strip()[:10])
+        except ValueError:
+            continue
+        if hi_dt >= split_dt:
+            ref_key = (hi_dt - timedelta(days=7)).isoformat()
+            ref_idx = key_to_idx.get(ref_key)
+            if ref_idx is not None and ref_idx not in hl_set:
+                ref_set.add(ref_idx)
+    return sorted(ref_set)
+
+
 def _render_line_trend(
     plotted_data: dict[str, Any],
     req: PlotChartRequest,
@@ -1587,13 +1662,14 @@ def _render_line_trend(
         i for i, xk in enumerate(x_keys)
         if any(p.get("highlighted") for s in series_list for p in s["points"] if p["x"] == xk)
     ]
+    ref_indices = _compute_line_ref_indices(x_keys, is_date_axis, req.split_date, hl_indices)
 
     # Dynamic X ticks
     if n_pts <= 14:
         tick_idx = list(range(n_pts))
     elif n_pts <= 35:
         step = 2 if n_pts <= 22 else 3
-        tick_set = set(range(0, n_pts, step)) | {0, n_pts - 1} | set(hl_indices)
+        tick_set = set(range(0, n_pts, step)) | {0, n_pts - 1} | set(hl_indices) | set(ref_indices)
         if split_x is not None:
             after_split = int(math.ceil(split_x))
             if 0 <= after_split < n_pts:
@@ -1601,7 +1677,7 @@ def _render_line_trend(
         tick_idx = sorted(tick_set)
     else:
         step = max(7, int(round(n_pts / 8)))
-        tick_set = set(range(0, n_pts, step)) | {0, n_pts - 1} | set(hl_indices)
+        tick_set = set(range(0, n_pts, step)) | {0, n_pts - 1} | set(hl_indices) | set(ref_indices)
         tick_idx = sorted(tick_set)
 
     tick_labels = [
@@ -1676,6 +1752,31 @@ def _render_line_trend(
                 zorder=7,
             )
 
+        # Neutral text-only annotation for auto t - 7d reference points (never changes highlighted flag or marker)
+        labeled_set = set(label_indices)
+        for ri in ref_indices:
+            if ri in labeled_set or any(abs(ri - li) <= 1 for li in labeled_set):
+                continue
+            yv = ys[ri]
+            if np.isnan(yv):
+                continue
+            txt = _format_value(float(yv), req.value_format, metric_name)
+            ha = "left" if ri == 0 else ("right" if ri == n_pts - 1 else "center")
+            offset_y = -13 if (not auto_facet and len(series_list) > 1 and s_idx % 2 == 1) else 8
+            ax.annotate(
+                txt,
+                xy=(x_idx[ri], float(yv)),
+                xytext=(0, offset_y),
+                textcoords="offset points",
+                ha=ha,
+                va="bottom" if offset_y > 0 else "top",
+                fontsize=7.6,
+                fontweight="normal",
+                color=palette["text_muted"],
+                bbox=dict(boxstyle="round,pad=0.16", facecolor="white", edgecolor="none", alpha=0.88),
+                zorder=6,
+            )
+
         ax.set_ylim(max(0.0, min_v - y_span * 0.18) if min_v >= 0 else min_v - y_span * 0.18, max_v + y_span * 0.24)
 
     for i, ax in enumerate(axes):
@@ -1724,14 +1825,14 @@ def _render_waterfall_contrib(
     footnote: str,
     palette: dict[str, Any],
 ) -> tuple[Figure, tuple[float, float], str, Optional[str]]:
-    figsize = (8.0, 4.6)
+    points: list[dict[str, Any]] = plotted_data["series"][0]["points"]
+    metric = str(plotted_data.get("metric", ""))
+    n_bars = len(points)
+    figsize = (8.6, 4.9) if n_bars >= 9 else (8.0, 4.6)
     fig = Figure(figsize=figsize, dpi=_DPI, facecolor="white")
     ax = fig.add_subplot(1, 1, 1)
     _style_axis(ax, palette, grid_axis="y")
 
-    points: list[dict[str, Any]] = plotted_data["series"][0]["points"]
-    metric = str(plotted_data.get("metric", ""))
-    n_bars = len(points)
     x_pos = np.arange(n_bars, dtype=float)
 
     running = 0.0
@@ -1831,23 +1932,76 @@ def _render_waterfall_contrib(
             zorder=5,
         )
 
-    wrap_w = 13 if n_bars >= 6 else 18
-    x_labels = [_wrap_label(str(pt["label"]), width=wrap_w, max_lines=2) for pt in points]
-    ax.set_xticks(x_pos)
-    ax.set_xticklabels(x_labels, fontsize=7.6 if n_bars >= 7 else 8.1)
+    if n_bars >= 9:
+        wrap_w = 11
+        max_lines = 3
+        x_fontsize = 7.1
+        x_labels = [_wrap_label(str(pt["label"]), width=wrap_w, max_lines=max_lines) for pt in points]
+        ax.set_xticks(x_pos)
+        max_line_chars = max(
+            (len(line) for lbl in x_labels for line in lbl.splitlines()),
+            default=0,
+        )
+        slot_pt = figsize[0] * (0.98 - 0.10) * 72.0 / max(n_bars, 1)
+        needs_rotation = (max_line_chars * (x_fontsize * 0.56)) > (slot_pt * 0.92)
+        if needs_rotation:
+            ax.set_xticklabels(
+                x_labels,
+                fontsize=x_fontsize,
+                rotation=20,
+                ha="right",
+                rotation_mode="anchor",
+            )
+            bottom_margin = 0.22
+        else:
+            ax.set_xticklabels(x_labels, fontsize=x_fontsize)
+            bottom_margin = 0.20
+    else:
+        wrap_w = 13 if n_bars >= 6 else 18
+        x_labels = [_wrap_label(str(pt["label"]), width=wrap_w, max_lines=2) for pt in points]
+        ax.set_xticks(x_pos)
+        ax.set_xticklabels(x_labels, fontsize=7.6 if n_bars >= 7 else 8.1)
+        bottom_margin = 0.18
     ax.set_xlim(-0.55, n_bars - 0.45)
     ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: _format_value(v, req.value_format, metric)))
 
-    legend_handles = [
-        Patch(facecolor=palette["good_green"], label="Tăng"),
-        Patch(facecolor=palette["bad_red"], label="Giảm"),
-        Patch(facecolor=palette["neutral_gray"], label="Nhóm còn lại"),
-        Patch(facecolor=palette["header_navy"], label="Tổng ròng"),
-    ]
-    ax.legend(handles=legend_handles, loc="upper right", frameon=True, facecolor="white", edgecolor=palette["grid_light"], fontsize=7.4, ncol=4)
+    has_pos = any(
+        (not bool(pt.get("is_total", False))) and pt["x"] != "other_grouped" and float(pt["y"]) > 0.0
+        for pt in points
+    )
+    has_neg = any(
+        (not bool(pt.get("is_total", False))) and pt["x"] != "other_grouped" and float(pt["y"]) < 0.0
+        for pt in points
+    )
+    has_other = any(
+        (not bool(pt.get("is_total", False)))
+        and (pt["x"] == "other_grouped" or (colors[i] == palette["neutral_gray"] and heights[i] > 0.0))
+        for i, pt in enumerate(points)
+    )
+    has_total = any(bool(pt.get("is_total", False)) for pt in points)
+
+    legend_handles: list[Patch] = []
+    if has_pos:
+        legend_handles.append(Patch(facecolor=palette["good_green"], label="Tăng"))
+    if has_neg:
+        legend_handles.append(Patch(facecolor=palette["bad_red"], label="Giảm"))
+    if has_other:
+        legend_handles.append(Patch(facecolor=palette["neutral_gray"], label="Nhóm còn lại"))
+    if has_total:
+        legend_handles.append(Patch(facecolor=palette["header_navy"], label="Tổng ròng"))
+    if legend_handles:
+        ax.legend(
+            handles=legend_handles,
+            loc="upper right",
+            frameon=True,
+            facecolor="white",
+            edgecolor=palette["grid_light"],
+            fontsize=7.4,
+            ncol=len(legend_handles),
+        )
 
     fig.subplots_adjust(left=0.10, right=0.98)
-    _apply_header_and_footer(fig, title, subtitle, footnote, palette, top_margin=0.80, bottom_margin=0.18)
+    _apply_header_and_footer(fig, title, subtitle, footnote, palette, top_margin=0.80, bottom_margin=bottom_margin)
     return fig, figsize, "1x1", None
 
 
@@ -2303,8 +2457,8 @@ def plot_chart(
 
     plotted_data = sanitize_json_value(adapted["plotted_data"])
 
-    # Strip call_ids and internal tool/table names from every boss-facing text
-    clean_title = _strip_internal_refs(req.title)
+    # Strip call_ids and internal tool/table names and localize raw box_ids from every boss-facing text
+    clean_title = _replace_raw_box_ids(_strip_internal_refs(req.title), site_cfg)
     if len(clean_title) < 12 or len(clean_title.split()) < 3:
         return _error_result(
             call_id,
@@ -2312,8 +2466,8 @@ def plot_chart(
             "title sau khi loại bỏ mã kỹ thuật/tên công cụ nội bộ quá ngắn (< 12 ký tự hoặc < 3 từ).",
             ledger,
         )
-    clean_user_subtitle = _strip_internal_refs(req.subtitle)
-    clean_user_footnote = _strip_internal_refs(req.footnote)
+    clean_user_subtitle = _replace_raw_box_ids(_strip_internal_refs(req.subtitle), site_cfg)
+    clean_user_footnote = _replace_raw_box_ids(_strip_internal_refs(req.footnote), site_cfg)
 
     # Zero LLM Math Gate BEFORE writing any PNG (lazy import avoids memo <-> toolkit cycle)
     from report_agent.memo.verify_numbers import verify_numbers
@@ -2357,8 +2511,8 @@ def plot_chart(
         fn_parts = [f"Nguồn: Dữ liệu Box Rec {site_display_name}"]
         fn_parts.extend(adapted["extra_footnote_parts"])
         final_footnote = " · ".join(fn_parts) + "."
-    final_footnote = _strip_internal_refs(final_footnote)
-    final_subtitle = _strip_internal_refs(final_subtitle)
+    final_footnote = _replace_raw_box_ids(_strip_internal_refs(final_footnote), site_cfg)
+    final_subtitle = _replace_raw_box_ids(_strip_internal_refs(final_subtitle), site_cfg)
 
     # Render PNG using thread-safe OO API (Figure + FigureCanvasAgg inside rc_context)
     palette = load_chart_palette(slide_spec_path=slide_spec_path)

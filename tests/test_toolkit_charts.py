@@ -22,6 +22,13 @@ from report_agent.toolkit import (
     plot_chart,
     query_data,
 )
+from report_agent.toolkit.charts import (
+    _compute_line_ref_indices,
+    _format_value,
+    _render_line_trend,
+    _render_waterfall_contrib,
+    _replace_raw_box_ids,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 GOLDEN_STORE_ROOT = ROOT / "data" / "store"
@@ -898,3 +905,326 @@ def test_plot_chart_validation_errors_xor_missing_cache_bad_title_and_top_n(
 
     # Legacy generator still intact and callable
     assert callable(generate_all_charts)
+
+
+# ---------------------------------------------------------------------------
+# 14. WS3: integer delta formatting, dynamic legend & wide waterfall, t-7 ref, box_id localization
+# ---------------------------------------------------------------------------
+
+
+def test_format_value_auto_integer_for_click_view_deltas_and_waterfall_labels(tmp_path: Path):
+    assert _format_value(-840.43, "auto", "click_per_day_delta", signed=True) == "-840"
+    assert _format_value(-1606.14, "auto", "click_per_day_delta", signed=True) == "-1,606"
+    assert _format_value(472.43, "auto", "click_per_day_delta", signed=True) == "+472"
+    assert _format_value(-1234.56, "auto", "views_per_day_delta", signed=True) == "-1,235"
+    assert _format_value(2500.4, "auto", "pageviews_per_day_delta", signed=True) == "+2,500"
+    assert _format_value(-1.14, "auto", "click_per_day_delta", signed=True) == "-1.14"
+    assert _format_value(0.0, "auto", "click_per_day_delta", signed=True) == "0"
+
+    ledger = ToolLedger(session_id="ws3-wf-int")
+    dec = decompose_change(
+        "thanhnien",
+        W1_FROM,
+        W1_TO,
+        W2_FROM,
+        W2_TO,
+        device="mob",
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    res = plot_chart(
+        chart_type="waterfall_contrib",
+        site_id="thanhnien",
+        source_call_id=dec.call_id,
+        y_fields=["click_per_day_delta"],
+        top_n=6,
+        title="Mobile giảm 1,606 click/ngày (-5.60%) trong tuần so với tuần trước",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert res.status == "ok", res.error
+    _assert_valid_png(res.data["chart_path"])
+
+    req = PlotChartRequest(
+        chart_type="waterfall_contrib",
+        site_id="thanhnien",
+        source_call_id=dec.call_id,
+        y_fields=["click_per_day_delta"],
+        top_n=6,
+        title=res.data["title"],
+    )
+    fig, _, _, _ = _render_waterfall_contrib(
+        res.data["plotted_data"],
+        req,
+        res.data["title"],
+        res.data["subtitle"],
+        res.data["footnote"],
+        load_chart_palette(),
+    )
+    all_texts = [t.get_text() for t in fig.axes[0].texts]
+    joined = "\n".join(all_texts)
+    assert "-840" in joined
+    assert "-1,606" in joined
+    assert "-840.43" not in joined
+    assert "-1,606.14" not in joined
+
+
+def test_waterfall_dynamic_legend_and_wide_layout_for_nine_plus_bars(tmp_path: Path):
+    palette = load_chart_palette()
+    ledger = ToolLedger(session_id="ws3-wf-legend")
+    dec = decompose_change(
+        "thanhnien",
+        W1_FROM,
+        W1_TO,
+        W2_FROM,
+        W2_TO,
+        device="mob",
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+
+    # 1) Without top_n -> 11 bars, NO "Nhóm còn lại" in legend, wide figsize & smaller x font
+    res_full = plot_chart(
+        chart_type="waterfall_contrib",
+        site_id="thanhnien",
+        source_call_id=dec.call_id,
+        y_fields=["click_per_day_delta"],
+        title="Phân rã đầy đủ toàn bộ các box Mobile giữa hai tuần",
+        out_dir=str(tmp_path / "full"),
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert res_full.status == "ok", res_full.error
+    _assert_valid_png(res_full.data["chart_path"])
+
+    req_full = PlotChartRequest(
+        chart_type="waterfall_contrib",
+        site_id="thanhnien",
+        source_call_id=dec.call_id,
+        y_fields=["click_per_day_delta"],
+        title=res_full.data["title"],
+    )
+    fig_full, figsize_full, _, _ = _render_waterfall_contrib(
+        res_full.data["plotted_data"],
+        req_full,
+        res_full.data["title"],
+        res_full.data["subtitle"],
+        res_full.data["footnote"],
+        palette,
+    )
+    ax_full = fig_full.axes[0]
+    assert figsize_full == (8.6, 4.9)
+    legend_full = ax_full.get_legend()
+    assert legend_full is not None
+    assert [t.get_text() for t in legend_full.get_texts()] == ["Tăng", "Giảm", "Tổng ròng"]
+    xtick_labels = ax_full.get_xticklabels()
+    assert len(xtick_labels) == 11
+    assert all(lbl.get_fontsize() <= 7.1 for lbl in xtick_labels)
+
+    # 2) With top_n=6 -> 8 bars, includes "Nhóm còn lại" in legend, standard figsize
+    res_top6 = plot_chart(
+        chart_type="waterfall_contrib",
+        site_id="thanhnien",
+        source_call_id=dec.call_id,
+        y_fields=["click_per_day_delta"],
+        top_n=6,
+        title="Phân rã top box Mobile có gom nhóm còn lại giữa hai tuần",
+        out_dir=str(tmp_path / "top6"),
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert res_top6.status == "ok", res_top6.error
+    req_top6 = PlotChartRequest(
+        chart_type="waterfall_contrib",
+        site_id="thanhnien",
+        source_call_id=dec.call_id,
+        y_fields=["click_per_day_delta"],
+        top_n=6,
+        title=res_top6.data["title"],
+    )
+    fig_top6, figsize_top6, _, _ = _render_waterfall_contrib(
+        res_top6.data["plotted_data"],
+        req_top6,
+        res_top6.data["title"],
+        res_top6.data["subtitle"],
+        res_top6.data["footnote"],
+        palette,
+    )
+    assert figsize_top6 == (8.0, 4.6)
+    legend_top6 = fig_top6.axes[0].get_legend()
+    assert legend_top6 is not None
+    assert [t.get_text() for t in legend_top6.get_texts()] == [
+        "Tăng",
+        "Giảm",
+        "Nhóm còn lại",
+        "Tổng ròng",
+    ]
+
+    # 3) Synthetic negative-only waterfall -> legend has ONLY ["Giảm", "Tổng ròng"]
+    synth_data = {
+        "metric": "click_per_day_delta",
+        "series": [
+            {
+                "name": "delta",
+                "points": [
+                    {"x": "foryou2", "label": "Dành cho bạn - bot", "y": -600.0, "is_total": False},
+                    {"x": "related_btv", "label": "Tin liên quan (BTV)", "y": -400.0, "is_total": False},
+                    {"x": "total", "label": "Tổng ròng", "y": -1000.0, "is_total": True},
+                ],
+            }
+        ],
+    }
+    fig_neg, _, _, _ = _render_waterfall_contrib(
+        synth_data,
+        req_top6,
+        "Kiểm tra legend chỉ có giảm và tổng ròng",
+        "Phụ đề thử nghiệm",
+        "Nguồn thử nghiệm",
+        palette,
+    )
+    legend_neg = fig_neg.axes[0].get_legend()
+    assert legend_neg is not None
+    assert [t.get_text() for t in legend_neg.get_texts()] == ["Giảm", "Tổng ròng"]
+
+
+def test_line_trend_auto_t_minus_7_reference_annotation_preserves_highlighted_flag(tmp_path: Path):
+    palette = load_chart_palette()
+    ledger = ToolLedger(session_id="ws3-line-ref")
+    sql = (
+        "SELECT date, device, SUM(clicks) AS clicks "
+        "FROM box_daily "
+        "WHERE box_id = 'foryou1' AND device IN ('mob','pc') "
+        "AND date BETWEEN DATE '2026-11-02' AND DATE '2026-11-15' "
+        "GROUP BY date, device ORDER BY date, device"
+    )
+    res = plot_chart(
+        chart_type="line_trend",
+        site_id="thanhnien",
+        sql=sql,
+        x_field="date",
+        y_fields=["clicks"],
+        series_field="device",
+        split_date="2026-11-09",
+        highlight_x=["2026-11-12"],
+        title="Dành cho bạn - top tăng vọt ngày 12/11 so với cùng thứ tuần trước",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert res.status == "ok", res.error
+    _assert_valid_png(res.data["chart_path"])
+
+    pd_data = res.data["plotted_data"]
+    by_series = {s["name"]: {p["x"]: p for p in s["points"]} for s in pd_data["series"]}
+    mob_pts = by_series["Mobile Web"]
+    pc_pts = by_series["PC (Desktop)"]
+    assert mob_pts["2026-11-12"]["highlighted"] is True
+    assert mob_pts["2026-11-05"]["highlighted"] is False
+    assert pc_pts["2026-11-05"]["highlighted"] is False
+
+    x_keys = pd_data["categories"]
+    assert _compute_line_ref_indices(x_keys, True, "2026-11-09", [10]) == [3]
+    assert _compute_line_ref_indices(x_keys, True, "2026-11-09", [3, 10]) == []
+
+    req = PlotChartRequest(
+        chart_type="line_trend",
+        site_id="thanhnien",
+        sql=sql,
+        x_field="date",
+        y_fields=["clicks"],
+        series_field="device",
+        split_date="2026-11-09",
+        highlight_x=["2026-11-12"],
+        title=res.data["title"],
+    )
+    fig, _, _, _ = _render_line_trend(
+        pd_data,
+        req,
+        res.data["title"],
+        res.data["subtitle"],
+        res.data["footnote"],
+        palette,
+    )
+
+    # Mobile panel (axes[0])
+    mob_ax = fig.axes[0]
+    mob_texts = {t.get_text(): t.get_color() for t in mob_ax.texts}
+    assert mob_texts.get("9,429") == palette["bad_red"]
+    assert mob_texts.get("5,146") == palette["text_muted"]
+    assert len(mob_ax.collections) == 1
+
+    # PC panel (axes[1])
+    pc_ax = fig.axes[1]
+    pc_texts = {t.get_text(): t.get_color() for t in pc_ax.texts}
+    assert pc_texts.get("1,114") == palette["bad_red"]
+    assert pc_texts.get("556") == palette["text_muted"]
+    assert len(pc_ax.collections) == 1
+
+
+def test_plot_chart_localizes_raw_box_ids_before_verify_numbers(tmp_path: Path):
+    ledger = ToolLedger(session_id="ws3-localize-box-id")
+    dec = decompose_change(
+        "thanhnien",
+        W1_FROM,
+        W1_TO,
+        W2_FROM,
+        W2_TO,
+        device="mob",
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    res = plot_chart(
+        chart_type="waterfall_contrib",
+        site_id="thanhnien",
+        source_call_id=dec.call_id,
+        y_fields=["click_per_day_delta"],
+        top_n=6,
+        title="Biến động foryou2, related_btv và boxcate_1_13 trên Mobile (-5.60%)",
+        subtitle="Đối chiếu foryou1 và Đọc thêm (Stream) trong kỳ",
+        footnote="Ghi chú riêng cho cothebanquantam và dongsukien.",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert res.status == "ok", res.error
+    _assert_valid_png(res.data["chart_path"])
+
+    for field_name in ("title", "markdown_embed"):
+        txt = str(res.data[field_name])
+        assert "Dành cho bạn - bot" in txt
+        assert "Tin liên quan (BTV)" in txt
+        assert "Cụm boxcate1–13" in txt
+        for raw_id in ("foryou2", "related_btv", "boxcate_1_13"):
+            assert raw_id not in txt.lower()
+
+    assert "Dành cho bạn - top" in res.data["subtitle"]
+    assert "Đọc thêm (Stream)" in res.data["subtitle"]
+    assert "foryou1" not in res.data["subtitle"].lower()
+
+    assert "Có thể bạn quan tâm" in res.data["footnote"]
+    assert "Dòng sự kiện" in res.data["footnote"]
+    assert "cothebanquantam" not in res.data["footnote"].lower()
+    assert "dongsukien" not in res.data["footnote"].lower()
+
+    # Zero LLM Math must still block fabricated numbers even alongside raw box_id
+    bad = plot_chart(
+        chart_type="waterfall_contrib",
+        site_id="thanhnien",
+        source_call_id=dec.call_id,
+        y_fields=["click_per_day_delta"],
+        title="Hiệu quả boxcate_1_13 tăng 999 click mỗi ngày",
+        out_dir=str(tmp_path / "blocked"),
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert bad.status == "error"
+    assert "999" in (bad.error or "")
+    assert "13" not in (bad.error or "")
+    assert not (tmp_path / "blocked").exists()
+
+    # Helper sanity check for duplicate parenthetical cleanup
+    from report_agent.data.local_provider import load_site_config
+
+    site_cfg = load_site_config(ROOT / "knowledge" / "sites" / "thanhnien.yaml")
+    assert _replace_raw_box_ids("Dòng sự kiện (dongsukien)", site_cfg) == "Dòng sự kiện"
