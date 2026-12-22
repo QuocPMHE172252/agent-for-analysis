@@ -122,6 +122,105 @@ def test_knowledge_playbook_and_thanhnien_context_contracts():
         assert forbidden not in ctx
         assert forbidden not in pb
 
+    # WS4 Executive guidelines present in analyst_playbook.md
+    for ws4_token in (
+        "BI / Tracking",
+        "Product / Frontend",
+        "RecSys / Biên tập",
+        "robust_summary_vi",
+        "top_n=6",
+        "Opportunity Sizing",
+    ):
+        assert ws4_token in pb
+
+
+def test_render_memo_docx_strip_audit_refs_and_save_memo_style_lint(tmp_path: Path):
+    charts_dir = tmp_path / "charts"
+    charts_dir.mkdir(parents=True)
+    png_path = charts_dir / "c0053_demo.png"
+    Image.new("RGB", (400, 200), color=(31, 78, 121)).save(png_path)
+
+    raw_md = (
+        "# Weekly Analyst Memo\n\n"
+        "Tổng click Mobile giảm 5.60% (c-0001) so với tuần trước (c-0016, c-0017).\n\n"
+        "- Ý cấp 1 đã kiểm tra (c-0002).\n"
+        "  - Ý cấp 2 giữ thụt lề (xem Phát hiện 1, c-0003).\n\n"
+        "| Box | Click/ngày |\n"
+        "| --- | ---: |\n"
+        "| Dành cho bạn - bot (c-0004) | 5,230 |\n\n"
+        "![Biểu đồ sạch (c-0005)](charts/c0053_demo.png)\n"
+    )
+
+    docx_keep = render_memo_docx(
+        raw_md, tmp_path / "keep.docx", base_dir=tmp_path, strip_audit_refs=False
+    )
+    doc_keep = Document(str(docx_keep))
+    text_keep = "\n".join(p.text for p in doc_keep.paragraphs)
+    assert "(c-0001)" in text_keep
+    assert "(c-0016, c-0017)" in text_keep
+
+    docx_clean = render_memo_docx(
+        raw_md, tmp_path / "clean.docx", base_dir=tmp_path, strip_audit_refs=True
+    )
+    doc_clean = Document(str(docx_clean))
+    all_clean_parts = [p.text for p in doc_clean.paragraphs]
+    for tbl in doc_clean.tables:
+        for row in tbl.rows:
+            all_clean_parts.extend(cell.text for cell in row.cells)
+    text_clean = "\n".join(all_clean_parts)
+    assert "c-000" not in text_clean.lower()
+    assert "c-001" not in text_clean.lower()
+    assert " ," not in text_clean
+    assert " ." not in text_clean
+    assert "()" not in text_clean
+    assert len(doc_clean.inline_shapes) == 1
+    assert any(p.style.name == "List Bullet 2" for p in doc_clean.paragraphs)
+
+    # Verify save_memo writes audit/memo_style_check.json, returns style_warnings/needs_style_polish,
+    # and exports memo.docx with strip_audit_refs=True
+    mcp_server.reset_session_ledger(session_id="pytest-style-lint-session")
+    r_calc = mcp_server.calc(expression="43501")
+    assert r_calc["status"] == "ok"
+
+    dirty_memo = (
+        "# Weekly Memo\n"
+        f"- Dữ liệu đạt 43,501 click/ngày ({r_calc['call_id']}), box foryou2.\n"
+    )
+    res_dirty = mcp_server.save_memo(
+        markdown=dirty_memo,
+        site_id="thanhnien",
+        run_id="memo_style_dirty",
+        export_docx=True,
+        out_dir=str(tmp_path),
+    )
+    assert res_dirty["status"] == "ok"
+    assert res_dirty["verify_numbers"]["ok"] is True
+    assert res_dirty["needs_revision"] is False
+    assert res_dirty["needs_style_polish"] is True
+    assert len(res_dirty["style_warnings"]) >= 2
+    style_path = Path(res_dirty["memo_style_check_path"])
+    assert style_path.exists()
+    style_json = json.loads(style_path.read_text(encoding="utf-8"))
+    assert style_json["ok"] is False
+    dirty_doc_text = "\n".join(p.text for p in Document(res_dirty["memo_docx_path"]).paragraphs)
+    assert r_calc["call_id"] not in dirty_doc_text
+
+    clean_memo = (
+        "# Weekly Memo\n"
+        "- Tổng click Mobile đạt 43,501 click/ngày.\n"
+    )
+    res_clean = mcp_server.save_memo(
+        markdown=clean_memo,
+        site_id="thanhnien",
+        run_id="memo_style_clean",
+        export_docx=True,
+        out_dir=str(tmp_path),
+    )
+    assert res_clean["status"] == "ok"
+    assert res_clean["needs_style_polish"] is False
+    assert res_clean["style_warnings"] == []
+    assert json.loads(Path(res_clean["memo_style_check_path"]).read_text(encoding="utf-8"))["ok"] is True
+
 
 def test_mcp_save_memo_and_weekly_analyst_memo_prompt(tmp_path: Path):
     mcp_server.reset_session_ledger(session_id="pytest-memo-session")

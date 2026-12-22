@@ -1,6 +1,6 @@
 # Sổ tay Phân tích Weekly Memo (Analyst Playbook)
 
-Tài liệu hướng dẫn quy trình tư duy, tiêu chuẩn bằng chứng, cấu trúc memo và các điều cấm cho Analyst Agent khi trả lời câu hỏi ad-hoc và viết memo tuần qua MCP. **Mọi con số phải đến từ tool và được lưu trong `ToolLedger`.**
+Tài liệu hướng dẫn quy trình tư duy, tiêu chuẩn bằng chứng, cấu trúc memo gửi lãnh đạo (*Executive Surface*) và các điều cấm cho Analyst Agent khi trả lời câu hỏi ad-hoc và viết memo tuần qua MCP. **Mọi con số phải đến từ tool và được lưu đầy đủ trong `audit/tool_ledger.json` (`ToolLedger`).**
 
 ---
 
@@ -9,7 +9,7 @@ Tài liệu hướng dẫn quy trình tư duy, tiêu chuẩn bằng chứng, c�
 1. **Bước 1 — Kiểm tra phạm vi & ngữ cảnh:**
    - Gọi `get_schema(site_id, reset_ledger=True)` khi bắt đầu kỳ phân tích mới (hoặc `get_schema(site_id)` nếu đang tiếp tục cùng phiên) để dọn sổ kiểm toán cũ và xem bảng, cột, đơn vị, danh sách `box_id`, `devices`, vùng phủ ngày (`box_min_date..box_max_date`, `box_days`, `box_missing_dates`).
    - Gọi `get_site_context(site_id)` để đọc sơ đồ UI, vai trò từng box, ràng buộc doanh thu và trạng thái xác minh UI từng thiết bị.
-   - Đọc kỹ mọi cảnh báo `is_partial_day`, `missing_dates`, `caveats`. **Nếu thiếu lịch sử nhiều tuần** (ví dụ chỉ có ít ngày để đánh giá xu hướng/baseline dài hạn), phải nói thẳng `insufficient_history` — tuyệt đối không tự suy diễn trend.
+   - Đọc kỹ mọi cảnh báo `is_partial_day`, `missing_dates`, `caveats`. **Nếu thiếu lịch sử nhiều tuần** (ví dụ kho chỉ phủ 14 ngày nên chưa đủ nền nhiều tuần để đánh giá xu hướng dài hạn), phải nói rõ giới hạn đó bằng tiếng Việt tự nhiên trên memo (không tự suy diễn trend dài hạn và **cấm** in token kỹ thuật như `insufficient_history` ra memo).
 
 2. **Bước 2 — Bức tranh tổng (Traffic nền vs Hiệu quả Detail):**
    - Gọi `compare_periods(..., group_by="site")` để kiểm tra biến động nền (`pageviews`, `users`, `duration_sec`).
@@ -21,9 +21,9 @@ Tài liệu hướng dẫn quy trình tư duy, tiêu chuẩn bằng chứng, c�
    - Không coi thứ hạng mặc định hay một finding cố định về cấu trúc là kết luận của kỳ báo cáo; luôn ưu tiên tác động thực tế bằng **click/ngày** và độ bền dữ liệu.
 
 4. **Bước 4 — Kiểm tra độ bền & đột biến theo ngày:**
-   - Với mỗi mover lớn, đọc kỹ `eligible_for_wow`, `robust`, `days_up/7`, `leave_one_pair_out_wow_pct`, `dominant_day_label`, `dominant_click_diff`.
+   - Với mỗi mover lớn, đọc kỹ `eligible_for_wow`, `robust`, `direction_days_label`, `dominant_share_of_net_delta_pct`, `robust_fail_reasons`, `robust_summary_vi`, `leave_one_pair_out_wow_pct`, `dominant_day_label`, `dominant_click_diff`.
    - Dùng `query_data` xem chuỗi theo từng ngày để xác định biến động là xu hướng nhiều ngày hay chỉ do một ngày đột biến (spike). Kiểm tra xem spike có xuất hiện **đồng thời trên cả PC và Mobile** hay không.
-   - Nếu không có baseline nhiều tuần để kiểm định bất thường, phải nêu rõ giới hạn đó.
+   - Nếu không có baseline nhiều tuần để kiểm định bất thường, phải nêu rõ giới hạn đó bằng ngôn ngữ nghiệp vụ dễ hiểu.
 
 5. **Bước 5 — Tự phản biện chính mình (bắt buộc):**
    - **Phản biện giả thuyết thuật toán (ALG):** Trước khi nghi ngờ thuật toán ALG kém đi, hãy kiểm tra xem **box biên tập tay (BTV), box Stream và Pageview nền** có cùng giảm hay không. Nếu cả BTV và ALG cùng giảm, **KHÔNG quy kết riêng cho ALG**; hãy trình bày các giả thuyết cạnh tranh (nội dung, traffic nền, sự kiện chung, kỹ thuật đo lường).
@@ -39,48 +39,81 @@ Tài liệu hướng dẫn quy trình tư duy, tiêu chuẩn bằng chứng, c�
 
 Mỗi nhận định chính phải gắn đúng **1 trong 3 nhãn** sau:
 
-- **`[SỐ LIỆU]`**: Sự kiện đo trực tiếp từ kết quả tool, kèm mã tham chiếu `(c-000X)`. Không diễn giải vượt quá con số.
+- **`[SỐ LIỆU]`**: Sự kiện đo trực tiếp từ kết quả tool. **Không** chèn mã `(c-000X)` lên mặt giấy `memo.md` / `memo.docx` (truy vết đầy đủ đã được lưu tự động trong `audit/tool_ledger.json`). Không diễn giải vượt quá con số.
 - **`[GIẢ THUYẾT]`**: Suy luận nguyên nhân từ dữ liệu/bối cảnh UI. Bắt buộc nêu rõ: (i) bằng chứng ủng hộ, (ii) bằng chứng phản bác/chưa đủ, và (iii) cách kiểm chứng tiếp theo.
 - **`[CẦN XÁC NHẬN]`**: Điều phụ thuộc thông tin ngoài dữ liệu (release, sự kiện biên tập, cấu hình UI chưa xác minh).
 
 ---
 
-## 3. Định lượng tác động & quy ước số liệu
+## 3. Từ điển Việt hóa bắt buộc & Quy ước số liệu cho lãnh đạo
+
+### 3.1. Từ điển Việt hóa bắt buộc (cấm rác kỹ thuật trên memo & biểu đồ)
+
+| Cấm viết trong memo / biểu đồ | Bắt buộc viết thay thế |
+|---|---|
+| `foryou2`, `foryou1`, `related_btv`, `related_alg`, `cothebanquantam`, `tindocnhieu`, `stream`, `dongsukien`, `boxcate_1_13`, `cross_device_known` | `Dành cho bạn - bot`, `Dành cho bạn - top`, `Tin liên quan (BTV)`, `Tin liên quan (ALG)`, `Có thể bạn quan tâm`, `Tin đọc nhiều`, `Đọc thêm (Stream)`, `Dòng sự kiện`, `Cụm 13 box chuyên mục`, `Cross-device (đã biết)` |
+| `(c-0001)`, `(c-0016, c-0017)` | **Bỏ hoàn toàn** khỏi `memo.md` và `memo.docx` (truy vết nằm trong `audit/tool_ledger.json`) |
+| `box_missing_dates = []`, `site_missing_dates = []` | *"Không thiếu ngày dữ liệu nào trong kỳ"* |
+| `insufficient_history` | *"Dữ liệu kho mới phủ 14 ngày nên chưa đủ nền nhiều tuần để kết luận xu hướng dài hạn"* |
+| `ui_layout.mob.status = unknown` | *"Chưa có sơ đồ giao diện Mobile được xác minh"* |
+| `robust = false` / `robust = true` | *"Chưa bền"* / *"Bền"* — dùng `robust_summary_vi` để nêu rõ chiều ngày và lý do trượt (đảo dấu / hụt >50% biên độ khi bỏ 1 ngày / không đủ 5/7 ngày cùng chiều) |
+| `contrib_pp`, `is_caution_volume = true`, `eligible_for_wow = false` | *"Đóng góp (pp)"*, *"Lưu lượng nền nhỏ"*, *"Chưa đủ ngưỡng tính biến động tuần (`n/m`)"* |
+
+### 3.2. Định lượng tác động, làm tròn & quy ước chỉ số
 
 - **Bắt buộc quy đổi sang click/ngày bằng tool `calc`** (cấm tính nhẩm trong đầu). Không chỉ nói "% tăng/giảm" mà không có độ lớn tuyệt đối.
+- **Quy ước làm tròn cho lãnh đạo:**
+  - Số lượng (`PV/ngày`, `view/ngày`, `click/ngày`, `delta click/ngày`, `user_views/ngày`): **làm tròn số nguyên** khi `>= 10` (ví dụ: `45,200 click/ngày`, `1,050,000 PV/ngày`, `-1,200 click/ngày`; không để `.00` hay `.57`).
+  - Tỷ lệ (`%`, `pp`): **2 chữ số thập phân** (ví dụ: `-4.20%`, `-1.80pp`, `4.50%`).
+  - Độ sâu đọc (`Depth`), tỷ số (`Ax`): **2 chữ số thập phân** (ví dụ: `2.40`, `5.20x`).
 - **Quy ước dấu (theo `knowledge/style_guide.md`):**
-  - Trong **bảng KPI**: dùng dấu tường minh (`+4.20%`, `-3.10%`, `-1.25pp`).
-  - Trong **câu văn sau động từ "tăng"/"giảm"**: dùng giá trị tuyệt đối (Đúng: `"click giảm 3.10%"`; **Cấm**: `"click giảm -3.10%"`).
+  - Trong **bảng KPI**: dùng dấu tường minh (`+3.10%`, `-4.20%`, `-1.80pp`).
+  - Trong **câu văn sau động từ "tăng"/"giảm"**: dùng giá trị tuyệt đối (Đúng: `"click giảm 4.20%"`; **Cấm**: `"click giảm -4.20%"`).
 - **Quy ước chỉ số (theo `knowledge/metric_dictionary.yaml`):**
   - `user_views` và `user_clicks` cấp box là **user-box-days**, không phải số người dùng độc nhất (unique users).
   - `Exit View (%)` luôn tính theo trọng số `Total View`.
   - `Click Depth` luôn tính theo trọng số `Total Click` trên ngày có click (`n/m` nếu tổng click `< 30`).
   - Box có `< 50` click/ngày (hoặc `< 350` click/tuần nền) là `n/m` cho WoW.
-  - Khi `robust == False`, **cấm** dùng từ mạnh (`"giảm mạnh"`, `"tăng mạnh"`, `"áp đảo"`, `"vững"`, `"duy nhất"`) và phải nêu ngày chi phối kèm WoW sau khi loại ngày đó.
+  - Khi box chưa bền (`robust` là sai), **cấm** dùng từ mạnh (`"giảm mạnh"`, `"tăng mạnh"`, `"áp đảo"`, `"vững"`, `"duy nhất"`) và phải nêu ngày chi phối kèm WoW sau khi loại ngày đó (dùng trực tiếp `robust_summary_vi`).
+
+### 3.3. Quy ước Opportunity Sizing (định lượng cơ hội)
+
+- Khi một phát hiện chỉ ra chênh lệch hiệu suất lớn giữa hai box ngang độ tiếp cận (ví dụ hai box cùng khu vực hiển thị), **bắt buộc dùng `calc(...)`** tính thêm **2 kịch bản cơ hội** (ước tính bằng `click/ngày`):
+  - **Trần lý thuyết (bằng mức box dẫn đầu):** `view_box_thap_ngay * (ctr_cao - ctr_thap) / 100`.
+  - **Kịch bản bảo thủ (thu hẹp 25%–50% khoảng cách):** giúp lãnh đạo cân đối chi phí kỹ thuật với lợi ích mang lại.
+- Luôn ghi rõ đây là *ước tính tiềm năng, không phải cam kết* và nêu kèm điều kiện chưa kiểm tra thứ tự render/vị trí trong giao diện nếu có.
 
 ---
 
 ## 4. Cấu trúc Memo chuẩn (tối đa ~1.5 trang + phụ lục)
 
-1. **Headline (2–3 câu):** Chuyện gì xảy ra + lớn cỡ nào (click/ngày, %) + bạn nên làm gì trước.
+1. **Headline (2–3 câu):** Chuyện gì xảy ra + lớn cỡ nào (click/ngày tròn nguyên, %) + hành động ưu tiên trước.
 2. **3 phát hiện chính:** Mỗi phát hiện gồm:
-   - Sự kiện & độ lớn (`[SỐ LIỆU]`, click/ngày, `contrib_pp`, `(c-000X)`)
-   - Độ bền & kiểm tra phản biện (`robust`, `days_up/7`, `leave_one_pair_out`, so sánh đối chứng)
+   - Sự kiện & độ lớn (`[SỐ LIỆU]`, click/ngày tròn nguyên, mức đóng góp `pp`, kèm Opportunity Sizing nếu có chênh lệch hiệu suất lớn)
+   - Độ bền & kiểm tra phản biện (lấy trực tiếp `robust_summary_vi`, `direction_days_label`, đối chứng nhóm BTV/Stream/traffic nền)
    - Giả thuyết cạnh tranh (`[GIẢ THUYẾT]`)
-   - Bước tiếp theo cụ thể + tiêu chí đo thành công (**Người phụ trách: `___` — để trống để con người điền**)
-3. **Đã kiểm tra nhưng không đáng lo:** Ít nhất 1 mục (nhiễu 1 ngày `robust == False`, box `n/m`, biến động nhỏ dưới ngưỡng).
-4. **Câu hỏi cần người trả lời:** Ít nhất 1 câu hỏi cụ thể gắn `[CẦN XÁC NHẬN]` (ngày spike, release, thay đổi UI chưa xác minh).
-5. **Phụ lục:** Bảng KPI rút gọn (chỉ các cột cần đọc nhanh, có dấu tường minh và `n/m` cho box nền nhỏ).
+   - **Action Plan** phân tách rõ bộ phận đầu mối, hạn chốt đề xuất và ô trống `___` cho tên cá nhân:
+
+     | Hạng mục việc cụ thể | Bộ phận đầu mối | Tên cá nhân | Hạn chốt đề xuất | Tiêu chí xong |
+     |---|---|---|---|---|
+     | *(vd: Xuất log click/view theo giờ & top bài)* | BI / Tracking | `___` | Thứ Ba | *(tiêu chí cụ thể)* |
+     | *(vd: Đối chiếu thứ tự hiển thị & lịch thay đổi UI)* | Product / Frontend | `___` | Thứ Tư | *(tiêu chí cụ thể)* |
+     | *(vd: Rà soát pool gợi ý & luật xếp hạng)* | RecSys / Biên tập | `___` | Thứ Sáu | *(tiêu chí cụ thể)* |
+
+3. **Đã kiểm tra nhưng không đáng lo:** Ít nhất 1 mục (nhiễu 1 ngày chưa bền, box `n/m`, biến động nhỏ dưới ngưỡng).
+4. **Câu hỏi cần người trả lời:** Ít nhất 1 câu hỏi cụ thể gắn `[CẦN XÁC NHẬN]` (ngày spike, release, thay đổi UI chưa xác minh). **Cấm lặp lại chuỗi `%` chi tiết** đã trình bày ở Mục 1; chỉ nêu ngắn gọn mốc ngày + box/thiết bị + hành động cần xác nhận và tham chiếu gọn `(xem Phát hiện X)`.
+5. **Phụ lục:** Bảng KPI rút gọn (chỉ các cột cần đọc nhanh, số lượng làm tròn nguyên, có dấu tường minh, `n/m` cho box nền nhỏ). **Cột Độ bền** phải thể hiện rõ chiều ngày (vd: `Bền (giảm 7/7 ngày)`, `Bền (giảm 6/7 ngày)`) và bắt buộc giải thích lý do trượt khi chưa bền bằng `robust_summary_vi` (cấm viết `Bền (0/7)` hay `Không bền (6/7)` trống lý do).
 
 ---
 
 ## 5. Danh sách điều cấm
 
+- **CẤM** rải mã `(c-000X)`, `box_id` thô tiếng Anh hoặc cú pháp kỹ thuật (`= true/false`, `==`, `[]`, `insufficient_history`, `ui_layout.mob.status`, `is_caution_volume`) lên `memo.md` / `memo.docx`.
 - **CẤM** liệt kê nhãn `Tốt` / `Yếu` / `Đạt ngưỡng` như là "insight".
-- **CẤM** lặp lại cùng một ý ở nhiều mục khác nhau trong memo.
+- **CẤM** lặp lại cùng một ý hoặc lặp lại chuỗi `%` chi tiết ở mục Câu hỏi.
 - **CẤM** đề xuất chung chung kiểu `"tiếp tục theo dõi"` mà không có tiêu chí/ngưỡng hành động cụ thể.
 - **CẤM** khẳng định nguyên nhân nhân quả khi chưa có bằng chứng đối chứng hoặc chưa loại trừ giả thuyết cạnh tranh.
-- **CẤM** nêu nhận định về vị trí hiển thị, phễu tầng hoặc banner QC trên **Mobile** khi `ui_layout.mob.status == unknown` (chỉ được đặt thành câu hỏi).
+- **CẤM** nêu nhận định về vị trí hiển thị, phễu tầng hoặc banner QC trên **Mobile** khi quy tắc nội bộ ghi `ui_layout.mob.status == unknown` (cấm xuất chữ `unknown` ra memo gửi lãnh đạo; chỉ được đặt thành câu hỏi xác minh giao diện Mobile).
 - **CẤM** đề xuất xóa hoặc giảm số lượng dải banner QC trên PC (ràng buộc doanh thu).
 - **CẤM** gọi `user_views` / `user_clicks` cấp box là `% người dùng` hay `người dùng độc nhất`.
 - **CẤM** tự bịa số hoặc tự tính nhẩm ngoài `calc` / `ToolLedger`.
@@ -90,14 +123,16 @@ Mỗi nhận định chính phải gắn đúng **1 trong 3 nhãn** sau:
 ## 6. Biểu đồ minh họa trong Memo (2–3 biểu đồ *takeaway*)
 
 1. **Số lượng & vai trò:** Mỗi memo chỉ vẽ **2–3 biểu đồ** qua `plot_chart(...)` theo nguyên tắc **1 biểu đồ = 1 Phát hiện chính** (hỗ trợ 5 khuôn: `line_trend`, `waterfall_contrib`, `grouped_bar`, `horizontal_bar`, `stacked_bar`).
-2. **Tiêu đề kết luận & Zero LLM Math:** `title` phải là câu kết luận *takeaway* (>= 12 ký tự, >= 3 từ). **Mọi con số xuất hiện trong `title`, `subtitle`, `footnote` và `alt_text` phải đã tồn tại trong `ToolLedger`** — nếu muốn viết tỷ số dạng `Ax` hoặc hiệu số phái sinh, bắt buộc gọi `calc(...)` trước khi gọi `plot_chart`.
-3. **Ẩn mã kỹ thuật nội bộ khỏi sản phẩm gửi lãnh đạo:** **CẤM** truyền `call_id` (`c-000X`) hay tên tool/bảng nội bộ (`decompose_change`, `compare_periods`, `query_data`, `box_daily`, `site_daily`) vào `title`, `subtitle`, `footnote` của biểu đồ hoặc caption ảnh.
-4. **Chọn nguồn dữ liệu:** Ưu tiên dùng `source_call_id="<source_call_id>"` (tái sử dụng kết quả vừa truy vấn cho `<box_id>`); chỉ truyền `sql` khi cần vẽ chuỗi ngày mới từ `<YYYY-MM-DD>` đến `<YYYY-MM-DD>` chưa truy vấn trước đó.
-5. **Chèn ảnh vào memo:** Dán nguyên văn chuỗi `markdown_embed` do `plot_chart` trả về ngay bên dưới Phát hiện tương ứng. Không tự sửa đường dẫn ảnh hoặc tự thêm con số chưa kiểm định vào phần mô tả ảnh.
+2. **Gom nhóm cho biểu đồ Waterfall:** Khi `waterfall_contrib` có `>= 8` box, khuyến nghị truyền `top_n=6` để gom các box biến động nhỏ vào cột xám `"Nhóm còn lại"` giúp trục X thoáng rõ.
+3. **Tiêu đề kết luận tự nhiên & Zero LLM Math:** `title` phải là câu kết luận *takeaway* (>= 12 ký tự, >= 3 từ) dùng tiếng Việt tự nhiên (ưu tiên `"giảm 4.20% lượng click (-1,200 click/ngày)"` thay vì `"giảm 4.20% click/ngày"`). **Mọi con số xuất hiện trong `title`, `subtitle`, `footnote` và `alt_text` phải đã tồn tại trong `ToolLedger`** — nếu muốn viết tỷ số dạng `Ax`, Opportunity Sizing hoặc hiệu số phái sinh, bắt buộc gọi `calc(...)` trước khi gọi `plot_chart`.
+4. **Ẩn mã kỹ thuật nội bộ khỏi sản phẩm gửi lãnh đạo:** **CẤM** truyền `call_id` (`c-000X`), `box_id` thô tiếng Anh hay tên tool/bảng nội bộ (`decompose_change`, `compare_periods`, `query_data`, `box_daily`, `site_daily`) vào `title`, `subtitle`, `footnote` của biểu đồ hoặc caption ảnh.
+5. **Chọn nguồn dữ liệu:** Ưu tiên dùng `source_call_id="<source_call_id>"` (tái sử dụng kết quả vừa truy vấn cho `<box_id>`); chỉ truyền `sql` khi cần vẽ chuỗi ngày mới từ `<YYYY-MM-DD>` đến `<YYYY-MM-DD>` chưa truy vấn trước đó.
+6. **Chèn ảnh vào memo:** Dán nguyên văn chuỗi `markdown_embed` do `plot_chart` trả về ngay bên dưới Phát hiện tương ứng. Không tự sửa đường dẫn ảnh hoặc tự thêm con số chưa kiểm định vào phần mô tả ảnh.
 
 ---
 
-## 7. Lưu memo & tự kiểm tra số liệu
+## 7. Lưu memo & tự kiểm tra số liệu + văn phong
 
 - Sau khi soạn xong bản nháp Markdown, **bắt buộc gọi `save_memo(markdown, site_id=..., run_id=..., export_docx=True)`**.
-- Nếu kết quả trả về có `verify_numbers.unmatched` không rỗng (`needs_revision == True`), hãy rà soát từng token bị lệch, gọi `calc` hoặc tool dữ liệu tương ứng nếu cần, sửa lại Markdown và gọi `save_memo` lại (**tối đa 2 vòng tự sửa**).
+- Nếu kết quả trả về có `verify_numbers.unmatched` không rỗng (`needs_revision == True`), hãy rà soát từng token bị lệch, gọi `calc` hoặc tool dữ liệu tương ứng nếu cần, sửa lại Markdown và gọi `save_memo` lại.
+- Nếu `needs_style_polish == True` (`style_warnings` không rỗng), hãy xử lý hết các cảnh báo kỹ thuật/văn phong (mã `c-000X`, `box_id` thô, số lẻ nặng trên số lượng lớn, nhãn độ bền mơ hồ, lặp `%` trong mục Câu hỏi) trước khi chốt (**tối đa 2 vòng tự sửa**).

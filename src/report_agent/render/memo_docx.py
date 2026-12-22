@@ -26,6 +26,62 @@ _HR_RE = re.compile(r"^[-*_]{3,}\s*$")
 _TABLE_SEP_RE = re.compile(r"^\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$")
 _MAX_IMAGE_WIDTH_IN = 6.2
 _MAX_IMAGE_HEIGHT_IN = 6.8
+_PROTECT_SPAN_RE = re.compile(r"\]\([^)]+\)|https?://\S+")
+_PAREN_CALL_IDS_RE = re.compile(
+    r"\(\s*(?:(?:nguồn|source|ref|refs|xem)\s*[:;]?\s*)?`?c-\d{3,}`?(?:\s*[,;/]\s*`?c-\d{3,}`?)*\s*\)",
+    re.IGNORECASE,
+)
+_BARE_CALL_ID_RE = re.compile(r"(?<![A-Za-z0-9_])`?c-\d{3,}`?(?![A-Za-z0-9_])", re.IGNORECASE)
+
+
+def _strip_audit_refs_from_text(text: str) -> str:
+    """Remove tool call_id citations such as (c-0001) or (c-0016, c-0017) and tidy spacing."""
+    placeholders: list[str] = []
+
+    def _stash(match: re.Match[str]) -> str:
+        idx = len(placeholders)
+        placeholders.append(match.group(0))
+        return f"\x00LINK{idx}\x00"
+
+    cleaned = _PROTECT_SPAN_RE.sub(_stash, text)
+    cleaned = _PAREN_CALL_IDS_RE.sub("", cleaned)
+    cleaned = _BARE_CALL_ID_RE.sub("", cleaned)
+    cleaned = re.sub(r"\(\s*[,;:\-–—·]+\s*", "(", cleaned)
+    cleaned = re.sub(r"\s*[,;:\-–—·]+\s*\)", ")", cleaned)
+    cleaned = re.sub(r"\(\s*\)", "", cleaned)
+    cleaned = re.sub(r"\[\s*\]", "", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"[ \t]+([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"\([ \t]+", "(", cleaned)
+    cleaned = re.sub(r"[ \t]+\)", ")", cleaned)
+    cleaned = re.sub(r"\s+([|])", r" \1", cleaned)
+    cleaned = re.sub(r"([|])\s+", r"\1 ", cleaned)
+
+    for idx, original in enumerate(placeholders):
+        cleaned = cleaned.replace(f"\x00LINK{idx}\x00", original)
+    return cleaned.rstrip()
+
+
+def _strip_audit_refs_markdown(markdown: str) -> str:
+    """Strip audit call_id references from Markdown lines while preserving indentation and image paths."""
+    out_lines: list[str] = []
+    for raw_line in markdown.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            out_lines.append(raw_line)
+            continue
+        indent_len = len(raw_line) - len(raw_line.lstrip(" \t"))
+        indent = raw_line[:indent_len]
+
+        img_match = _IMAGE_RE.match(stripped)
+        if img_match:
+            clean_alt = _strip_audit_refs_from_text(img_match.group(1)).strip()
+            out_lines.append(f"{indent}![{clean_alt}]({img_match.group(2)})")
+            continue
+
+        cleaned_body = _strip_audit_refs_from_text(stripped).lstrip()
+        out_lines.append(f"{indent}{cleaned_body}")
+    return "\n".join(out_lines)
 
 
 def _apply_font(style_or_run, font_name: str = _FONT_NAME, size_pt: Optional[float] = None, bold: Optional[bool] = None) -> None:
@@ -186,6 +242,7 @@ def render_memo_docx(
     *,
     base_dir: Optional[Union[Path, str]] = None,
     root_dir: Optional[Union[Path, str]] = None,
+    strip_audit_refs: bool = False,
 ) -> Path:
     """Render minimal Canva-friendly Markdown memo into an A4 Segoe UI Word document."""
     doc = Document()
@@ -194,7 +251,8 @@ def render_memo_docx(
     base = Path(base_dir) if base_dir is not None else Path.cwd()
     dst = Path(output_path)
     resolved_root = Path(root_dir) if root_dir is not None else None
-    lines = markdown.splitlines()
+    rendered_md = _strip_audit_refs_markdown(markdown) if strip_audit_refs else markdown
+    lines = rendered_md.splitlines()
     i = 0
     n = len(lines)
 

@@ -39,7 +39,7 @@ from report_agent.data.local_provider import (
     load_site_config,
 )
 from report_agent.llm.client import GeminiClient, LlmClientError, MissingApiKeyError
-from report_agent.memo import verify_numbers
+from report_agent.memo import lint_executive, verify_numbers
 from report_agent.orchestrator import PipelineOptions, PipelineResult, run_pipeline
 from report_agent.period import PeriodValidationError, resolve_period
 from report_agent.render.memo_docx import render_memo_docx
@@ -1095,6 +1095,14 @@ def save_memo(
 
         ledger_path = audit_dir / "tool_ledger.json"
         check_path = audit_dir / "memo_numbers_check.json"
+        style_check_path = audit_dir / "memo_style_check.json"
+        cfg_path = ROOT_DIR / "knowledge" / "sites" / f"{clean_site}.yaml"
+        site_cfg = load_site_config(cfg_path) if cfg_path.exists() else None
+        style_report = lint_executive(
+            markdown,
+            site_cfg=site_cfg,
+            output_path=style_check_path,
+        )
         with _LEDGER_LOCK:
             _SESSION_LEDGER.save(ledger_path)
             check_report = verify_numbers(
@@ -1111,15 +1119,22 @@ def save_memo(
                 run_dir / "memo.docx",
                 base_dir=run_dir,
                 root_dir=ROOT_DIR,
+                strip_audit_refs=True,
             )
             memo_docx_path = str(docx_out)
 
         needs_revision = not bool(check_report["ok"])
+        needs_style_polish = not bool(style_report["ok"])
         revision_hint = (
             "Còn con số chưa khớp ToolLedger trong `verify_numbers.unmatched`. "
             "Hãy đối chiếu hoặc gọi `calc`, sửa lại các con số đó và gọi `save_memo` lại (tối đa 2 vòng)."
             if needs_revision
-            else "Toàn bộ số liệu trong memo đã khớp ToolLedger."
+            else (
+                "Số liệu đã khớp ToolLedger, nhưng còn cảnh báo văn phong trong `style_warnings` "
+                "(hãy làm sạch trước khi gửi lãnh đạo)."
+                if needs_style_polish
+                else "Toàn bộ số liệu trong memo đã khớp ToolLedger và sạch cảnh báo Executive lint."
+            )
         )
         return {
             "status": "ok",
@@ -1129,7 +1144,10 @@ def save_memo(
             "memo_docx_path": memo_docx_path,
             "tool_ledger_path": str(ledger_path),
             "memo_numbers_check_path": str(check_path),
+            "memo_style_check_path": str(style_check_path),
             "verify_numbers": check_report,
+            "style_warnings": style_report["warnings"],
+            "needs_style_polish": needs_style_polish,
             "needs_revision": needs_revision,
             "revision_hint": revision_hint,
         }
@@ -1213,9 +1231,15 @@ def weekly_analyst_memo(
         "Hãy thực hiện tuần tự bằng các MCP tools có sẵn (`get_schema(site_id=..., reset_ledger=True)` khi bắt đầu kỳ mới, "
         "`get_site_context`, `compare_periods`, `decompose_change`, `query_data`, `calc`, `plot_chart`) — "
         "tuyệt đối KHÔNG tính nhẩm và KHÔNG bịa số ngoài `ToolLedger`.\n"
+        "Khi soạn bản nháp gửi lãnh đạo (Executive Surface), tuyệt đối KHÔNG chèn mã `(c-000X)`, `box_id` thô "
+        "hay cờ/cú pháp kỹ thuật vào memo và biểu đồ (truy vết nằm trong `audit/tool_ledger.json`); "
+        "làm tròn số nguyên cho số lượng >= 10, dùng `robust_summary_vi` cho cột Độ bền, "
+        "không lặp chuỗi `%` trong mục Câu hỏi, tính Opportunity Sizing bằng `calc` khi có khoảng cách hiệu suất lớn, "
+        "và tách rõ đầu mối Action Plan (`BI / Tracking`, `Product / Frontend`, `RecSys / Biên tập`) kèm hạn chốt đề xuất.\n"
         "Khi hoàn tất bản nháp, hãy gọi `save_memo(markdown=..., site_id='"
-        f"{clean_site}', export_docx=True)`. Nếu `verify_numbers.unmatched` không rỗng, "
-        "hãy sửa lại số liệu (hoặc tính qua `calc`) và gọi `save_memo` lại tối đa **2 vòng**.\n\n"
+        f"{clean_site}', export_docx=True)`. Nếu `verify_numbers.unmatched` không rỗng hoặc "
+        "`needs_style_polish` là `True` (`style_warnings` không rỗng), hãy sửa lại số liệu/văn phong "
+        "(hoặc tính qua `calc`) và gọi `save_memo` lại tối đa **2 vòng**.\n\n"
         "---\n\n"
         f"{playbook_text}\n\n"
         "---\n\n"
