@@ -97,3 +97,65 @@ def test_lint_executive_passes_clean_memo_and_ignores_false_positives():
     assert rep["warning_count"] == 0
     assert rep["warnings"] == []
     assert rep["summary_by_rule"] == {}
+
+
+def test_lint_executive_missing_ctp_abs_column():
+    bad_md = (
+        "## Phụ lục\n"
+        "| Box | View/ngày | Click/ngày | Click WoW | CTR (%) | CTP WoW | Độ bền |\n"
+        "| --- | ---: | ---: | ---: | ---: | ---: | --- |\n"
+        "| Đọc thêm (Stream) | 100,000 | 3,000 | -4.00% | 3.00% | -5.00% | Bền (giảm 6/7) |\n\n"
+        "| **Box** | **Click/ngày** | **`CTP WoW (%)`** |\n"
+        "| :--- | ---: | ---: |\n"
+        "| Tin đọc nhiều | 1,200 | -8.00% |\n"
+    )
+    rep_bad = lint_executive(bad_md, site_cfg=SITE_CFG)
+    assert rep_bad["ok"] is False
+    assert rep_bad["summary_by_rule"] == {"missing_ctp_abs_column": 2}
+    assert [w["match"] for w in rep_bad["warnings"]] == ["CTP WoW", "CTP WoW (%)"]
+
+    good_md = (
+        "## Phụ lục\n"
+        "| Box | View/ngày | Click/ngày | Click WoW | CTR (%) | CTP (%) | CTP WoW | Độ bền |\n"
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n"
+        "| Đọc thêm (Stream) | 100,000 | 3,000 | -4.00% | 3.00% | 12.50% | -5.00% | Bền (giảm 6/7) |\n\n"
+        "| Box | Click/ngày | CTP | CTP WoW |\n"
+        "| --- | ---: | ---: | ---: |\n"
+        "| Tin đọc nhiều | 1,200 | 8.20% | -8.00% |\n\n"
+        "| Box | View WoW | CTR (%) |\n"
+        "| --- | ---: | ---: |\n"
+        "| Dòng sự kiện | -2.00% | 1.50% |\n"
+    )
+    rep_good = lint_executive(good_md, site_cfg=SITE_CFG)
+    assert rep_good["ok"] is True, rep_good["warnings"]
+    assert rep_good["warnings"] == []
+
+
+def test_lint_executive_dense_numbers_in_bullet():
+    bad_md = (
+        "## Bối cảnh nhanh\n"
+        "- **Vị thế Detail:** Chiếm 32.97% click nội bộ Mobile (Box rec 32.47%, Box phụ 0.50%; "
+        "Home 59.21%, Category 7.82%) và 25.50% PC (Box rec 25.14%, Box phụ 0.36%; Home 60.59%, "
+        "Category 13.91%). Mobile gấp 1.85x PC (27,903 so với 15,073 click/ngày); PV nền tuần 2 "
+        "đạt 1,392,953 PV/ngày (Mobile giảm 2.59%, PC tăng 0.07%).\n"
+        "1. Đúng ngưỡng cảnh báo gồm 10, 20, 30, 40, 50, 60, 70 và 80 click/ngày.\n"
+    )
+    rep_bad = lint_executive(bad_md, site_cfg=SITE_CFG)
+    assert rep_bad["ok"] is False
+    assert rep_bad["summary_by_rule"] == {"dense_numbers_in_bullet": 2}
+    assert rep_bad["warnings"][0]["match"].startswith("16 token số")
+    assert rep_bad["warnings"][1]["match"].startswith("8 token số")
+
+    good_md = (
+        "## Phát hiện\n"
+        "- Ngày 12/11 (Thứ 5, Tuần 2, xem Phát hiện 1, gắn P0 #1–#3 (*1)), box tăng 11.52% "
+        "(+472 click/ngày) nhưng chưa bền (tăng 3/7 ngày, bỏ Thứ 5 đảo -4.14%); "
+        "đạt 5,146 → 9,429 (+83.23%) dù PV giảm 9.97% (boxcate1–13 ổn định).\n"
+        "1. Danh sách có số thứ tự nhưng chỉ gồm 10, 20, 30, 40, 50, 60 và 70 click/ngày.\n\n"
+        "| Box | C1 | C2 | C3 | C4 | C5 | C6 | C7 | C8 | C9 |\n"
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n"
+        "| Bảng nhiều số ngoài rule bullet | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |\n"
+    )
+    rep_good = lint_executive(good_md, site_cfg=SITE_CFG)
+    assert rep_good["ok"] is True, rep_good["warnings"]
+    assert rep_good["warnings"] == []

@@ -57,6 +57,60 @@ _HEADING_RE = re.compile(r"^(#{1,4})\s+(.+)$")
 _QUESTION_HEADING_RE = re.compile(r"câu\s+hỏi", re.IGNORECASE)
 _PCT_TOKEN_RE = re.compile(r"[+-]?\d+(?:[.,]\d+)?%")
 
+_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
+_MD_INLINE_STRIP_RE = re.compile(r"[*_`~]+")
+_CTP_WOW_COL_RE = re.compile(r"(?:\bctp\b.*\bwow\b|\bwow\b.*\bctp\b)", re.IGNORECASE)
+_CTP_WORD_RE = re.compile(r"\bctp\b", re.IGNORECASE)
+_CTP_DELTA_WORD_RE = re.compile(
+    r"(?:\bwow\b|\bdelta\b|biến\s+động|chênh\s+lệch|\bpp\b)",
+    re.IGNORECASE,
+)
+
+_PROSE_BULLET_RE = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)")
+_BULLET_NON_METRIC_MASK_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # Tool call IDs like c-0001
+    re.compile(r"\bc-\d{3,}\b", re.IGNORECASE),
+    # Identifier ranges like boxcate1–13
+    re.compile(r"\b[A-Za-z_]+\d+\s*[–-]\s*\d+\b"),
+    # ISO dates like 2026-11-02
+    re.compile(r"\b20\d{2}-\d{2}-\d{2}\b"),
+    # Vietnamese date ranges like 02-08/11, 02–15/11/2026, and dates/day-ratios like 12/11, 6/7
+    re.compile(r"\b\d{1,2}\s*[–-]\s*\d{1,2}/\d{1,2}(?:/\d{2,4})?\b"),
+    re.compile(r"\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b"),
+    # Standalone calendar years 2020..2035
+    re.compile(r"\b20(?:2\d|3[0-5])\b"),
+    # Footnote markers like (*1) and task refs like #1, #1–#3
+    re.compile(r"\(\*\d+\)"),
+    re.compile(r"#\d+(?:\s*[–-]\s*#?\d+)?"),
+    # Vietnamese structural labels: Tầng 3, Mục 2, Bước 4, Phần 1, Slide 9, Tuần 1, Thứ 5, Hình 3, Bảng 2, Phát hiện 1
+    re.compile(
+        r"\b(?:tầng|mục|bước|phần|slide|tuần|thứ|hình|bảng|phát\s+hiện)\s+\d+(?:[–-]\d+)?\b",
+        re.IGNORECASE,
+    ),
+)
+_BULLET_NUMBER_TOKEN_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s(\[|:=*`–—→,;]))"
+    r"([+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+[.,]\d+|\d+)(?:%|pp|x|s)?)"
+    r"(?![A-Za-z0-9_])"
+)
+_DENSE_BULLET_THRESHOLD = 8
+
+
+def _parse_table_cells(line: str) -> list[str]:
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    return [_MD_INLINE_STRIP_RE.sub("", cell).strip() for cell in s.split("|")]
+
+
+def _extract_bullet_number_tokens(bullet_body: str) -> list[str]:
+    cleaned = bullet_body
+    for rx in _BULLET_NON_METRIC_MASK_PATTERNS:
+        cleaned = rx.sub(lambda m: " " * len(m.group(0)), cleaned)
+    return [m.group(1) for m in _BULLET_NUMBER_TOKEN_RE.finditer(cleaned)]
+
 
 def _mask_links_and_paths(line: str) -> str:
     masked = line
@@ -90,6 +144,8 @@ def lint_executive(
       4. heavy_decimals_on_counts
       5. ambiguous_robust_label
       6. repeated_pct_in_questions
+      7. missing_ctp_abs_column
+      8. dense_numbers_in_bullet
     """
     warnings: list[dict[str, Any]] = []
     box_specs = _build_box_id_specs(site_cfg)
@@ -132,13 +188,48 @@ def lint_executive(
         question_heading = ""
         question_pct_tokens = []
 
-    for line_no, raw_line in enumerate(markdown.splitlines(), start=1):
+    lines = markdown.splitlines()
+    in_table = False
+    for idx, raw_line in enumerate(lines):
+        line_no = idx + 1
         stripped = raw_line.strip()
         if stripped.startswith("```"):
             in_code_fence = not in_code_fence
+            in_table = False
             continue
         if in_code_fence:
             continue
+
+        # Track Markdown table blocks & check Rule 7 on table header lines
+        is_table_header = (
+            "|" in stripped
+            and idx + 1 < len(lines)
+            and bool(_TABLE_SEP_RE.match(lines[idx + 1].strip()))
+        )
+        if is_table_header:
+            in_table = True
+            header_cells = _parse_table_cells(stripped)
+            ctp_wow_cols = [c for c in header_cells if _CTP_WOW_COL_RE.search(c)]
+            if ctp_wow_cols:
+                has_ctp_abs = any(
+                    _CTP_WORD_RE.search(c) and not _CTP_DELTA_WORD_RE.search(c)
+                    for c in header_cells
+                )
+                if not has_ctp_abs:
+                    warnings.append(
+                        {
+                            "rule": "missing_ctp_abs_column",
+                            "line": line_no,
+                            "match": ctp_wow_cols[0],
+                            "message": (
+                                f"Bảng có cột '{ctp_wow_cols[0]}' nhưng thiếu cột 'CTP (%)' tuyệt đối. "
+                                "Hãy bổ sung cột 'CTP (%)' cạnh 'CTP WoW' để lãnh đạo nắm quy mô nền."
+                            ),
+                            "context": stripped[:160],
+                        }
+                    )
+        elif in_table and ("|" not in stripped or not stripped):
+            in_table = False
 
         # Track question section boundaries on headings
         h_match = _HEADING_RE.match(stripped)
@@ -258,6 +349,27 @@ def lint_executive(
                         "context": ctx,
                     }
                 )
+
+        # 8. dense_numbers_in_bullet (prose bullets outside Markdown tables)
+        if not in_table and not stripped.startswith("|") and not h_match:
+            b_match = _PROSE_BULLET_RE.match(masked)
+            if b_match:
+                bullet_body = masked[b_match.end() :]
+                num_tokens = _extract_bullet_number_tokens(bullet_body)
+                if len(num_tokens) >= _DENSE_BULLET_THRESHOLD:
+                    sample = ", ".join(num_tokens[:6])
+                    warnings.append(
+                        {
+                            "rule": "dense_numbers_in_bullet",
+                            "line": line_no,
+                            "match": f"{len(num_tokens)} token số ({sample})",
+                            "message": (
+                                f"Một bullet văn xuôi chứa {len(num_tokens)} token số (>= {_DENSE_BULLET_THRESHOLD}). "
+                                "Hãy chuyển sang bảng mini/Scorecard hoặc tách thành 2 bullet ngắn để dễ quét trong 3 phút."
+                            ),
+                            "context": ctx,
+                        }
+                    )
 
     _flush_question_section()
 

@@ -507,3 +507,16 @@ def test_compact_robust_label_lint_and_prompt_sync():
     assert "chart3_group" in prompt_txt
     assert "view_share_pct" in prompt_txt
     assert "1,200 từ" in prompt_txt
+    # WS3 contract: 2-lane action plan, anti-duplication, executive tone
+    assert "Làn P0" in prompt_txt
+    assert "Làn P1/P2" in prompt_txt
+    assert "lượt tiếp cận box/ngày" in prompt_txt
+    assert "**Giả thuyết:**" in prompt_txt
+    assert "cấm chép lại nguyên văn các dòng p0" in prompt_txt.lower()
+
+    style_txt = (ROOT / "knowledge" / "style_guide.md").read_text(encoding="utf-8")
+    assert "lượt tiếp cận box/ngày" in style_txt
+    assert "Làn P0" in style_txt
+    assert "Làn P1/P2" in style_txt
+    for forbidden in ("2026-11-02", "2026-11-15", "02/11", "15/11", "-14.88", "-5.60", "+3.77"):
+        assert forbidden not in style_txt

@@ -8,6 +8,8 @@
 - **Bảng "Mốc neo tổng quan 60 giây" (Baseline Scorecard):** đặt ngay dưới `Headline` (2 dòng `Mobile Web` / `PC Desktop`, 7 cột: `PV nền W2/ngày (WoW)`, `Users nền/ngày (WoW)`, `View Detail/ngày (WoW)`, `Click Detail/ngày (W1 → W2 · WoW)`, `CTR chung Detail (W1 → W2)`, `Tỷ trọng Detail / Click nội bộ`) thay cho bullet nhồi nhiều số; ngay dưới bảng chỉ giữ **2–3 bullet siêu gọn (`≤ 30 từ/bullet`)**.
 - **Ngữ cảnh vị trí & vai trò box (PC đã xác minh):** trích ngắn 4–5 dòng từ `site_context` (đặt đầu Phụ lục hoặc cuối Mốc neo tổng quan), trong đó nêu rõ: `Dành cho bạn - top` giữ mạch đọc (diễn giải ngược theo `100% - Exit View`), `Đọc thêm (Stream)` có `Exit View` cao là bình thường vì nằm cuối trang, `Tin đọc nhiều` & `Cụm 13 box chuyên mục (boxcate1–13)` ở cột phụ 1/3 PC, `Tin liên quan` PC gồm 1 ảnh + 2 link chữ, và ghi rõ Mobile chưa xác minh sơ đồ giao diện.
 - **Ngân sách biểu đồ 3–4 hình & caption ảnh trong memo:** ngoài 2–3 biểu đồ chính, cho phép thêm biểu đồ thứ 4 dạng `grouped_bar` phân kỳ so sánh `Click WoW (%)` giữa PC và Mobile khi 2 nền tảng biến động trái chiều rõ rệt. Caption ảnh không lặp nguyên văn tiêu đề xanh đậm đã nằm trong ảnh PNG; chỉ viết 1 dòng ghi chú/nguồn ngắn.
+- **Văn phong Executive tự nhiên & chống nhồi số:** không lặp nhãn `[SỐ LIỆU]` cơ học ở mọi bullet trong cùng 1 Phát hiện (chỉ dùng ở `Headline` hoặc ý mở đầu chính; giữ `[GIẢ THUYẾT]` cho suy luận và `[CẦN XÁC NHẬN]` cho câu hỏi ngoài dữ liệu). Diễn đạt giả thuyết bằng câu văn 2 vế tự nhiên (`**Giả thuyết:** ... **Kiểm chứng:** ...`) thay cho chuỗi cụt `Ủng hộ: ... Chưa đủ: ... Kiểm chứng: ...`. Không nhồi `>= 8` token số vào một bullet văn xuôi (chuyển sang bảng mini/Scorecard). Trong thân bài dùng cụm `"lượt tiếp cận box/ngày"` thay cho `user-box-days/ngày` (chỉ giữ đúng 1 câu chú thích chuẩn `user-box-days, không phải người dùng độc nhất` ở đầu Phụ lục).
+- **Bảng giao việc tuần 2 làn (5–6 đầu việc):** cân bằng **Làn P0** (Điều tra & Xác minh tuần này: Thứ Ba–Thứ Tư) và **Làn P1/P2** (Tối ưu Sản phẩm / UX / Thuật toán vào Sprint: Thứ Sáu / Sprint tới, gắn hành động cụ thể trên thiết bị đã xác minh UI và tôn trọng ràng buộc doanh thu giữ nguyên dải banner QC).
 
 ## 2. Quy ước Dấu & Làm tròn Số liệu
 - Toàn bộ làm tròn sử dụng quy tắc `round()` (half-even) nhất quán với Python/notebook.
@@ -25,6 +27,7 @@ Mọi nhận định phân tích và đề xuất được hệ thống tự đ�
 - `[DATA]`: Số liệu đo trực tiếp từ `facts[]` đã qua kiểm định.
 - `[GIẢ THUYẾT LAYOUT]`: Diễn giải dựa trên sơ đồ UI đã xác minh (`ui_layout.pc`) hoặc quy tắc `lever_rules`.
 - `[CẦN KIỂM CHỨNG]`: Nhận định định tính chưa được neo trực tiếp vào sơ đồ UI hoặc bảng số liệu.
+- Trong **Weekly Memo (Executive Surface):** chỉ gắn `[SỐ LIỆU]` ở `Headline` hoặc ý mở đầu chính mỗi Phát hiện (không lặp cơ học ở mọi bullet nối tiếp); giữ `[GIẢ THUYẾT]` cho câu văn 2 vế `**Giả thuyết:** ... **Kiểm chứng:** ...` và `[CẦN XÁC NHẬN]` cho câu hỏi ngoài dữ liệu.
 
 ## 4. Ràng buộc Độ bền, Nền nhỏ & Ngữ cảnh trống
 - Khi `robust == False`: **CẤM** dùng các từ `"tăng mạnh"`, `"giảm mạnh"`, `"duy nhất"`, `"vững"`, `"áp đảo"`. Bắt buộc nêu rõ ngày đột biến chi phối và mức WoW sau khi loại cặp cùng-thứ đó.
@@ -37,4 +40,5 @@ Mọi nhận định phân tích và đề xuất được hệ thống tự đ�
 
 ## 5. Vệ sinh bề mặt gửi lãnh đạo (Executive Surface)
 - **CẤM** chèn mã truy vết nội bộ (`c-0001`, `c-0016`), `box_id` thô tiếng Anh (`foryou1`, `related_btv`, `cothebanquantam`, ...) hoặc cú pháp/cờ lập trình (`= true/false`, `==`, `[]`, `insufficient_history`, `ui_layout.mob.status`, `is_caution_volume`) lên `memo.md` / `memo.docx` gửi lãnh đạo.
-- Trong mục *Câu hỏi cần người trả lời*, không lặp lại dãy `%` chi tiết đã trình bày ở phần phát hiện chính; dẫn chiếu ngắn gọn `(xem Phát hiện X)`.
+- Trong mục *Câu hỏi cần người trả lời*, chỉ giữ **1–2 câu hỏi xác nhận/quyết định** dành riêng cho Lãnh đạo/Ban Biên tập (hoặc dẫn chiếu siêu gọn tới mã P0), **cấm chép lại nguyên văn các dòng P0** trong Bảng giao việc tuần và không lặp lại dãy `%` chi tiết đã trình bày ở phần phát hiện chính; dẫn chiếu ngắn gọn `(xem Phát hiện X)`.
+- Mọi bảng Markdown có cột `CTP WoW` bắt buộc có cột `CTP (%)` tuyệt đối đi kèm; mọi bullet văn xuôi ngoài bảng không được chứa `>= 8` token số.

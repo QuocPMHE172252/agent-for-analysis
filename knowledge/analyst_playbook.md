@@ -37,13 +37,13 @@ Tài liệu hướng dẫn quy trình tư duy, tiêu chuẩn bằng chứng, c�
 
 ---
 
-## 2. Nhãn mức độ chắc chắn (Evidence Tags)
+## 2. Nhãn mức độ chắc chắn (Evidence Tags) & Văn phong Executive
 
-Mỗi nhận định chính phải gắn đúng **1 trong 3 nhãn** sau:
+Sử dụng có chọn lọc **3 nhãn** sau để phân tách rõ dữ kiện, suy luận và câu hỏi ngoài dữ liệu — **tránh lặp cơ học gây cảm giác "máy sinh"**:
 
-- **`[SỐ LIỆU]`**: Sự kiện đo trực tiếp từ kết quả tool. **Không** chèn mã `(c-000X)` lên mặt giấy `memo.md` / `memo.docx` (truy vết đầy đủ đã được lưu tự động trong `audit/tool_ledger.json`). Không diễn giải vượt quá con số.
-- **`[GIẢ THUYẾT]`**: Suy luận nguyên nhân từ dữ liệu/bối cảnh UI. Bắt buộc nêu rõ: (i) bằng chứng ủng hộ, (ii) bằng chứng phản bác/chưa đủ, và (iii) cách kiểm chứng tiếp theo.
-- **`[CẦN XÁC NHẬN]`**: Điều phụ thuộc thông tin ngoài dữ liệu (release, sự kiện biên tập, cấu hình UI chưa xác minh).
+- **`[SỐ LIỆU]`**: Sự kiện đo trực tiếp từ kết quả tool. **Chỉ gắn ở `Headline` hoặc ý/kết luận mở đầu chính của mỗi Phát hiện**; **không lặp nhãn `[SỐ LIỆU]`** ở mọi bullet liên tiếp trong cùng một Phát hiện. **Không** chèn mã `(c-000X)` lên mặt giấy `memo.md` / `memo.docx` (truy vết đầy đủ đã được lưu tự động trong `audit/tool_ledger.json`). Không diễn giải vượt quá con số.
+- **`[GIẢ THUYẾT]`**: Suy luận nguyên nhân từ dữ liệu/bối cảnh UI. Trình bày bằng **câu văn 2 vế tự nhiên** theo mẫu `**Giả thuyết:** ... (lồng ghép cơ sở ủng hộ & giới hạn dữ liệu). **Kiểm chứng:** ...` — **không** viết chuỗi nhãn cụt `Ủng hộ: ... Chưa đủ: ... Kiểm chứng: ...`.
+- **`[CẦN XÁC NHẬN]`**: Điều phụ thuộc thông tin ngoài dữ liệu (quyết định của Lãnh đạo/Ban Biên tập, sự kiện biên tập, cấu hình UI chưa xác minh).
 
 ---
 
@@ -75,7 +75,7 @@ Mỗi nhận định chính phải gắn đúng **1 trong 3 nhãn** sau:
   - **Ngày tháng trong văn bản/tiêu đề:** dùng định dạng tiếng Việt gọn (`01–14/03/2026`, `Thứ 5 11/03`); chỉ dùng `YYYY-MM-DD` khi gọi tham số tool/SQL.
   - **Bối cảnh UI cạnh tên box (chỉ với thiết bị đã xác minh như PC):** gắn mô tả 4–6 chữ ngay lần đầu nhắc tên box (ví dụ: *inline 3 link giữa bài*, *lưới 6 ảnh cột trái*, *cột phụ 1/3 không ảnh*, *full-width 7 ảnh*). Tuyệt đối không gắn mô tả UI cho thiết bị chưa xác minh (`unknown`).
 - **Quy ước chỉ số (theo `knowledge/metric_dictionary.yaml`):**
-  - `user_views` và `user_clicks` cấp box là **user-box-days**, không phải số người dùng độc nhất (unique users).
+  - `user_views` và `user_clicks` cấp box về bản chất là **user-box-days**, không phải số người dùng độc nhất (unique users). Trong **thân bài**, luôn dùng cụm tự nhiên **`"lượt tiếp cận box/ngày"`** thay cho `user-box-days/ngày`, và giữ đúng **1 câu chú thích chuẩn** (`user-box-days, không phải người dùng độc nhất`) ở đầu Phụ lục.
   - `Exit View (%)` luôn tính theo trọng số `Total View`. Với box giữ mạch đọc giữa bài (như `Dành cho bạn - top`), cần đọc ngược theo **`100% - Exit View`** là tỷ lệ độc giả tiếp tục cuộn đọc bài (bắt buộc tính qua `calc` nếu nêu con số cụ thể); với box điểm dừng cuối trang (như `Đọc thêm (Stream)`), `Exit View` cao là bình thường.
   - `Click Depth` luôn tính theo trọng số `Total Click` trên ngày có click (`n/m` nếu tổng click `< 30`).
   - Box có `< 50` click/ngày (hoặc `< 350` click/tuần nền) là `n/m` cho WoW; khi `Click WoW = n/m` thì cột `Đóng góp (pp)` cũng ghi `n/m` (hoặc `—`), không trộn `n/m` với số pp rất nhỏ như `+0.02pp` hay `-0.01pp`.
@@ -110,21 +110,24 @@ Khóa cứng ngân sách độ dài cho phần thân (từ `Headline` đến h�
      - *Nhóm yếu cấu trúc cần tối ưu* (box View lớn hoặc CTR/CTP thấp hơn ngưỡng tham chiếu)
      - *Nhóm giữ mạch đọc & nền nhỏ* (box giữ chân giữa bài và các box `n/m` / hiển thị có điều kiện)
    - **Tiếp tục cấm** dán nhãn `Tốt` / `Yếu` thay cho insight.
-3. **3 phát hiện chính:** Mỗi phát hiện tối đa **3–4 bullet ngắn (≤ 40 từ/bullet)**. **Cấm nhồi > 5–6 con số liên tiếp vào 1 bullet**; nếu cần tách lớp view vs CTR cho nhiều box/thiết bị, bắt buộc chuyển thành **bảng mini 3–4 dòng**. Mỗi phát hiện gồm:
-   - Sự kiện & độ lớn (`[SỐ LIỆU]`, click/ngày tròn nguyên, mức đóng góp `pp`, kèm Opportunity Sizing nếu có chênh lệch hiệu suất lớn)
+3. **3 phát hiện chính:** Mỗi phát hiện tối đa **3–4 bullet ngắn (≤ 40 từ/bullet)**. **Cấm nhồi `>= 8` token số vào 1 bullet văn xuôi** (khuyến nghị `≤ 5–6` số/bullet); nếu cần tách lớp view vs CTR cho nhiều box/thiết bị, bắt buộc chuyển thành **bảng mini 3–4 dòng**. Mỗi phát hiện gồm:
+   - Sự kiện & độ lớn (chỉ gắn `[SỐ LIỆU]` ở ý mở đầu chính của phát hiện, không lặp cơ học ở các bullet nối tiếp; click/ngày tròn nguyên, mức đóng góp `pp`, dùng `"lượt tiếp cận box/ngày"` thay cho `user-box-days/ngày`, kèm Opportunity Sizing nếu có chênh lệch hiệu suất lớn)
    - Độ bền & kiểm tra phản biện (lấy trực tiếp `robust_summary_vi`, `direction_days_label`, đối chứng nhóm BTV/Stream/traffic nền)
-   - Giả thuyết cạnh tranh (`[GIẢ THUYẾT]`)
+   - Giả thuyết cạnh tranh (`[GIẢ THUYẾT]`, viết thành câu văn 2 vế tự nhiên: `**Giả thuyết:** ... **Kiểm chứng:** ...` thay cho chuỗi cụt `Ủng hộ: ... Chưa đủ: ... Kiểm chứng: ...`)
    - *Không đặt các bảng Action Plan rải rác dưới từng phát hiện.*
-4. **Bảng giao việc tuần (1 bảng duy nhất):** Đặt ngay cuối phần Phát hiện chính (trước `Đã kiểm tra nhưng không đáng lo`), gồm **5–6 đầu việc có tác động `click/ngày` lớn nhất**, xếp theo thứ tự ưu tiên:
+4. **Bảng giao việc tuần (1 bảng duy nhất — cân bằng 2 làn rõ ràng, 5–6 đầu việc):** Đặt ngay cuối phần Phát hiện chính (trước `Đã kiểm tra nhưng không đáng lo`), xếp theo thứ tự ưu tiên và tác động `click/ngày`, bắt buộc đủ **2 làn hành động**:
+   - **Làn P0 — Điều tra & Xác minh tuần này (Thứ Ba–Thứ Tư, 2–3 đầu việc):** xuất log click/view theo giờ ngày đột biến & top bài chi phối; đối chiếu lịch release/tracking/biên tập; xác minh sơ đồ UI trên thiết bị chưa có sơ đồ (`unknown`).
+   - **Làn P1/P2 — Tối ưu Sản phẩm / UX / Thuật toán vào Sprint (Thứ Sáu / Sprint tới, 2–3 đầu việc):** bắt buộc đưa đề xuất hành động cụ thể cho các điểm nghẽn cấu trúc đã đủ dữ liệu trên thiết bị xác minh (ví dụ trên PC: rà soát quy tắc phân bổ **slot ảnh/chữ** + khớp thực thể cho cụm `Tin liên quan (ALG)`; rút gọn cụm box chuyên mục cột phụ có CTR rất thấp; lọc trùng bài & cân nhắc thu gọn tab phụ cho `Tin đọc nhiều`; luôn tôn trọng ràng buộc doanh thu **giữ nguyên dải banner QC**).
 
    | Ưu tiên | Hạng mục việc cụ thể | Bộ phận đầu mối | Tên cá nhân | Hạn chốt đề xuất | Tiêu chí xong |
    |---|---|---|---|---|---|
-   | P0 | *(vd: Xuất log click/view theo giờ & top bài)* | BI / Tracking | `___` | Thứ Ba | *(tiêu chí cụ thể)* |
-   | P0 | *(vd: Đối chiếu thứ tự hiển thị & lịch thay đổi UI)* | Product / Frontend | `___` | Thứ Tư | *(tiêu chí cụ thể)* |
-   | P1 | *(vd: Rà soát pool gợi ý & luật xếp hạng)* | RecSys / Biên tập | `___` | Thứ Sáu | *(tiêu chí cụ thể)* |
+   | P0 | *(Làn điều tra: Xuất log click/view theo giờ ngày đột biến & top bài chi phối)* | BI / Tracking | `___` | Thứ Ba | *(tiêu chí cụ thể)* |
+   | P0 | *(Làn điều tra: Đối chiếu lịch release/tracking & xác minh sơ đồ UI chưa có)* | Product / Frontend | `___` | Thứ Tư | *(tiêu chí cụ thể)* |
+   | P1 | *(Làn Sprint: Rà soát quy tắc slot ảnh/chữ, khớp thực thể & pool gợi ý cụm Tin liên quan ALG)* | RecSys / Biên tập | `___` | Thứ Sáu | *(tiêu chí cụ thể)* |
+   | P1 | *(Làn Sprint: Đề xuất rút gọn cụm box chuyên mục cột phụ CTR thấp; lọc trùng bài & cân nhắc thu gọn tab phụ cho box đọc nhiều; giữ nguyên dải banner QC)* | Product / Frontend | `___` | Sprint tới | *(tiêu chí cụ thể)* |
 
 5. **Đã kiểm tra nhưng không đáng lo:** Ít nhất 1 mục (nhiễu 1 ngày chưa bền, box `n/m`, biến động nhỏ dưới ngưỡng).
-6. **Câu hỏi cần người trả lời:** Ít nhất 1 câu hỏi cụ thể gắn `[CẦN XÁC NHẬN]` (ngày spike, release, thay đổi UI chưa xác minh). **Cấm lặp lại chuỗi `%` chi tiết** đã trình bày ở Mục 1; chỉ nêu ngắn gọn mốc ngày + box/thiết bị + hành động cần xác nhận và tham chiếu gọn `(xem Phát hiện X)`.
+6. **Câu hỏi cần người trả lời:** Giữ đúng **1–2 câu hỏi xác nhận/quyết định** gắn `[CẦN XÁC NHẬN]` dành riêng cho **Lãnh đạo hoặc Ban Biên tập** chưa nằm trong đầu việc kỹ thuật P0 (hoặc dẫn chiếu siêu gọn tới mã đầu việc `gắn với P0 #1–#3; xem Phát hiện X`). **Cấm tuyệt đối chép lại nguyên văn các dòng P0** trong Bảng giao việc tuần và **cấm lặp lại chuỗi `%` chi tiết** đã trình bày ở phần trên.
 7. **Phụ lục (Khổ ngang A4 — Bảng KPI 11 cột + Dòng Tổng + Ngữ cảnh vị trí box):**
    - **Dòng giải thích ký hiệu ngắn ngay đầu Phụ lục:**
      - `pp = điểm phần trăm; n/m = chưa đủ ngưỡng tính biến động tuần (< 50 click/ngày); ngưỡng tham chiếu: CTR ≥ 2.00%, CTP ≥ 10.00% (trừ box giữa bài giữ mạch đọc).` *(Kèm 1 câu nhắc ngắn `User View/Click` cấp box là `user-box-days`, không phải người dùng độc nhất.)*
@@ -151,12 +154,13 @@ Khóa cứng ngân sách độ dài cho phần thân (từ `Headline` đến h�
 
 - **CẤM** rải mã `(c-000X)`, `box_id` thô tiếng Anh hoặc cú pháp kỹ thuật (`= true/false`, `==`, `[]`, `insufficient_history`, `ui_layout.mob.status`, `is_caution_volume`) lên `memo.md` / `memo.docx`.
 - **CẤM** liệt kê nhãn `Tốt` / `Yếu` / `Đạt ngưỡng` như là "insight".
-- **CẤM** lặp lại cùng một ý hoặc lặp lại chuỗi `%` chi tiết ở mục Câu hỏi.
+- **CẤM** lặp lại cùng một ý, chép lại nguyên văn các dòng P0 sang mục `Câu hỏi cần người trả lời`, hoặc lặp lại chuỗi `%` chi tiết ở mục Câu hỏi.
+- **CẤM** lặp nhãn `[SỐ LIỆU]` cơ học ở mọi bullet trong cùng 1 Phát hiện, dùng chuỗi cụt `Ủng hộ: ... Chưa đủ: ... Kiểm chứng: ...`, hoặc nhồi `>= 8` token số vào một bullet văn xuôi.
 - **CẤM** đề xuất chung chung kiểu `"tiếp tục theo dõi"` mà không có tiêu chí/ngưỡng hành động cụ thể.
 - **CẤM** khẳng định nguyên nhân nhân quả khi chưa có bằng chứng đối chứng hoặc chưa loại trừ giả thuyết cạnh tranh.
 - **CẤM** nêu nhận định về vị trí hiển thị, phễu tầng hoặc banner QC trên **Mobile** khi quy tắc nội bộ ghi `ui_layout.mob.status == unknown` (cấm xuất chữ `unknown` ra memo gửi lãnh đạo; chỉ được đặt thành câu hỏi xác minh giao diện Mobile).
 - **CẤM** đề xuất xóa hoặc giảm số lượng dải banner QC trên PC (ràng buộc doanh thu).
-- **CẤM** gọi `user_views` / `user_clicks` cấp box là `% người dùng` hay `người dùng độc nhất`.
+- **CẤM** dùng cụm `user-box-days/ngày` trong thân bài (dùng `"lượt tiếp cận box/ngày"` trong thân bài; chỉ giữ 1 câu chú thích chuẩn `user-box-days, không phải người dùng độc nhất` ở đầu Phụ lục) và **CẤM** gọi `user_views` / `user_clicks` cấp box là `% người dùng` hay `người dùng độc nhất`.
 - **CẤM** tự bịa số hoặc tự tính nhẩm ngoài `calc` / `ToolLedger`.
 
 ---
@@ -176,4 +180,4 @@ Khóa cứng ngân sách độ dài cho phần thân (từ `Headline` đến h�
 
 - Sau khi soạn xong bản nháp Markdown, **bắt buộc gọi `save_memo(markdown, site_id=..., run_id=..., export_docx=True)`**.
 - Nếu kết quả trả về có `verify_numbers.unmatched` không rỗng (`needs_revision == True`), hãy rà soát từng token bị lệch, gọi `calc` hoặc tool dữ liệu tương ứng nếu cần, sửa lại Markdown và gọi `save_memo` lại.
-- Nếu `needs_style_polish == True` (`style_warnings` không rỗng), hãy xử lý hết các cảnh báo kỹ thuật/văn phong (mã `c-000X`, `box_id` thô, số lẻ nặng trên số lượng lớn, nhãn độ bền mơ hồ, lặp `%` trong mục Câu hỏi) trước khi chốt (**tối đa 2 vòng tự sửa**).
+- Nếu `needs_style_polish == True` (`style_warnings` không rỗng), hãy xử lý hết các cảnh báo kỹ thuật/văn phong (mã `c-000X`, `box_id` thô, số lẻ nặng trên số lượng lớn, nhãn độ bền mơ hồ, lặp `%` trong mục Câu hỏi, thiếu cột `CTP (%)` cạnh `CTP WoW`, bullet văn xuôi nhồi `>= 8` token số) trước khi chốt (**tối đa 2 vòng tự sửa**).
