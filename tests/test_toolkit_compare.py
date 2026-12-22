@@ -18,7 +18,7 @@ from report_agent.toolkit import (
 
 ROOT = Path(__file__).resolve().parents[1]
 GOLDEN_STORE_ROOT = ROOT / "data" / "store"
-FACTS_JSON = ROOT / "out" / "thanhnien_20261102_20261115" / "audit" / "facts.json"
+FACTS_JSON = ROOT / "tests" / "fixtures" / "golden_facts.json"
 
 W1_FROM, W1_TO = "2026-11-02", "2026-11-08"
 W2_FROM, W2_TO = "2026-11-09", "2026-11-15"

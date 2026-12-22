@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from report_agent.charts import generate_all_charts
 from report_agent.memo import verify_numbers
 from report_agent.toolkit import (
     PlotChartRequest,
@@ -902,9 +901,6 @@ def test_plot_chart_validation_errors_xor_missing_cache_bad_title_and_top_n(
             assert "pyplot" not in (node.module or "")
             for alias in node.names:
                 assert alias.name != "pyplot"
-
-    # Legacy generator still intact and callable
-    assert callable(generate_all_charts)
 
 
 # ---------------------------------------------------------------------------

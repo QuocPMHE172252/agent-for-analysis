@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import hashlib
 import json
 import os
 import queue
@@ -12,33 +10,12 @@ import sys
 import threading
 from pathlib import Path
 
-import pandas as pd
-
-from report_agent.llm.client import LlmAuthError
-from report_agent.mcp_server import (
-    check_api_health,
-    generate_report,
-    inspect_data_coverage,
-    inspect_raw_boxes,
-    list_reports,
-    list_sites,
-    query_report_facts,
-    resource_sites,
-    weekly_report_workflow,
-)
+from report_agent.mcp_server import list_sites, resource_sites
 
 ROOT = Path(__file__).resolve().parents[1]
-GOLDEN_DIR = ROOT / "data" / "golden"
-GOLDEN_WEB = GOLDEN_DIR / "external_website_overview_02152026_15112026_mob_pc_others.xlsx"
-GOLDEN_BOX = GOLDEN_DIR / "external_box_rec_overview_02152026_15112026_mob_pc.xlsx"
-PERIOD_NOTES = ROOT / "context" / "period_notes.md"
 
 
-def _sha256_bytes(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def test_list_sites_and_list_reports(tmp_path):
+def test_list_sites_and_resource(tmp_path: Path):
     res_sites = list_sites(out_dir=str(tmp_path))
     assert res_sites["status"] == "ok"
     tn = next((s for s in res_sites["sites"] if s["site_id"] == "thanhnien"), None)
@@ -49,201 +26,34 @@ def test_list_sites_and_list_reports(tmp_path):
     assert all(not Path(s["config_path"]).stem.startswith("_") for s in res_sites["sites"])
     assert all(s["site_id"] not in {"_template", "example_site"} for s in res_sites["sites"])
 
-    # Create a minimal run manifest under tmp_path and verify list_reports picks it up
-    run_dir = tmp_path / "thanhnien_20261102_20261115"
+    # Create a minimal memo run under tmp_path and verify list_sites picks it up
+    run_dir = tmp_path / "thanhnien_memo_20261102_20261115"
     (run_dir / "audit").mkdir(parents=True)
-    (run_dir / "report.docx").write_bytes(b"dummy")
-    (run_dir / "audit" / "run_manifest.json").write_text(
-        json.dumps(
-            {
-                "site_id": "thanhnien",
-                "dataset_tag": "REAL",
-                "period": {"labels": {"full_label": "02/11 – 15/11/2026", "slug": "20261102_20261115"}},
-                "narrative_source": "fallback",
-                "model_id": None,
-                "llm_sections_succeeded": 0,
-                "llm_sections_total": 0,
-                "fallback_sections": [],
-                "token_usage": {},
-                "run_timestamp_iso": "2026-12-15T10:00:00+00:00",
-            },
-            ensure_ascii=False,
-        ),
+    (run_dir / "memo.md").write_text("# Memo\n", encoding="utf-8")
+    (run_dir / "memo.docx").write_bytes(b"dummy")
+    (run_dir / "audit" / "memo_numbers_check.json").write_text(
+        json.dumps({"ok": True, "coverage": {"match_rate_pct": 100.0}}),
+        encoding="utf-8",
+    )
+    (run_dir / "audit" / "memo_style_check.json").write_text(
+        json.dumps({"ok": True, "warning_count": 0}),
         encoding="utf-8",
     )
 
-    rep = list_reports(out_dir=str(tmp_path))
+    rep = list_sites(out_dir=str(tmp_path))
     assert rep["status"] == "ok"
-    assert rep["count"] == 1
-    assert rep["reports"][0]["run_id"] == "thanhnien_20261102_20261115"
-    assert rep["reports"][0]["has_docx"] is True
-    assert rep["reports"][0]["has_pptx"] is False
+    assert len(rep["recent_runs"]) == 1
+    run_info = rep["recent_runs"][0]
+    assert run_info["run_id"] == "thanhnien_memo_20261102_20261115"
+    assert run_info["has_md"] is True
+    assert run_info["has_docx"] is True
+    assert run_info["numbers_ok"] is True
+    assert run_info["style_ok"] is True
 
-    # Resource & prompt sanity
+    # Resource sanity
     sites_res_txt = resource_sites()
     assert '"thanhnien"' in sites_res_txt
     assert "_template" not in sites_res_txt and "example_site" not in sites_res_txt
-    wf_prompt = weekly_report_workflow(site_id="sample_news", data_dir="data/golden", period_notes="Test note")
-    assert "inspect_data_coverage" in wf_prompt and "generate_report" in wf_prompt and "sample_news" in wf_prompt
-
-
-def test_inspect_data_coverage_golden_and_incomplete_and_missing(tmp_path):
-    # 1. Golden dataset (full 14 days Mon-Sun)
-    cov_ok = asyncio.run(inspect_data_coverage(site_id="thanhnien", data_dir="data/golden"))
-    assert cov_ok["status"] == "ok"
-    assert cov_ok["web_min"] == "2026-11-02"
-    assert cov_ok["box_max"] == "2026-11-15"
-    assert cov_ok["common_days_count"] == 14
-    assert cov_ok["suggested_latest_period"] is not None
-    assert cov_ok["suggested_latest_period"]["slug"] == "20261102_20261115"
-    assert cov_ok["period_issue"] is None
-
-    # 2. Incomplete dataset (< 14 days) -> period_issue populated clearly
-    inc_dir = tmp_path / "incomplete_data"
-    inc_dir.mkdir()
-    w_df = pd.read_excel(GOLDEN_WEB, engine="openpyxl")
-    b_df = pd.read_excel(GOLDEN_BOX, engine="openpyxl")
-    first_7_dates = sorted(w_df["Date"].unique())[:7]
-    w_df[w_df["Date"].isin(first_7_dates)].to_excel(
-        inc_dir / "website_overview_partial.xlsx", sheet_name="Query result", index=False
-    )
-    b_df[b_df["Date"].isin(first_7_dates)].to_excel(
-        inc_dir / "box_rec_overview_partial.xlsx", sheet_name="Query result", index=False
-    )
-
-    cov_inc = asyncio.run(inspect_data_coverage(site_id="thanhnien", data_dir=str(inc_dir)))
-    assert cov_inc["status"] == "ok"
-    assert cov_inc["common_days_count"] == 7
-    assert cov_inc["suggested_latest_period"] is None
-    assert cov_inc["period_issue"] is not None
-    assert cov_inc["period_issue"]["code"] == "MISSING_DATES_IN_WINDOW"
-
-    # 3. Missing directory -> structured error with period_issue
-    cov_missing = asyncio.run(
-        inspect_data_coverage(site_id="thanhnien", data_dir=str(tmp_path / "missing_dir"))
-    )
-    assert cov_missing["status"] == "error"
-    assert cov_missing["error_type"] == "FileNotFoundError"
-    assert cov_missing["period_issue"] is not None
-
-
-    # 4. Raw box inspection tool (no SiteConfig required)
-    raw_info = asyncio.run(inspect_raw_boxes(data_dir="data/golden"))
-    assert raw_info["status"] == "ok"
-    assert raw_info["web_domains"] == ["thanhnien"]
-    assert raw_info["box_domains"] == ["thanhnien"]
-    assert raw_info["common_days_count"] == 14
-    assert raw_info["unique_box_names"] == 113
-    assert len(raw_info["boxes_summary"]) == 113
-    assert raw_info["inferred_prefixes"]["detail_pattern"] == "^tn_detail_.*$"
-
-
-def test_check_api_health_mock_ok_and_auth_error(monkeypatch):
-    class _OkClient:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
-        def health_check(self):
-            return {
-                "ok": True,
-                "model_id": self.kwargs.get("model_id", "gemini-2.5-flash"),
-                "display_name": "Gemini 2.5 Flash",
-                "vertexai": False,
-                "latency_ms": 12.3,
-            }
-
-    monkeypatch.setattr("report_agent.mcp_server.GeminiClient", _OkClient)
-    ok_res = asyncio.run(check_api_health(model="gemini-2.5-flash"))
-    assert ok_res["status"] == "ok"
-    assert ok_res["ok"] is True
-    assert ok_res["model_id"] == "gemini-2.5-flash"
-
-    class _AuthErrClient:
-        def __init__(self, **kwargs):
-            pass
-
-        def health_check(self):
-            raise LlmAuthError("Bad API key AIzaSyFakeSecretToken1234567890abcd rejected (HTTP 401)")
-
-    monkeypatch.setattr("report_agent.mcp_server.GeminiClient", _AuthErrClient)
-    err_res = asyncio.run(check_api_health())
-    assert err_res["status"] == "error"
-    assert err_res["ok"] is False
-    assert err_res["error_type"] == "LlmAuthError"
-    assert "AIzaSyFakeSecretToken" not in err_res["message"]
-    assert "[REDACTED_API_KEY]" in err_res["message"]
-
-
-def test_generate_report_docx_and_query_facts_without_mutating_period_notes(tmp_path):
-    notes_before_hash = _sha256_bytes(PERIOD_NOTES)
-    notes_before_text = PERIOD_NOTES.read_text(encoding="utf-8")
-
-    gen_res = asyncio.run(
-        generate_report(
-            site_id="thanhnien",
-            data_dir="data/golden",
-            output_format="docx",
-            use_llm=False,
-            verify_strict=True,
-            period_notes="Thử ghi chú MCP ngày 10/11",
-            out_dir=str(tmp_path),
-        )
-    )
-    assert gen_res["status"] == "ok"
-    assert gen_res["run_id"] == "thanhnien_20261102_20261115"
-    assert gen_res["period"]["slug"] == "20261102_20261115"
-
-    docx_path = Path(gen_res["artifacts"]["docx_path"])
-    assert docx_path.exists()
-    assert gen_res["artifacts"]["pptx_path"] is None
-    assert len(gen_res["artifacts"]["chart_files"]) == 5
-
-    highlights = gen_res["executive_highlights"]
-    assert "baseline_state" in highlights
-    assert len(highlights["top_findings"]) >= 1
-    assert "executive_summary_bullets" in highlights
-
-    # context/period_notes.md must remain strictly untouched
-    assert _sha256_bytes(PERIOD_NOTES) == notes_before_hash
-    assert PERIOD_NOTES.read_text(encoding="utf-8") == notes_before_text
-
-    # list_reports sees the generated run
-    rep_list = list_reports(out_dir=str(tmp_path))
-    assert rep_list["count"] == 1
-    assert rep_list["reports"][0]["run_id"] == "thanhnien_20261102_20261115"
-
-    # query_report_facts filters Mobile related_btv accurately
-    q_res = query_report_facts(
-        device="mob",
-        box_id="related_btv",
-        out_dir=str(tmp_path),
-    )
-    assert q_res["status"] == "ok"
-    assert q_res["run_id"] == "thanhnien_20261102_20261115"
-    assert q_res["total_matching_facts"] > 0
-    assert any(f.get("fact_id") == "box.mob.related_btv.contrib_pp.wow" for f in q_res["facts"])
-    assert any(r.get("box_id") == "related_btv" and r.get("device") == "mob" for r in q_res["kpi_rows"])
-    assert len(q_res["findings"]) >= 1
-
-
-def test_security_path_traversal_and_invalid_inputs(tmp_path):
-    res_gen = asyncio.run(
-        generate_report(site_id="../evil", use_llm=False, out_dir=str(tmp_path))
-    )
-    assert res_gen["status"] == "error"
-    assert res_gen["error_type"] == "ValueError"
-
-    res_cov = asyncio.run(inspect_data_coverage(site_id="../evil"))
-    assert res_cov["status"] == "error"
-    assert res_cov["error_type"] == "ValueError"
-
-    res_tpl = asyncio.run(inspect_data_coverage(site_id="_template"))
-    assert res_tpl["status"] == "error"
-    assert res_tpl["error_type"] == "ValueError"
-
-    res_q = query_report_facts(run_id="../evil", out_dir=str(tmp_path))
-    assert res_q["status"] == "error"
-    assert res_q["error_type"] == "ValueError"
 
 
 def test_mcp_config_example_is_valid_json():
@@ -255,7 +65,7 @@ def test_mcp_config_example_is_valid_json():
     assert "PYTHONPATH" in srv["env"]
 
 
-def test_stdio_subprocess_jsonrpc_smoke(tmp_path):
+def test_stdio_subprocess_jsonrpc_smoke(tmp_path: Path):
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "src")
     proc = subprocess.Popen(
@@ -319,12 +129,6 @@ def test_stdio_subprocess_jsonrpc_smoke(tmp_path):
         tool_names = {tool["name"] for tool in tools}
         assert tool_names == {
             "list_sites",
-            "check_api_health",
-            "inspect_raw_boxes",
-            "inspect_data_coverage",
-            "generate_report",
-            "list_reports",
-            "query_report_facts",
             "get_schema",
             "query_data",
             "compare_periods",
@@ -341,7 +145,7 @@ def test_stdio_subprocess_jsonrpc_smoke(tmp_path):
             if tool["name"] == "plot_chart":
                 assert len(props) == 16
 
-        # 4. prompts/list must expose both weekly_report_workflow and weekly_analyst_memo
+        # 4. prompts/list must expose weekly_analyst_memo
         proc.stdin.write(
             json.dumps({"jsonrpc": "2.0", "id": 3, "method": "prompts/list", "params": {}}) + "\n"
         )
@@ -350,7 +154,7 @@ def test_stdio_subprocess_jsonrpc_smoke(tmp_path):
         prompts_resp = json.loads(prompts_line)
         assert prompts_resp["id"] == 3
         prompt_names = {p["name"] for p in prompts_resp["result"]["prompts"]}
-        assert {"weekly_report_workflow", "weekly_analyst_memo"}.issubset(prompt_names)
+        assert prompt_names == {"weekly_analyst_memo"}
     finally:
         proc.stdin.close()
         proc.wait(timeout=15)
@@ -362,77 +166,7 @@ def test_stdio_subprocess_jsonrpc_smoke(tmp_path):
             json.loads(extra_line)
 
 
-def test_mcp_defaults_compact_payload_and_progress_reporting(tmp_path, monkeypatch):
-    import inspect
-    from types import SimpleNamespace
-    from report_agent.llm.client import GeminiClient
-    from report_agent.schemas import StructuredClaim, StructuredSlideDraft
-
-    # A5: generate_report defaults must match CLI (use_llm=False, verify_strict=False)
-    sig_gen = inspect.signature(generate_report)
-    assert sig_gen.parameters["use_llm"].default is False
-    assert sig_gen.parameters["verify_strict"].default is False
-
-    # B11: query_report_facts defaults to limit=15 and strips *_legacy & warning details
-    sig_q = inspect.signature(query_report_facts)
-    assert sig_q.parameters["limit"].default == 15
-
-    # Run default generate_report (no args other than out_dir)
-    res_def = asyncio.run(generate_report(out_dir=str(tmp_path)))
-    assert res_def["status"] == "ok"
-    assert res_def["narrative"]["narrative_source"] == "fallback"
-    assert res_def["narrative"]["qa_summary"]["sections_failed"] == 0
-    assert res_def["narrative"]["qa_summary"]["sections_total"] > 0
-
-    q_def = query_report_facts(out_dir=str(tmp_path))
-    assert q_def["status"] == "ok"
-    assert len(q_def["facts"]) <= 15
-    assert q_def["kpi_rows"]
-    assert "exit_view_pct_legacy" not in q_def["kpi_rows"][0]
-    assert "click_depth_legacy" not in q_def["kpi_rows"][0]
-    for w in q_def["quality_warnings"]:
-        assert set(w.keys()) == {"gate", "code", "message"}
-
-    # A5: progress callback reports per-section progress when use_llm=True
-    progress_calls: list[tuple[float, float]] = []
-
-    class _FakeCtx:
-        async def info(self, msg: str) -> None:
-            pass
-
-        async def report_progress(self, progress: float, total: float | None = None, message: str | None = None) -> None:
-            progress_calls.append((progress, float(total or 0)))
-
-    class _FakeModels:
-        def generate_content(self, *, model, contents, config):
-            # Force fast parse/fallback or valid minimal draft
-            d = StructuredSlideDraft(slide_id="site_traffic_overview", section_key="insights_body", claims=[])
-            return SimpleNamespace(text=d.model_dump_json())
-
-    monkeypatch.setattr(
-        "report_agent.orchestrator.GeminiClient",
-        lambda **kw: GeminiClient(
-            api_key="dummy",
-            load_env=False,
-            sdk_client=SimpleNamespace(models=_FakeModels()),
-            **{k: v for k, v in kw.items() if k not in {"api_key", "load_env", "sdk_client"}},
-        ),
-    )
-    res_llm = asyncio.run(
-        generate_report(
-            out_dir=str(tmp_path / "llm_prog"),
-            use_llm=True,
-            skip_doc=True,
-            llm_delay_sec=0.0,
-            ctx=_FakeCtx(),  # type: ignore[arg-type]
-        )
-    )
-    assert res_llm["status"] == "ok"
-    assert len(progress_calls) == 9
-    assert progress_calls[-1] == (9.0, 9.0)
-
-
-def test_mcp_plot_chart_reset_ledger_security_and_e2e_memo_embed(tmp_path):
+def test_mcp_plot_chart_reset_ledger_security_and_e2e_memo_embed(tmp_path: Path):
     from docx import Document
     from report_agent import mcp_server
 
