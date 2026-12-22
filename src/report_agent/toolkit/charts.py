@@ -664,10 +664,24 @@ def _apply_top_n_fold(
         "x": "other_grouped",
         "label": f"Nhóm còn lại ({len(rest)} box)",
         "y": other_y,
+        "folded_labels": [str(d["label"]) for d in rest[:5]],
     }
     if has_contrib_pp:
         other_item["contrib_pp"] = sum(float(d.get("contrib_pp") or 0.0) for d in rest)
     return kept, other_item, len(rest)
+
+
+def _format_folded_footnote(
+    folded_count: int,
+    other_item: Optional[dict[str, Any]],
+    *,
+    noun: str = "box",
+) -> str:
+    labels = list((other_item or {}).get("folded_labels") or [])
+    if not labels:
+        return f"Nhóm còn lại gộp {folded_count} {noun} biến động nhỏ nhất."
+    suffix = ", …" if folded_count > len(labels) else ""
+    return f"Nhóm còn lại gộp {folded_count} {noun}: {', '.join(labels)}{suffix}."
 
 
 def _adapt_decompose_change(
@@ -753,7 +767,7 @@ def _adapt_decompose_change(
 
     extra_notes: list[str] = []
     if folded_count > 0:
-        extra_notes.append(f"Nhóm còn lại gộp {folded_count} box biến động nhỏ nhất.")
+        extra_notes.append(_format_folded_footnote(folded_count, other_item, noun="box"))
     if has_unmapped:
         extra_notes.append("Đã khép kín phần chênh lệch từ box chưa map.")
 
@@ -1079,7 +1093,7 @@ def _adapt_compare_periods(
 
     extra_notes: list[str] = []
     if folded_count > 0:
-        extra_notes.append(f"Nhóm còn lại gộp {folded_count} mục.")
+        extra_notes.append(_format_folded_footnote(folded_count, other_item, noun="mục"))
     if skipped_nm:
         extra_notes.append(f"Bỏ qua nhóm n/m: {', '.join(skipped_nm)}.")
 
@@ -1283,6 +1297,19 @@ def _adapt_query_data(
         if len(series_order) > 1:
             auto_sub += " · " + " & ".join(series_order)
 
+        has_split = bool(
+            req.split_date
+            and is_date_axis
+            and any(idx > 0 and xk >= req.split_date for idx, xk in enumerate(x_keys))
+        )
+        line_extra_notes: list[str] = []
+        if has_split and highlight_set:
+            user_fn_low = (req.footnote or "").lower()
+            if "dải vàng" not in user_fn_low and "vàng đậm" not in user_fn_low:
+                line_extra_notes.append(
+                    "Vùng vàng nhạt: giai đoạn sau mốc chia · Dải vàng đậm: ngày nổi bật."
+                )
+
         return {
             "plotted_data": {
                 "metric": metric_desc,
@@ -1292,7 +1319,7 @@ def _adapt_query_data(
                 "series": series_payload,
             },
             "auto_subtitle": auto_sub,
-            "extra_footnote_parts": [],
+            "extra_footnote_parts": line_extra_notes,
             "skipped_nm_labels": [],
             "row_count": len(rows),
             "period_a": None,
@@ -1324,7 +1351,11 @@ def _adapt_query_data(
         summary_values: dict[str, Any] = {"net_delta": total_val}
         if other_item is not None:
             summary_values["other_grouped_sum"] = float(other_item["y"])
-        extra_notes = [f"Nhóm còn lại gộp {folded_count} mục nhỏ nhất."] if folded_count > 0 else []
+        extra_notes = (
+            [_format_folded_footnote(folded_count, other_item, noun="mục")]
+            if folded_count > 0
+            else []
+        )
         points = [
             {
                 "x": str(it["x"]),
@@ -1371,7 +1402,7 @@ def _adapt_query_data(
         summary_values = {"other_grouped_sum": float(other_item["y"])} if other_item else {}
         extra_notes = []
         if folded_count > 0:
-            extra_notes.append(f"Nhóm còn lại gộp {folded_count} mục.")
+            extra_notes.append(_format_folded_footnote(folded_count, other_item, noun="mục"))
         if skipped_nm:
             extra_notes.append(f"Bỏ qua nhóm n/m: {', '.join(skipped_nm)}.")
         points = [{"x": str(it["x"]), "label": str(it["label"]), "y": float(it["y"])} for it in hb_items]
@@ -1690,6 +1721,87 @@ def _render_line_trend(
     hl_set = set(hl_indices)
     metric_name = str(plotted_data.get("metric", ""))
 
+    def _compute_line_ylim(vals: list[float]) -> tuple[float, float]:
+        if not vals:
+            return (0.0, 1.0)
+        min_v = min(vals)
+        max_v = max(vals)
+        y_span = max(max_v - min_v, abs(max_v) * 0.15, 1.0)
+        lower = max(0.0, min_v - y_span * 0.14) if min_v >= 0.0 else (min_v - y_span * 0.14)
+        upper = max_v + y_span * 0.22
+        return (lower, upper)
+
+    # Precompute global ylim and collision-free label offsets when sharing a single axis
+    global_vals = [
+        float(p["y"])
+        for s in series_list
+        for p in s["points"]
+        if p.get("y") is not None and not math.isnan(float(p["y"]))
+    ]
+    global_ylim = _compute_line_ylim(global_vals)
+    global_span = (
+        max(max(global_vals) - min(global_vals), abs(max(global_vals)) * 0.15, 1.0)
+        if global_vals
+        else 1.0
+    )
+
+    shared_offsets: dict[tuple[int, int], tuple[float, float]] = {}
+    if not auto_facet and len(series_list) > 1:
+        # Collect every (s_idx, y) that will be annotated at each x index
+        points_by_xi: dict[int, list[tuple[int, float]]] = {}
+        for s_idx, s in enumerate(series_list):
+            ys_s = [
+                float(p["y"]) if p.get("y") is not None else math.nan
+                for p in s["points"]
+            ]
+            valid_pairs_s = [(i, ys_s[i]) for i in range(n_pts) if not math.isnan(ys_s[i])]
+            if not valid_pairs_s:
+                continue
+            max_i_s = max(valid_pairs_s, key=lambda t: t[1])[0]
+            lbl_idx_s = sorted(hl_set) if hl_set else [max_i_s]
+            labeled_s = set(lbl_idx_s)
+            ref_idx_s = [
+                ri
+                for ri in ref_indices
+                if ri not in labeled_s and not any(abs(ri - li) <= 1 for li in labeled_s)
+            ]
+            for xi in lbl_idx_s + ref_idx_s:
+                if not math.isnan(ys_s[xi]):
+                    points_by_xi.setdefault(xi, []).append((s_idx, ys_s[xi]))
+
+        collision_thresh = global_span * 0.10
+        for xi, entries in points_by_xi.items():
+            # Sort descending by y so upper points are placed above and lower points below
+            entries_sorted = sorted(entries, key=lambda item: (-item[1], item[0]))
+            clusters: list[list[tuple[int, float]]] = []
+            for entry in entries_sorted:
+                if not clusters or (clusters[-1][-1][1] - entry[1]) >= collision_thresh:
+                    clusters.append([entry])
+                else:
+                    clusters[-1].append(entry)
+
+            for cluster in clusters:
+                c_len = len(cluster)
+                if c_len == 1:
+                    s_idx_c = cluster[0][0]
+                    shared_offsets[(s_idx_c, xi)] = (0.0, 9.0)
+                elif c_len == 2:
+                    ox_top = -6.0 if 0 < xi < n_pts - 1 else 0.0
+                    ox_bot = 6.0 if 0 < xi < n_pts - 1 else 0.0
+                    shared_offsets[(cluster[0][0], xi)] = (ox_top, 10.0)
+                    shared_offsets[(cluster[1][0], xi)] = (ox_bot, -13.0)
+                else:
+                    shared_offsets[(cluster[0][0], xi)] = (0.0, 11.0)
+                    shared_offsets[(cluster[-1][0], xi)] = (0.0, -14.0)
+                    for k in range(1, c_len - 1):
+                        if k % 2 == 1:
+                            ox = -18.0 if xi > 0 else 18.0
+                            oy = 11.0 + 11.0 * ((k + 1) // 2)
+                        else:
+                            ox = 18.0 if xi < n_pts - 1 else -18.0
+                            oy = -14.0 - 11.0 * (k // 2)
+                        shared_offsets[(cluster[k][0], xi)] = (ox, oy)
+
     def _draw_series_on_ax(ax: Any, s: dict[str, Any], s_idx: int) -> None:
         color = _series_color(s["name"], s_idx, palette)
         ys = np.array(
@@ -1712,9 +1824,7 @@ def _render_line_trend(
         valid_pairs = [(i, float(ys[i])) for i in range(n_pts) if not np.isnan(ys[i])]
         if not valid_pairs:
             return
-        max_i, max_v = max(valid_pairs, key=lambda t: t[1])
-        min_v = min(v for _, v in valid_pairs)
-        y_span = max(max_v - min_v, abs(max_v) * 0.15, 1.0)
+        max_i, _ = max(valid_pairs, key=lambda t: t[1])
         label_indices = sorted(hl_set | {max_i}) if auto_facet or len(series_list) == 1 else sorted(hl_set)
         if not label_indices:
             label_indices = [max_i]
@@ -1735,13 +1845,17 @@ def _render_line_trend(
                 )
             txt = _format_value(float(yv), req.value_format, metric_name)
             ha = "left" if li == 0 else ("right" if li == n_pts - 1 else "center")
-            offset_y = 8 if (li == max_i or li in hl_set) else -12
-            if not auto_facet and len(series_list) > 1 and s_idx % 2 == 1:
-                offset_y = -13
+            if (s_idx, li) in shared_offsets:
+                offset_x, offset_y = shared_offsets[(s_idx, li)]
+            else:
+                offset_x = 0.0
+                offset_y = 8.0 if (li == max_i or li in hl_set) else -12.0
+                if not auto_facet and len(series_list) > 1 and s_idx % 2 == 1:
+                    offset_y = -13.0
             ax.annotate(
                 txt,
                 xy=(x_idx[li], yv),
-                xytext=(0, offset_y),
+                xytext=(offset_x, offset_y),
                 textcoords="offset points",
                 ha=ha,
                 va="bottom" if offset_y > 0 else "top",
@@ -1762,11 +1876,15 @@ def _render_line_trend(
                 continue
             txt = _format_value(float(yv), req.value_format, metric_name)
             ha = "left" if ri == 0 else ("right" if ri == n_pts - 1 else "center")
-            offset_y = -13 if (not auto_facet and len(series_list) > 1 and s_idx % 2 == 1) else 8
+            if (s_idx, ri) in shared_offsets:
+                offset_x, offset_y = shared_offsets[(s_idx, ri)]
+            else:
+                offset_x = 0.0
+                offset_y = -13.0 if (not auto_facet and len(series_list) > 1 and s_idx % 2 == 1) else 8.0
             ax.annotate(
                 txt,
                 xy=(x_idx[ri], float(yv)),
-                xytext=(0, offset_y),
+                xytext=(offset_x, offset_y),
                 textcoords="offset points",
                 ha=ha,
                 va="bottom" if offset_y > 0 else "top",
@@ -1776,8 +1894,6 @@ def _render_line_trend(
                 bbox=dict(boxstyle="round,pad=0.16", facecolor="white", edgecolor="none", alpha=0.88),
                 zorder=6,
             )
-
-        ax.set_ylim(max(0.0, min_v - y_span * 0.18) if min_v >= 0 else min_v - y_span * 0.18, max_v + y_span * 0.24)
 
     for i, ax in enumerate(axes):
         _style_axis(ax, palette, grid_axis="y")
@@ -1791,12 +1907,26 @@ def _render_line_trend(
 
         if auto_facet:
             _draw_series_on_ax(ax, series_list[i], i)
+            s_vals = [
+                float(p["y"])
+                for p in series_list[i]["points"]
+                if p.get("y") is not None and not math.isnan(float(p["y"]))
+            ]
+            ax.set_ylim(*_compute_line_ylim(s_vals))
             ax.set_title(series_list[i]["name"], loc="left", fontsize=9.0, fontweight="bold", color=_series_color(series_list[i]["name"], i, palette), pad=4)
         else:
             for si, s in enumerate(series_list):
                 _draw_series_on_ax(ax, s, si)
+            ax.set_ylim(*global_ylim)
             if len(series_list) > 1:
-                ax.legend(loc="upper left", frameon=True, facecolor="white", edgecolor=palette["grid_light"], fontsize=8.0, ncol=min(3, len(series_list)))
+                ax.legend(
+                    loc="lower left",
+                    bbox_to_anchor=(0.0, 1.02),
+                    frameon=False,
+                    fontsize=8.0,
+                    ncol=min(3, len(series_list)),
+                    borderaxespad=0.0,
+                )
 
     axes[-1].set_xticks(tick_idx)
     axes[-1].set_xticklabels(tick_labels, fontsize=7.8)
@@ -1805,13 +1935,15 @@ def _render_line_trend(
         fig.subplots_adjust(left=0.10, right=0.97, hspace=0.22)
     else:
         fig.subplots_adjust(left=0.10, right=0.97)
+    has_top_legend = (not auto_facet) and (len(series_list) > 1)
+    top_margin = 0.81 if auto_facet else ((0.73 if len(series_list) > 3 else 0.76) if has_top_legend else 0.79)
     _apply_header_and_footer(
         fig,
         title,
         subtitle,
         footnote,
         palette,
-        top_margin=0.81 if auto_facet else 0.79,
+        top_margin=top_margin,
         bottom_margin=0.15 if auto_facet else 0.17,
     )
     return fig, figsize, layout_str, split_marker
@@ -1963,6 +2095,7 @@ def _render_waterfall_contrib(
         ax.set_xticklabels(x_labels, fontsize=7.6 if n_bars >= 7 else 8.1)
         bottom_margin = 0.18
     ax.set_xlim(-0.55, n_bars - 0.45)
+    ax.set_ylabel(_metric_label(metric), fontsize=8.0, color=palette["text_muted"], labelpad=6)
     ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: _format_value(v, req.value_format, metric)))
 
     has_pos = any(
@@ -2012,6 +2145,7 @@ def _render_grouped_bar(
     subtitle: str,
     footnote: str,
     palette: dict[str, Any],
+    site_cfg: Optional[SiteConfig] = None,
 ) -> tuple[Figure, tuple[float, float], str, Optional[str]]:
     panels: list[dict[str, Any]] = plotted_data["panels"]
     n_panels = len(panels)
@@ -2032,8 +2166,35 @@ def _render_grouped_bar(
 
         va = [float(p["y"]) if p.get("y") is not None else 0.0 for p in pa_pts]
         vb = [float(p["y"]) if p.get("y") is not None else 0.0 for p in pb_pts]
-        max_v = max(max(va, default=0.0), max(vb, default=0.0), 1e-6)
-        ax.set_ylim(0.0, max_v * 1.30)
+        min_v = min(min(va, default=0.0), min(vb, default=0.0), 0.0)
+        max_v = max(max(va, default=0.0), max(vb, default=0.0), 0.0)
+        has_neg = min_v < 0.0
+
+        m_name = str(panel["metric"])
+        thresh_val: Optional[float] = None
+        if m_name == "ctr_pct" and max_v >= 1.0:
+            thresh_val = float(site_cfg.thresholds.ctr_good) if site_cfg is not None else 2.0
+        elif m_name == "ctp_pct" and max_v >= 1.0:
+            thresh_val = float(site_cfg.thresholds.ctp_good) if site_cfg is not None else 10.0
+
+        if has_neg:
+            y_span = max(max_v - min_v, 1e-6)
+            y_low = min(min_v - y_span * 0.24, min_v * 1.32)
+            y_high = max(max_v * 1.32, y_span * 0.22)
+            if thresh_val is not None:
+                y_high = max(y_high, thresh_val * 1.18)
+            ax.set_ylim(y_low, y_high)
+            ax.axhline(0.0, color=palette["text_dark"], linewidth=0.9, zorder=2)
+            label_pad = y_span * 0.025
+        else:
+            top_bound = max(max_v, 1e-6)
+            y_low = 0.0
+            y_high = top_bound * 1.30
+            if thresh_val is not None:
+                y_high = max(y_high, thresh_val * 1.18)
+            ax.set_ylim(y_low, y_high)
+            y_span = y_high
+            label_pad = top_bound * 0.02
 
         bars_a = ax.bar(
             x_pos - width / 2,
@@ -2056,7 +2217,30 @@ def _render_grouped_bar(
             zorder=3,
         )
 
-        m_name = str(panel["metric"])
+        if thresh_val is not None:
+            ax.axhline(
+                thresh_val,
+                color=palette["accent_orange"],
+                linestyle="--",
+                linewidth=1.1,
+                alpha=0.85,
+                zorder=2,
+            )
+            ax.annotate(
+                f"Ngưỡng chuẩn {thresh_val:.1f}%",
+                xy=(0.99, thresh_val),
+                xycoords=("axes fraction", "data"),
+                xytext=(0, 3),
+                textcoords="offset points",
+                ha="right",
+                va="bottom",
+                fontsize=7.0,
+                fontweight="bold",
+                color=palette["accent_orange"],
+                bbox=dict(boxstyle="round,pad=0.14", facecolor="white", edgecolor="none", alpha=0.80),
+                zorder=6,
+            )
+
         eff_fmt: ValueFormat = req.value_format
         if eff_fmt == "auto" and panel.get("is_rate"):
             eff_fmt = "pct"
@@ -2064,10 +2248,17 @@ def _render_grouped_bar(
         for i in range(n_cats):
             ya_raw = pa_pts[i].get("y")
             yb_raw = pb_pts[i].get("y")
-            ta = _format_value(ya_raw, eff_fmt, m_name)
-            tb = _format_value(yb_raw, eff_fmt, m_name)
-            ax.text(bars_a[i].get_x() + width / 2, va[i] + max_v * 0.02, ta, ha="center", va="bottom", fontsize=7.0 if n_panels == 2 else 7.5, color=palette["text_dark"])
-            ax.text(bars_b[i].get_x() + width / 2, vb[i] + max_v * 0.02, tb, ha="center", va="bottom", fontsize=7.0 if n_panels == 2 else 7.5, fontweight="bold", color=palette["header_navy"])
+            ta = _format_value(ya_raw, eff_fmt, m_name, signed=has_neg)
+            tb = _format_value(yb_raw, eff_fmt, m_name, signed=has_neg)
+            fs_bar = 7.0 if n_panels == 2 else 7.5
+            if va[i] < 0.0:
+                ax.text(bars_a[i].get_x() + width / 2, va[i] - label_pad, ta, ha="center", va="top", fontsize=fs_bar, color=palette["text_dark"])
+            else:
+                ax.text(bars_a[i].get_x() + width / 2, va[i] + label_pad, ta, ha="center", va="bottom", fontsize=fs_bar, color=palette["text_dark"])
+            if vb[i] < 0.0:
+                ax.text(bars_b[i].get_x() + width / 2, vb[i] - label_pad, tb, ha="center", va="top", fontsize=fs_bar, fontweight="bold", color=palette["header_navy"])
+            else:
+                ax.text(bars_b[i].get_x() + width / 2, vb[i] + label_pad, tb, ha="center", va="bottom", fontsize=fs_bar, fontweight="bold", color=palette["header_navy"])
 
             if i < len(badges) and badges[i].get("text"):
                 b_txt = str(badges[i]["text"])
@@ -2076,10 +2267,11 @@ def _render_grouped_bar(
                     b_color = palette["good_green"]
                 elif b_txt.startswith("-"):
                     b_color = palette["bad_red"]
-                top_pair = max(va[i], vb[i])
+                top_pair = max(va[i], vb[i], 0.0)
+                badge_offset = y_span * 0.125 if has_neg else max(max_v, 1e-6) * 0.125
                 ax.text(
                     x_pos[i],
-                    top_pair + max_v * 0.125,
+                    top_pair + badge_offset,
                     b_txt,
                     ha="center",
                     va="bottom",
@@ -2505,11 +2697,12 @@ def plot_chart(
     if clean_user_footnote:
         final_footnote = clean_user_footnote
         for note in adapted["extra_footnote_parts"]:
-            if note and note not in final_footnote:
-                final_footnote = f"{final_footnote} · {note}"
+            clean_note = note.strip().rstrip(".")
+            if clean_note and clean_note not in final_footnote:
+                final_footnote = f"{final_footnote.rstrip('.')} · {clean_note}."
     else:
         fn_parts = [f"Nguồn: Dữ liệu Box Rec {site_display_name}"]
-        fn_parts.extend(adapted["extra_footnote_parts"])
+        fn_parts.extend(n.strip().rstrip(".") for n in adapted["extra_footnote_parts"] if n and n.strip())
         final_footnote = " · ".join(fn_parts) + "."
     final_footnote = _replace_raw_box_ids(_strip_internal_refs(final_footnote), site_cfg)
     final_subtitle = _replace_raw_box_ids(_strip_internal_refs(final_subtitle), site_cfg)
@@ -2530,14 +2723,25 @@ def plot_chart(
         "stacked_bar": _render_stacked_bar,
     }
     with matplotlib.rc_context(_build_rc_params(palette)):
-        fig, figsize, layout_str, split_marker = renderer_map[req.chart_type](
-            plotted_data,
-            req,
-            clean_title,
-            final_subtitle,
-            final_footnote,
-            palette,
-        )
+        if req.chart_type == "grouped_bar":
+            fig, figsize, layout_str, split_marker = _render_grouped_bar(
+                plotted_data,
+                req,
+                clean_title,
+                final_subtitle,
+                final_footnote,
+                palette,
+                site_cfg=site_cfg,
+            )
+        else:
+            fig, figsize, layout_str, split_marker = renderer_map[req.chart_type](
+                plotted_data,
+                req,
+                clean_title,
+                final_subtitle,
+                final_footnote,
+                palette,
+            )
         canvas = FigureCanvasAgg(fig)
         canvas.draw()
         fig.savefig(

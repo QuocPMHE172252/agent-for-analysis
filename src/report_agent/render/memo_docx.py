@@ -8,7 +8,7 @@ from typing import Optional, Union
 
 from docx import Document
 from docx.enum.section import WD_ORIENT, WD_SECTION
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from docx.shared import Inches, Pt, RGBColor
@@ -16,6 +16,7 @@ from PIL import Image
 
 _FONT_NAME = "Segoe UI"
 _HEADING_RE = re.compile(r"^(#{1,4})\s+(.*)$")
+_HEADLINE_HEADING_RE = re.compile(r"^headline\b", re.IGNORECASE)
 _APPENDIX_HEADING_RE = re.compile(r"\bphụ\s+lục\b", re.IGNORECASE)
 _IMAGE_RE = re.compile(r"^!\[([^\]]*)\]\(([^)]+)\)\s*$")
 _BULLET_RE = re.compile(r"^[-*]\s+(.*)$")
@@ -26,13 +27,31 @@ _INLINE_RE = re.compile(
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 _INLINE_BOLD_RE = re.compile(r"\*\*(?!\s)(?:(?!\*\*).)+(?<!\s)\*\*")
 _FOOTNOTE_STAR_RE = re.compile(r"\(\*\d+\)")
+_FOOTNOTE_LINE_RE = re.compile(r"^\(\*\d+\)\s+")
 _HR_RE = re.compile(r"^[-*_]{3,}\s*$")
 _TABLE_SEP_RE = re.compile(r"^\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$")
 _SIGNAL_POS_RE = re.compile(r"^\+\s*(\d+(?:,\d{3})*(?:\.\d+)?)")
 _SIGNAL_NEG_RE = re.compile(r"^[-−]\s*(\d+(?:,\d{3})*(?:\.\d+)?)")
+_PCT_VALUE_RE = re.compile(r"^([+-]?\d+(?:,\d{3})*(?:\.\d+)?)\s*%$")
+_EVIDENCE_TAG_RE = re.compile(
+    r"(\[(?:SỐ LIỆU|ƯU TIÊN HÀNH ĐỘNG|GIẢ THUYẾT|CẦN XÁC NHẬN)\])"
+)
+_EVIDENCE_TAG_COLORS: dict[str, RGBColor] = {
+    "[SỐ LIỆU]": RGBColor(0x0F, 0x3D, 0x6E),
+    "[ƯU TIÊN HÀNH ĐỘNG]": RGBColor(0x0F, 0x3D, 0x6E),
+    "[GIẢ THUYẾT]": RGBColor(0xB4, 0x53, 0x09),
+    "[CẦN XÁC NHẬN]": RGBColor(0x9B, 0x1C, 0x1C),
+}
 _COLOR_SIGNAL_UP = RGBColor(0x1E, 0x7E, 0x34)
 _COLOR_SIGNAL_DOWN = RGBColor(0xC0, 0x39, 0x2B)
 _COLOR_SIGNAL_NM = RGBColor(0x6C, 0x75, 0x7D)
+_COLOR_THRESHOLD_WARN = RGBColor(0xB9, 0x1C, 0x1C)
+_COLOR_FOOTNOTE = RGBColor(0x55, 0x55, 0x55)
+_COLOR_HEADER_FOOTER = RGBColor(0x6C, 0x75, 0x7D)
+_CALLOUT_BG_HEX = "F4F7FA"
+_CALLOUT_BORDER_HEX = "0F3D6E"
+_TOTAL_ROW_BG_HEX = "EBF1F6"
+_FOOTER_LEFT_TEXT = "Báo cáo nội bộ · Báo Thanh Niên"
 _MAX_IMAGE_WIDTH_IN = 6.2
 _MAX_IMAGE_HEIGHT_IN = 6.8
 _PROTECT_SPAN_RE = re.compile(r"\]\([^)]+\)|https?://\S+")
@@ -140,7 +159,110 @@ def _unwrap_outer_italic(text: str) -> tuple[str, bool]:
     return inner, True
 
 
-def _ensure_landscape_section(doc: Document) -> None:
+def _extract_doc_title(markdown: str) -> str:
+    """Extract a concise document title from the first H1 heading for running headers."""
+    for raw_line in markdown.splitlines():
+        m = _HEADING_RE.match(raw_line.strip())
+        if m and len(m.group(1)) == 1:
+            clean = re.sub(r"[*`]+", "", m.group(2)).strip()
+            if len(clean) > 78:
+                clean = clean[:75].rstrip(" ·—-:,;") + "…"
+            if clean:
+                return clean
+    return "Weekly Analyst Memo"
+
+
+def _append_xml_field(
+    paragraph,
+    field_name: str,
+    *,
+    size_pt: float = 8.0,
+    color_hex: str = "6C757D",
+) -> None:
+    """Append a native Word XML w:fldSimple field (e.g. PAGE, NUMPAGES)."""
+    sz_half_pt = str(int(round(size_pt * 2)))
+    fld = parse_xml(
+        f'<w:fldSimple {nsdecls("w")} w:instr=" {field_name} ">'
+        "<w:r>"
+        "<w:rPr>"
+        f'<w:rFonts w:ascii="{_FONT_NAME}" w:hAnsi="{_FONT_NAME}" '
+        f'w:cs="{_FONT_NAME}" w:eastAsia="{_FONT_NAME}"/>'
+        f'<w:color w:val="{color_hex}"/>'
+        f'<w:sz w:val="{sz_half_pt}"/>'
+        f'<w:szCs w:val="{sz_half_pt}"/>'
+        "</w:rPr>"
+        "<w:t>1</w:t>"
+        "</w:r>"
+        "</w:fldSimple>"
+    )
+    paragraph._p.append(fld)
+
+
+def _configure_header_footer(section, doc_title: str) -> None:
+    """Configure running header (right-aligned title) and footer (left label + right PAGE/NUMPAGES)."""
+    section.header_distance = Inches(0.35)
+    section.footer_distance = Inches(0.35)
+    usable_in = (
+        section.page_width.inches
+        - section.left_margin.inches
+        - section.right_margin.inches
+    )
+
+    # Header: concise title right-aligned, 8pt muted gray, thin bottom border
+    header = section.header
+    header.is_linked_to_previous = False
+    hp = header.paragraphs[0]
+    hp.text = ""
+    hp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    hp.paragraph_format.space_before = Pt(0)
+    hp.paragraph_format.space_after = Pt(2)
+    hp_pr = hp._p.get_or_add_pPr()
+    existing_hbdr = hp_pr.find(qn("w:pBdr"))
+    if existing_hbdr is not None:
+        hp_pr.remove(existing_hbdr)
+    hp_pr.append(
+        parse_xml(
+            f'<w:pBdr {nsdecls("w")}>'
+            '<w:bottom w:val="single" w:sz="4" w:space="2" w:color="D0D7DE"/>'
+            "</w:pBdr>"
+        )
+    )
+    h_run = hp.add_run(doc_title)
+    _apply_font(h_run, size_pt=8.0, bold=False)
+    h_run.font.color.rgb = _COLOR_HEADER_FOOTER
+
+    # Footer: left branding + right-tabbed "Trang PAGE / NUMPAGES"
+    footer = section.footer
+    footer.is_linked_to_previous = False
+    fp = footer.paragraphs[0]
+    fp.text = ""
+    fp.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    fp.paragraph_format.space_before = Pt(2)
+    fp.paragraph_format.space_after = Pt(0)
+    fp.paragraph_format.tab_stops.clear_all()
+    fp.paragraph_format.tab_stops.add_tab_stop(Inches(usable_in), WD_TAB_ALIGNMENT.RIGHT)
+    fp_pr = fp._p.get_or_add_pPr()
+    existing_fbdr = fp_pr.find(qn("w:pBdr"))
+    if existing_fbdr is not None:
+        fp_pr.remove(existing_fbdr)
+    fp_pr.append(
+        parse_xml(
+            f'<w:pBdr {nsdecls("w")}>'
+            '<w:top w:val="single" w:sz="4" w:space="2" w:color="D0D7DE"/>'
+            "</w:pBdr>"
+        )
+    )
+    f_left = fp.add_run(f"{_FOOTER_LEFT_TEXT}\tTrang ")
+    _apply_font(f_left, size_pt=8.0, bold=False)
+    f_left.font.color.rgb = _COLOR_HEADER_FOOTER
+    _append_xml_field(fp, "PAGE", size_pt=8.0, color_hex="6C757D")
+    f_sep = fp.add_run(" / ")
+    _apply_font(f_sep, size_pt=8.0, bold=False)
+    f_sep.font.color.rgb = _COLOR_HEADER_FOOTER
+    _append_xml_field(fp, "NUMPAGES", size_pt=8.0, color_hex="6C757D")
+
+
+def _ensure_landscape_section(doc: Document, *, doc_title: str = "Weekly Analyst Memo") -> None:
     """Switch active document section to A4 Landscape (0.60in L/R, 0.55in T/B margins)."""
     current = doc.sections[-1]
     if current.orientation == WD_ORIENT.LANDSCAPE:
@@ -156,6 +278,7 @@ def _ensure_landscape_section(doc: Document) -> None:
     sec.right_margin = Inches(0.60)
     sec.top_margin = Inches(0.55)
     sec.bottom_margin = Inches(0.55)
+    _configure_header_footer(sec, doc_title)
 
 
 def _add_horizontal_rule(doc: Document) -> None:
@@ -209,6 +332,10 @@ def _compute_table_col_widths(header_cells: list[str], usable_width_in: float) -
                 weights.append(1.55)
             elif "tỷ trọng" in h or "ty trong" in h or "user view" in h or "đóng góp" in h or "dong gop" in h:
                 weights.append(0.80)
+            elif "view/ngày" in h or "view/ngay" in h:
+                weights.append(0.78)
+            elif ("ctr" in h or "ctp" in h) and "wow" not in h:
+                weights.append(0.68)
             else:
                 weights.append(0.72)
     elif 5 <= col_count <= 6 and any(
@@ -217,15 +344,15 @@ def _compute_table_col_widths(header_cells: list[str], usable_width_in: float) -
     ):
         for h in norms:
             if "ưu tiên" in h or "mức độ" in h:
-                weights.append(0.55)
+                weights.append(0.72)
             elif "cá nhân" in h or "phụ trách" in h:
-                weights.append(0.80)
+                weights.append(0.78)
             elif "hạn chốt" in h or h == "hạn" or "deadline" in h:
-                weights.append(0.85)
+                weights.append(0.82)
             elif "bộ phận" in h or "đầu mối" in h:
-                weights.append(1.10)
+                weights.append(1.05)
             elif "hạng mục" in h or "việc" in h or "hành động" in h:
-                weights.append(2.15)
+                weights.append(2.10)
             elif "tiêu chí" in h or "xong" in h or "kết quả" in h:
                 weights.append(1.60)
             else:
@@ -322,6 +449,71 @@ def _signal_color_for_value(val: str) -> Optional[RGBColor]:
     return None
 
 
+def _kpi_threshold_for_column(header_text: str) -> Optional[float]:
+    h = _normalize_header_label(header_text)
+    if "wow" in h or "(pp)" in h or "pp" in h:
+        return None
+    if "ctr" in h:
+        return 2.0
+    if "ctp" in h:
+        return 10.0
+    return None
+
+
+def _is_below_kpi_threshold(val: str, threshold_pct: float) -> bool:
+    clean = re.sub(r"[*`]+", "", val).strip()
+    m = _PCT_VALUE_RE.match(clean)
+    if not m:
+        return False
+    try:
+        return float(m.group(1).replace(",", "")) < threshold_pct
+    except ValueError:
+        return False
+
+
+def _is_total_row(row_vals: list[str]) -> bool:
+    if not row_vals:
+        return False
+    first = _normalize_header_label(row_vals[0])
+    return "tổng" in first or first.startswith("tong ") or first == "tong"
+
+
+def _is_retention_proxy_row(row_vals: list[str]) -> bool:
+    if not row_vals:
+        return False
+    first = _normalize_header_label(row_vals[0])
+    return "dành cho bạn - top" in first or "danh cho ban - top" in first or "foryou1" in first
+
+
+def _append_plain_with_tags(
+    paragraph,
+    text: str,
+    *,
+    base_size_pt: float,
+    base_bold: bool,
+    base_italic: bool,
+) -> None:
+    pos = 0
+    for m in _EVIDENCE_TAG_RE.finditer(text):
+        if m.start() > pos:
+            run = paragraph.add_run(text[pos : m.start()])
+            _apply_font(run, size_pt=base_size_pt, bold=base_bold)
+            if base_italic:
+                run.italic = True
+        tag = m.group(1)
+        t_run = paragraph.add_run(tag)
+        _apply_font(t_run, size_pt=base_size_pt, bold=True)
+        if base_italic:
+            t_run.italic = True
+        t_run.font.color.rgb = _EVIDENCE_TAG_COLORS[tag]
+        pos = m.end()
+    if pos < len(text):
+        run = paragraph.add_run(text[pos:])
+        _apply_font(run, size_pt=base_size_pt, bold=base_bold)
+        if base_italic:
+            run.italic = True
+
+
 def _append_inline_runs(
     paragraph,
     text: str,
@@ -333,10 +525,13 @@ def _append_inline_runs(
     pos = 0
     for match in _INLINE_RE.finditer(text):
         if match.start() > pos:
-            run = paragraph.add_run(text[pos : match.start()])
-            _apply_font(run, size_pt=base_size_pt, bold=base_bold)
-            if base_italic:
-                run.italic = True
+            _append_plain_with_tags(
+                paragraph,
+                text[pos : match.start()],
+                base_size_pt=base_size_pt,
+                base_bold=base_bold,
+                base_italic=base_italic,
+            )
         token = match.group(0)
         if token.startswith("**") and token.endswith("**") and len(token) > 4:
             _append_inline_runs(
@@ -347,11 +542,19 @@ def _append_inline_runs(
                 base_italic=base_italic,
             )
         elif token.startswith("`") and token.endswith("`") and len(token) > 2:
-            run = paragraph.add_run(token[1:-1])
-            _apply_font(run, size_pt=base_size_pt - 0.5, bold=base_bold)
-            if base_italic:
-                run.italic = True
-            run.font.color.rgb = RGBColor(0x1F, 0x4E, 0x79)
+            inner = token[1:-1]
+            if inner in _EVIDENCE_TAG_COLORS:
+                run = paragraph.add_run(inner)
+                _apply_font(run, size_pt=base_size_pt, bold=True)
+                if base_italic:
+                    run.italic = True
+                run.font.color.rgb = _EVIDENCE_TAG_COLORS[inner]
+            else:
+                run = paragraph.add_run(inner)
+                _apply_font(run, size_pt=base_size_pt - 0.5, bold=base_bold)
+                if base_italic:
+                    run.italic = True
+                run.font.color.rgb = RGBColor(0x1F, 0x4E, 0x79)
         elif token.startswith("*") and token.endswith("*") and len(token) > 2:
             _append_inline_runs(
                 paragraph,
@@ -362,10 +565,119 @@ def _append_inline_runs(
             )
         pos = match.end()
     if pos < len(text):
-        run = paragraph.add_run(text[pos:])
-        _apply_font(run, size_pt=base_size_pt, bold=base_bold)
-        if base_italic:
-            run.italic = True
+        _append_plain_with_tags(
+            paragraph,
+            text[pos:],
+            base_size_pt=base_size_pt,
+            base_bold=base_bold,
+            base_italic=base_italic,
+        )
+
+
+def _add_headline_callout_box(doc: Document, items: list[tuple[str, str]]) -> None:
+    """Render Headline bullets inside a 1-column Executive Callout Box (3pt #0F3D6E left border, #F4F7FA bg)."""
+    active_sec = doc.sections[-1]
+    usable_width_in = (
+        active_sec.page_width.inches
+        - active_sec.left_margin.inches
+        - active_sec.right_margin.inches
+    )
+    width_dxa = max(1440, int(round(usable_width_in * 1440.0)))
+
+    tbl = doc.add_table(rows=1, cols=1)
+    tbl.autofit = False
+    tbl_pr = tbl._tbl.tblPr
+    if tbl_pr is not None:
+        for tag in ("w:tblW", "w:tblLayout", "w:tblBorders"):
+            existing = tbl_pr.find(qn(tag))
+            if existing is not None:
+                tbl_pr.remove(existing)
+        tbl_pr.append(parse_xml(f'<w:tblW {nsdecls("w")} w:w="{width_dxa}" w:type="dxa"/>'))
+        tbl_pr.append(parse_xml(f'<w:tblLayout {nsdecls("w")} w:type="fixed"/>'))
+        tbl_pr.append(
+            parse_xml(
+                f'<w:tblBorders {nsdecls("w")}>'
+                '<w:top w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+                f'<w:left w:val="single" w:sz="24" w:space="0" w:color="{_CALLOUT_BORDER_HEX}"/>'
+                '<w:bottom w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+                '<w:right w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+                '<w:insideH w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+                '<w:insideV w:val="none" w:sz="0" w:space="0" w:color="auto"/>'
+                "</w:tblBorders>"
+            )
+        )
+
+    tbl_grid = tbl._tbl.find(qn("w:tblGrid"))
+    if tbl_grid is not None:
+        tbl._tbl.remove(tbl_grid)
+    new_grid = OxmlElement("w:tblGrid")
+    grid_col = OxmlElement("w:gridCol")
+    grid_col.set(qn("w:w"), str(width_dxa))
+    new_grid.append(grid_col)
+    if tbl_pr is not None:
+        tbl_pr.addnext(new_grid)
+    else:
+        tbl._tbl.insert(0, new_grid)
+
+    tbl.columns[0].width = Inches(usable_width_in)
+    cell = tbl.rows[0].cells[0]
+    cell.width = Inches(usable_width_in)
+    _shade_cell(cell, _CALLOUT_BG_HEX)
+    tc_pr = cell._tc.get_or_add_tcPr()
+    existing_tcw = tc_pr.find(qn("w:tcW"))
+    if existing_tcw is not None:
+        tc_pr.remove(existing_tcw)
+    tc_pr.append(parse_xml(f'<w:tcW {nsdecls("w")} w:w="{width_dxa}" w:type="dxa"/>'))
+    existing_mar = tc_pr.find(qn("w:tcMar"))
+    if existing_mar is not None:
+        tc_pr.remove(existing_mar)
+    tc_pr.append(
+        parse_xml(
+            f'<w:tcMar {nsdecls("w")}>'
+            '<w:top w:w="100" w:type="dxa"/>'
+            '<w:bottom w:w="100" w:type="dxa"/>'
+            '<w:left w:w="180" w:type="dxa"/>'
+            '<w:right w:w="160" w:type="dxa"/>'
+            "</w:tcMar>"
+        )
+    )
+
+    tr_pr = tbl.rows[0]._tr.get_or_add_trPr()
+    if tr_pr.find(qn("w:cantSplit")) is None:
+        tr_pr.append(OxmlElement("w:cantSplit"))
+
+    for idx, (kind, item_text) in enumerate(items):
+        p = cell.paragraphs[0] if idx == 0 else cell.add_paragraph()
+        p.paragraph_format.space_before = Pt(2)
+        p.paragraph_format.space_after = Pt(2)
+        if kind == "bullet":
+            b_run = p.add_run("• ")
+            _apply_font(b_run, size_pt=10.0, bold=True)
+            b_run.font.color.rgb = RGBColor(0x0F, 0x3D, 0x6E)
+            _append_inline_runs(p, item_text, base_size_pt=10.0)
+        else:
+            para_text, is_outer_italic = _unwrap_outer_italic(item_text)
+            _append_inline_runs(p, para_text, base_size_pt=10.0, base_italic=is_outer_italic)
+
+
+def _add_headline_callout_paragraphs(doc: Document, items: list[tuple[str, str]]) -> None:
+    """Render non-bulleted Headline paragraphs with Callout border/shading while preserving table count."""
+    for _, item_text in items:
+        p = doc.add_paragraph(style="Normal")
+        p.paragraph_format.left_indent = Inches(0.12)
+        p.paragraph_format.space_before = Pt(3)
+        p.paragraph_format.space_after = Pt(4)
+        p_pr = p._p.get_or_add_pPr()
+        p_pr.append(
+            parse_xml(
+                f'<w:pBdr {nsdecls("w")}>'
+                f'<w:left w:val="single" w:sz="24" w:space="8" w:color="{_CALLOUT_BORDER_HEX}"/>'
+                "</w:pBdr>"
+            )
+        )
+        p_pr.append(parse_xml(f'<w:shd {nsdecls("w")} w:fill="{_CALLOUT_BG_HEX}"/>'))
+        para_text, is_outer_italic = _unwrap_outer_italic(item_text)
+        _append_inline_runs(p, para_text, base_size_pt=10.0, base_italic=is_outer_italic)
 
 
 def _clean_image_target(raw_src: str) -> str:
@@ -422,7 +734,7 @@ def _split_table_row(line: str) -> list[str]:
     return [cell.strip() for cell in stripped.split("|")]
 
 
-def _configure_document_styles(doc: Document) -> None:
+def _configure_document_styles(doc: Document, *, doc_title: str = "Weekly Analyst Memo") -> None:
     sec = doc.sections[0]
     sec.orientation = WD_ORIENT.PORTRAIT
     sec.page_width = Inches(8.27)
@@ -431,6 +743,7 @@ def _configure_document_styles(doc: Document) -> None:
     sec.bottom_margin = Inches(0.75)
     sec.left_margin = Inches(0.75)
     sec.right_margin = Inches(0.75)
+    _configure_header_footer(sec, doc_title)
 
     style_specs = {
         "Normal": (10.0, False, RGBColor(0x22, 0x22, 0x22)),
@@ -444,6 +757,19 @@ def _configure_document_styles(doc: Document) -> None:
             st = doc.styles[name]
             _apply_font(st, size_pt=sz, bold=bold)
             st.font.color.rgb = color
+
+    heading_spacing = {
+        "Heading 1": (0, 6),
+        "Heading 2": (12, 4),
+        "Heading 3": (9, 3),
+        "Heading 4": (6, 2),
+    }
+    for name, (before_pt, after_pt) in heading_spacing.items():
+        if name in doc.styles:
+            st = doc.styles[name]
+            st.paragraph_format.space_before = Pt(before_pt)
+            st.paragraph_format.space_after = Pt(after_pt)
+            st.paragraph_format.keep_with_next = True
 
     for list_style in ("List Bullet", "List Bullet 2", "List Bullet 3", "List Number"):
         if list_style in doc.styles:
@@ -459,13 +785,15 @@ def render_memo_docx(
     strip_audit_refs: bool = False,
 ) -> Path:
     """Render minimal Canva-friendly Markdown memo into an A4 Segoe UI Word document."""
+    rendered_md = _strip_audit_refs_markdown(markdown) if strip_audit_refs else markdown
+    doc_title = _extract_doc_title(rendered_md)
+
     doc = Document()
-    _configure_document_styles(doc)
+    _configure_document_styles(doc, doc_title=doc_title)
 
     base = Path(base_dir) if base_dir is not None else Path.cwd()
     dst = Path(output_path)
     resolved_root = Path(root_dir) if root_dir is not None else None
-    rendered_md = _strip_audit_refs_markdown(markdown) if strip_audit_refs else markdown
     lines = rendered_md.splitlines()
     i = 0
     n = len(lines)
@@ -492,7 +820,7 @@ def render_memo_docx(
             level = len(h_match.group(1))
             text = h_match.group(2).strip()
             if level <= 2 and _APPENDIX_HEADING_RE.search(text):
-                _ensure_landscape_section(doc)
+                _ensure_landscape_section(doc, doc_title=doc_title)
             style_name = f"Heading {level}"
             use_style = style_name if style_name in doc.styles else "Normal"
             p = doc.add_paragraph(style=use_style)
@@ -507,6 +835,34 @@ def render_memo_docx(
                 base_bold=True,
             )
             i += 1
+
+            # Executive Callout Box for content directly under `## Headline`
+            if level == 2 and _HEADLINE_HEADING_RE.match(re.sub(r"[*`]+", "", text).strip()):
+                hl_items: list[tuple[str, str]] = []
+                while i < n:
+                    next_raw = lines[i]
+                    next_stripped = next_raw.strip()
+                    if not next_stripped:
+                        i += 1
+                        continue
+                    if (
+                        _HEADING_RE.match(next_stripped)
+                        or _HR_RE.match(next_stripped)
+                        or _IMAGE_RE.match(next_stripped)
+                        or ("|" in next_stripped and i + 1 < n and _TABLE_SEP_RE.match(lines[i + 1].strip()))
+                    ):
+                        break
+                    bm = _BULLET_RE.match(next_stripped)
+                    if bm:
+                        hl_items.append(("bullet", bm.group(1)))
+                    else:
+                        hl_items.append(("para", next_stripped))
+                    i += 1
+                if hl_items:
+                    if any(kind == "bullet" for kind, _ in hl_items):
+                        _add_headline_callout_box(doc, hl_items)
+                    else:
+                        _add_headline_callout_paragraphs(doc, hl_items)
             continue
 
         # Image: ![alt](src)
@@ -558,7 +914,7 @@ def render_memo_docx(
 
             col_count = len(header_cells)
             if col_count >= 8:
-                _ensure_landscape_section(doc)
+                _ensure_landscape_section(doc, doc_title=doc_title)
             active_sec = doc.sections[-1]
             usable_width_in = (
                 active_sec.page_width.inches
@@ -568,7 +924,12 @@ def render_memo_docx(
             col_alignments = _parse_table_alignments(sep_line, col_count)
             col_widths_in = _compute_table_col_widths(header_cells, usable_width_in)
             signal_cols = [_is_signal_column(h) for h in header_cells]
-            font_sz = 8.5 if col_count >= 8 else 9.0
+            kpi_thresholds = (
+                [_kpi_threshold_for_column(h) for h in header_cells]
+                if col_count >= 8
+                else [None] * col_count
+            )
+            font_sz = 8.0 if col_count >= 10 else (8.5 if col_count >= 8 else 9.0)
 
             tbl = doc.add_table(rows=1 + len(body_rows), cols=col_count)
             tbl.style = "Table Grid"
@@ -582,19 +943,31 @@ def render_memo_docx(
                 _append_inline_runs(p, h_text, base_size_pt=font_sz, base_bold=True)
 
             for r_idx, row_vals in enumerate(body_rows, start=1):
+                is_total = _is_total_row(row_vals)
+                is_retention = _is_retention_proxy_row(row_vals)
                 for c_idx in range(col_count):
                     val = row_vals[c_idx] if c_idx < len(row_vals) else ""
                     cell = tbl.rows[r_idx].cells[c_idx]
+                    if is_total:
+                        _shade_cell(cell, _TOTAL_ROW_BG_HEX)
                     p = cell.paragraphs[0]
                     p.alignment = col_alignments[c_idx]
                     p.paragraph_format.space_before = Pt(2)
                     p.paragraph_format.space_after = Pt(2)
-                    _append_inline_runs(p, val, base_size_pt=font_sz, base_bold=False)
+                    _append_inline_runs(p, val, base_size_pt=font_sz, base_bold=is_total)
                     if signal_cols[c_idx]:
                         sig_color = _signal_color_for_value(val)
                         if sig_color is not None:
                             for run in p.runs:
                                 run.font.color.rgb = sig_color
+                    elif (
+                        not is_total
+                        and not is_retention
+                        and kpi_thresholds[c_idx] is not None
+                        and _is_below_kpi_threshold(val, kpi_thresholds[c_idx])
+                    ):
+                        for run in p.runs:
+                            run.font.color.rgb = _COLOR_THRESHOLD_WARN
 
             _apply_table_widths(tbl, col_widths_in)
 
@@ -644,11 +1017,22 @@ def render_memo_docx(
             i += 1
             continue
 
+        # Footnote paragraph starting with (*1), (*2), ...
+        para_text, is_outer_italic = _unwrap_outer_italic(stripped)
+        if _FOOTNOTE_LINE_RE.match(para_text):
+            p = doc.add_paragraph(style="Normal")
+            p.paragraph_format.space_before = Pt(1)
+            p.paragraph_format.space_after = Pt(2)
+            _append_inline_runs(p, para_text, base_size_pt=8.5, base_italic=is_outer_italic)
+            for run in p.runs:
+                run.font.color.rgb = _COLOR_FOOTNOTE
+            i += 1
+            continue
+
         # Normal paragraph (supports outer *...* italic wrapping nested **bold** / `code`)
         p = doc.add_paragraph(style="Normal")
         p.paragraph_format.space_before = Pt(2)
         p.paragraph_format.space_after = Pt(4)
-        para_text, is_outer_italic = _unwrap_outer_italic(stripped)
         _append_inline_runs(p, para_text, base_size_pt=10.0, base_italic=is_outer_italic)
         i += 1
 
