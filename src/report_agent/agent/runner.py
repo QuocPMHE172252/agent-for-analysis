@@ -85,7 +85,10 @@ INVESTIGATION_TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "expression": {"type": "string"},
-                "expressions": {"type": "object"},
+                "expressions": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                },
                 "inputs": {"type": "array", "items": {"type": "string"}},
             },
         },
@@ -297,11 +300,14 @@ def assemble_memo_markdown(raw_markdown: str, snapshot_data: dict[str, Any]) -> 
 
 
 def _assistant_msg_dict(resp: LLMResponse) -> dict[str, Any]:
-    return {
+    msg: dict[str, Any] = {
         "role": "assistant",
         "content": resp.content,
         "tool_calls": [tc.model_dump(mode="python") for tc in resp.tool_calls],
     }
+    if resp.provider_parts is not None:
+        msg["provider_parts"] = resp.provider_parts
+    return msg
 
 
 def _copy_referenced_charts(

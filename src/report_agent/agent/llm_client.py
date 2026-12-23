@@ -8,6 +8,7 @@ import re
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import Any, Callable, Optional, Sequence, Union
 from uuid import uuid4
 
@@ -24,6 +25,11 @@ _SECRET_ENV_VARS: tuple[str, ...] = (
     "GEMINI_API_KEY",
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
+)
+DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-20250514"
+_REASONING_MODEL_RE = re.compile(
+    r"^(?:.*/)?(?:o1(?:$|[-_.])|o3(?:$|[-_.])|o4(?:$|[-_.])|gpt-5(?:$|[-_.]))",
+    re.IGNORECASE,
 )
 
 
@@ -51,6 +57,7 @@ class ToolCallRequest(BaseModel):
     id: str
     name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
+    raw_arguments_error: Optional[str] = None
 
 
 class LLMResponse(BaseModel):
@@ -63,6 +70,7 @@ class LLMResponse(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     model: str = ""
+    provider_parts: Optional[list[Any]] = None
 
 
 class BaseLLMClient(ABC):
@@ -142,16 +150,291 @@ def _to_openai_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def _parse_json_arguments(raw_args: Any) -> dict[str, Any]:
-    if isinstance(raw_args, dict):
-        return raw_args
-    if not raw_args:
-        return {}
-    try:
-        parsed = json.loads(str(raw_args))
-        return parsed if isinstance(parsed, dict) else {"value": parsed}
-    except json.JSONDecodeError:
-        return {}
+def _parse_json_arguments(raw_args: Any) -> tuple[dict[str, Any], Optional[str]]:
+    if isinstance(raw_args, Mapping):
+        return dict(raw_args), None
+    if raw_args is None:
+        return {}, None
+    if isinstance(raw_args, str):
+        if not raw_args.strip():
+            return {}, None
+        try:
+            parsed = json.loads(raw_args)
+        except json.JSONDecodeError as exc:
+            return {}, f"Malformed tool JSON arguments: {exc.msg}"
+        if not isinstance(parsed, dict):
+            return {}, "Tool arguments phải là JSON object."
+        return parsed, None
+    return {}, "Tool arguments phải là JSON object."
+
+
+def _parse_tool_response_dict(raw_content: Any) -> dict[str, Any]:
+    """Parse tool response payload into a JSON object dict for Gemini FunctionResponse."""
+    if isinstance(raw_content, Mapping):
+        return dict(raw_content)
+    if raw_content is None:
+        return {"result": ""}
+    if isinstance(raw_content, str):
+        if not raw_content.strip():
+            return {"result": ""}
+        try:
+            parsed = json.loads(raw_content)
+        except json.JSONDecodeError:
+            return {"result": raw_content}
+        if isinstance(parsed, dict):
+            return parsed
+        return {"result": parsed}
+    return {"result": raw_content}
+
+
+def _is_openai_reasoning_model(model: str) -> bool:
+    return bool(_REASONING_MODEL_RE.match(str(model).strip()))
+
+
+def _build_openai_payload(
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    *,
+    system_prompt: Optional[str] = None,
+    max_tokens: int = 4096,
+    temperature: float = 0.1,
+) -> dict[str, Any]:
+    """Build an OpenAI-compatible chat completions request payload (pure function)."""
+    oai_messages = _to_openai_messages(messages, system_prompt)
+    oai_tools = _to_openai_tools(tools)
+    payload: dict[str, Any] = {
+        "model": str(model).strip(),
+        "messages": oai_messages,
+    }
+    if _is_openai_reasoning_model(model):
+        payload["max_completion_tokens"] = int(max_tokens)
+    else:
+        payload["max_tokens"] = int(max_tokens)
+        payload["temperature"] = float(temperature)
+    if oai_tools:
+        payload["tools"] = oai_tools
+    return payload
+
+
+def _normalize_gemini_json_schema(schema: Any) -> Any:
+    """Recursively normalize JSON Schema so no OBJECT node has empty properties."""
+    if isinstance(schema, list):
+        return [_normalize_gemini_json_schema(item) for item in schema]
+    if not isinstance(schema, Mapping):
+        return schema
+
+    out: dict[str, Any] = {}
+    for key, val in schema.items():
+        if key == "properties" and isinstance(val, Mapping):
+            out["properties"] = {
+                str(pk): _normalize_gemini_json_schema(pv) for pk, pv in val.items()
+            }
+        elif key in {"items", "additionalProperties"} and isinstance(val, Mapping):
+            out[key] = _normalize_gemini_json_schema(val)
+        elif key in {"anyOf", "oneOf", "allOf"} and isinstance(val, list):
+            out[key] = [_normalize_gemini_json_schema(item) for item in val]
+        else:
+            out[key] = val
+
+    node_type = out.get("type")
+    if isinstance(node_type, str) and node_type.lower() == "object":
+        props = out.get("properties")
+        if isinstance(props, Mapping) and len(props) == 0:
+            out.pop("properties", None)
+            props = None
+        if not props and "additionalProperties" not in out:
+            out["additionalProperties"] = True
+
+    return out
+
+
+def _build_gemini_function_declarations(
+    tools: list[dict[str, Any]],
+    *,
+    types_module: Any = None,
+) -> list[Any]:
+    """Build Gemini function declarations using parameters_json_schema without empty OBJECT properties."""
+    decls: list[Any] = []
+    for t in tools:
+        raw_params = dict(t.get("parameters") or {"type": "object"})
+        norm_params = _normalize_gemini_json_schema(raw_params)
+        spec = {
+            "name": str(t["name"]),
+            "description": str(t.get("description", "")),
+            "parameters_json_schema": norm_params,
+        }
+        if types_module is not None:
+            decls.append(
+                types_module.FunctionDeclaration(
+                    name=spec["name"],
+                    description=spec["description"],
+                    parameters_json_schema=spec["parameters_json_schema"],
+                )
+            )
+        else:
+            decls.append(spec)
+    return decls
+
+
+def _build_gemini_contents(
+    messages: list[dict[str, Any]],
+    *,
+    types_module: Any = None,
+) -> list[Any]:
+    """Build Gemini Content turns (pure function), coalescing consecutive tool messages into one user turn."""
+
+    def _make_text_part(text: str) -> Any:
+        if types_module is not None:
+            return types_module.Part.from_text(text=text)
+        return {"text": text}
+
+    def _make_fc_part(name: str, args: dict[str, Any]) -> Any:
+        if types_module is not None:
+            return types_module.Part.from_function_call(name=name, args=args)
+        return {"function_call": {"name": name, "args": args}}
+
+    def _make_fr_part(name: str, response: dict[str, Any]) -> Any:
+        if types_module is not None:
+            return types_module.Part.from_function_response(name=name, response=response)
+        return {"function_response": {"name": name, "response": response}}
+
+    contents: list[Any] = []
+
+    def _append_content(role: str, parts: list[Any]) -> None:
+        if not parts:
+            return
+        if role == "user" and contents:
+            last = contents[-1]
+            last_role = getattr(last, "role", None) if types_module is not None else last["role"]
+            if last_role == "user":
+                if types_module is not None:
+                    prev_parts = list(getattr(last, "parts", None) or [])
+                    contents[-1] = types_module.Content(role="user", parts=prev_parts + parts)
+                else:
+                    last["parts"].extend(parts)
+                return
+        if types_module is not None:
+            contents.append(types_module.Content(role=role, parts=parts))
+        else:
+            contents.append({"role": role, "parts": parts})
+
+    idx = 0
+    total = len(messages)
+    while idx < total:
+        msg = messages[idx]
+        role = str(msg.get("role", "user"))
+        if role == "assistant":
+            provider_parts = msg.get("provider_parts")
+            if isinstance(provider_parts, list) and len(provider_parts) > 0:
+                parts = list(provider_parts)
+            else:
+                parts = []
+                if msg.get("content"):
+                    parts.append(_make_text_part(str(msg["content"])))
+                for tc in msg.get("tool_calls") or []:
+                    parts.append(
+                        _make_fc_part(
+                            str(tc["name"]),
+                            dict(tc.get("arguments") or {}),
+                        )
+                    )
+                if not parts:
+                    parts.append(_make_text_part(" "))
+            _append_content("model", parts)
+            idx += 1
+        elif role == "tool":
+            tool_parts: list[Any] = []
+            while idx < total and str(messages[idx].get("role", "user")) == "tool":
+                tmsg = messages[idx]
+                resp_obj = _parse_tool_response_dict(tmsg.get("content"))
+                tool_parts.append(
+                    _make_fr_part(
+                        str(tmsg.get("name") or "tool"),
+                        resp_obj,
+                    )
+                )
+                idx += 1
+            _append_content("user", tool_parts)
+        else:
+            text_val = str(msg.get("content", ""))
+            _append_content("user", [_make_text_part(text_val if text_val else " ")])
+            idx += 1
+
+    return contents
+
+
+def _build_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build Anthropic Messages list (pure function): coalesce tool results and merge adjacent user turns."""
+    ant_messages: list[dict[str, Any]] = []
+
+    def _append_user_blocks(
+        new_blocks: list[dict[str, Any]],
+        *,
+        plain_text: Optional[str] = None,
+    ) -> None:
+        if ant_messages and ant_messages[-1]["role"] == "user":
+            prev = ant_messages[-1]["content"]
+            if isinstance(prev, str):
+                merged: list[dict[str, Any]] = (
+                    [{"type": "text", "text": prev}] if prev else []
+                )
+            else:
+                merged = list(prev)
+            merged.extend(new_blocks)
+            ant_messages[-1]["content"] = merged
+            return
+        if plain_text is not None:
+            ant_messages.append({"role": "user", "content": plain_text})
+        else:
+            ant_messages.append({"role": "user", "content": new_blocks})
+
+    idx = 0
+    total = len(messages)
+    while idx < total:
+        msg = messages[idx]
+        role = str(msg.get("role", "user"))
+        if role == "assistant":
+            blocks: list[dict[str, Any]] = []
+            text_val = str(msg.get("content") or "")
+            if text_val.strip():
+                blocks.append({"type": "text", "text": text_val})
+            for tc in msg.get("tool_calls") or []:
+                blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": str(tc.get("id") or f"toolu_{uuid4().hex[:8]}"),
+                        "name": str(tc["name"]),
+                        "input": dict(tc.get("arguments") or {}),
+                    }
+                )
+            if not blocks:
+                blocks.append({"type": "text", "text": "(no content)"})
+            ant_messages.append({"role": "assistant", "content": blocks})
+            idx += 1
+        elif role == "tool":
+            tool_blocks: list[dict[str, Any]] = []
+            while idx < total and str(messages[idx].get("role", "user")) == "tool":
+                tmsg = messages[idx]
+                tool_blocks.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": str(tmsg.get("tool_call_id", "")),
+                        "content": str(tmsg.get("content", "")),
+                    }
+                )
+                idx += 1
+            _append_user_blocks(tool_blocks)
+        else:
+            text_val = str(msg.get("content", ""))
+            safe_text = text_val if text_val.strip() else "(no content)"
+            _append_user_blocks(
+                [{"type": "text", "text": safe_text}],
+                plain_text=safe_text,
+            )
+            idx += 1
+
+    return ant_messages
 
 
 class OpenAICompatibleClient(BaseLLMClient):
@@ -182,18 +465,19 @@ class OpenAICompatibleClient(BaseLLMClient):
         max_tokens: int = 4096,
         temperature: float = 0.1,
     ) -> LLMResponse:
-        oai_messages = _to_openai_messages(messages, system_prompt)
-        oai_tools = _to_openai_tools(tools)
+        payload = _build_openai_payload(
+            self.model,
+            messages,
+            tools,
+            system_prompt=system_prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
 
         try:
             import openai  # type: ignore[import-not-found]
         except ImportError:
-            return self._chat_via_urllib(
-                oai_messages,
-                oai_tools,
-                max_tokens=max_tokens,
-                temperature=temperature,
-            )
+            return self._chat_via_urllib(payload)
 
         try:
             client = openai.OpenAI(
@@ -201,23 +485,17 @@ class OpenAICompatibleClient(BaseLLMClient):
                 base_url=self.base_url,
                 timeout=self.timeout_sec,
             )
-            kwargs: dict[str, Any] = {
-                "model": self.model,
-                "messages": oai_messages,
-                "max_tokens": int(max_tokens),
-                "temperature": float(temperature),
-            }
-            if oai_tools:
-                kwargs["tools"] = oai_tools
-            resp = client.chat.completions.create(**kwargs)
+            resp = client.chat.completions.create(**payload)
             choice = resp.choices[0].message
             tcs: list[ToolCallRequest] = []
             for tc in getattr(choice, "tool_calls", None) or []:
+                parsed_args, args_err = _parse_json_arguments(tc.function.arguments)
                 tcs.append(
                     ToolCallRequest(
                         id=str(tc.id),
                         name=str(tc.function.name),
-                        arguments=_parse_json_arguments(tc.function.arguments),
+                        arguments=parsed_args,
+                        raw_arguments_error=args_err,
                     )
                 )
             usage = getattr(resp, "usage", None)
@@ -233,23 +511,7 @@ class OpenAICompatibleClient(BaseLLMClient):
                 f"Lỗi gọi OpenAI-compatible API: {redact_secrets(str(exc), extra_secrets=[self._api_key])}"
             ) from None
 
-    def _chat_via_urllib(
-        self,
-        oai_messages: list[dict[str, Any]],
-        oai_tools: list[dict[str, Any]],
-        *,
-        max_tokens: int,
-        temperature: float,
-    ) -> LLMResponse:
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "messages": oai_messages,
-            "max_tokens": int(max_tokens),
-            "temperature": float(temperature),
-        }
-        if oai_tools:
-            payload["tools"] = oai_tools
-
+    def _chat_via_urllib(self, payload: dict[str, Any]) -> LLMResponse:
         url = f"{self.base_url}/chat/completions"
         req = urllib.request.Request(
             url,
@@ -283,11 +545,13 @@ class OpenAICompatibleClient(BaseLLMClient):
         tcs: list[ToolCallRequest] = []
         for tc in msg.get("tool_calls") or []:
             fn = tc.get("function") or {}
+            parsed_args, args_err = _parse_json_arguments(fn.get("arguments"))
             tcs.append(
                 ToolCallRequest(
                     id=str(tc.get("id") or f"call_{uuid4().hex[:8]}"),
                     name=str(fn.get("name", "")),
-                    arguments=_parse_json_arguments(fn.get("arguments")),
+                    arguments=parsed_args,
+                    raw_arguments_error=args_err,
                 )
             )
         usage = raw.get("usage") or {}
@@ -326,50 +590,8 @@ class GoogleGenAIClient(BaseLLMClient):
 
         try:
             client = genai.Client(api_key=self._api_key)
-            contents: list[Any] = []
-            for msg in messages:
-                role = str(msg.get("role", "user"))
-                if role == "assistant":
-                    parts: list[Any] = []
-                    if msg.get("content"):
-                        parts.append(types.Part.from_text(text=str(msg["content"])))
-                    for tc in msg.get("tool_calls") or []:
-                        parts.append(
-                            types.Part.from_function_call(
-                                name=str(tc["name"]),
-                                args=dict(tc.get("arguments") or {}),
-                            )
-                        )
-                    contents.append(types.Content(role="model", parts=parts))
-                elif role == "tool":
-                    resp_obj = _parse_json_arguments(msg.get("content"))
-                    contents.append(
-                        types.Content(
-                            role="user",
-                            parts=[
-                                types.Part.from_function_response(
-                                    name=str(msg.get("name", "tool")),
-                                    response=resp_obj,
-                                )
-                            ],
-                        )
-                    )
-                else:
-                    contents.append(
-                        types.Content(
-                            role="user",
-                            parts=[types.Part.from_text(text=str(msg.get("content", "")))],
-                        )
-                    )
-
-            fn_decls = [
-                types.FunctionDeclaration(
-                    name=str(t["name"]),
-                    description=str(t.get("description", "")),
-                    parameters=dict(t.get("parameters") or {"type": "object", "properties": {}}),
-                )
-                for t in tools
-            ]
+            contents = _build_gemini_contents(messages, types_module=types)
+            fn_decls = _build_gemini_function_declarations(tools, types_module=types)
             cfg = types.GenerateContentConfig(
                 system_instruction=system_prompt,
                 max_output_tokens=int(max_tokens),
@@ -384,13 +606,24 @@ class GoogleGenAIClient(BaseLLMClient):
 
             tcs: list[ToolCallRequest] = []
             for idx, fc in enumerate(getattr(resp, "function_calls", None) or []):
+                parsed_args, args_err = _parse_json_arguments(getattr(fc, "args", None))
                 tcs.append(
                     ToolCallRequest(
                         id=str(getattr(fc, "id", None) or f"gemini_tc_{idx}_{uuid4().hex[:6]}"),
                         name=str(fc.name),
-                        arguments=dict(fc.args or {}),
+                        arguments=parsed_args,
+                        raw_arguments_error=args_err,
                     )
                 )
+
+            provider_parts: Optional[list[Any]] = None
+            candidates = getattr(resp, "candidates", None) or []
+            if candidates:
+                cand_content = getattr(candidates[0], "content", None)
+                cand_parts = list(getattr(cand_content, "parts", None) or [])
+                if any(getattr(p, "thought_signature", None) is not None for p in cand_parts):
+                    provider_parts = cand_parts
+
             usage = getattr(resp, "usage_metadata", None)
             text_out = ""
             try:
@@ -403,6 +636,7 @@ class GoogleGenAIClient(BaseLLMClient):
                 prompt_tokens=int(getattr(usage, "prompt_token_count", 0) or 0),
                 completion_tokens=int(getattr(usage, "candidates_token_count", 0) or 0),
                 model=self.model,
+                provider_parts=provider_parts,
             )
         except Exception as exc:
             raise RuntimeError(
@@ -435,38 +669,7 @@ class AnthropicClient(BaseLLMClient):
 
         try:
             client = anthropic.Anthropic(api_key=self._api_key)
-            ant_messages: list[dict[str, Any]] = []
-            for msg in messages:
-                role = str(msg.get("role", "user"))
-                if role == "assistant":
-                    blocks: list[dict[str, Any]] = []
-                    if msg.get("content"):
-                        blocks.append({"type": "text", "text": str(msg["content"])})
-                    for tc in msg.get("tool_calls") or []:
-                        blocks.append(
-                            {
-                                "type": "tool_use",
-                                "id": str(tc.get("id") or f"toolu_{uuid4().hex[:8]}"),
-                                "name": str(tc["name"]),
-                                "input": dict(tc.get("arguments") or {}),
-                            }
-                        )
-                    ant_messages.append({"role": "assistant", "content": blocks or ""})
-                elif role == "tool":
-                    ant_messages.append(
-                        {
-                            "role": "user",
-                            "content": [
-                                {
-                                    "type": "tool_result",
-                                    "tool_use_id": str(msg.get("tool_call_id", "")),
-                                    "content": str(msg.get("content", "")),
-                                }
-                            ],
-                        }
-                    )
-                else:
-                    ant_messages.append({"role": "user", "content": str(msg.get("content", ""))})
+            ant_messages = _build_anthropic_messages(messages)
 
             ant_tools = [
                 {
@@ -495,11 +698,13 @@ class AnthropicClient(BaseLLMClient):
                 if btype == "text":
                     text_parts.append(str(getattr(block, "text", "")))
                 elif btype == "tool_use":
+                    parsed_args, args_err = _parse_json_arguments(getattr(block, "input", None))
                     tcs.append(
                         ToolCallRequest(
                             id=str(getattr(block, "id", f"toolu_{uuid4().hex[:8]}")),
                             name=str(getattr(block, "name", "")),
-                            arguments=dict(getattr(block, "input", None) or {}),
+                            arguments=parsed_args,
+                            raw_arguments_error=args_err,
                         )
                     )
             usage = getattr(resp, "usage", None)
@@ -606,7 +811,7 @@ def create_llm_client_from_env() -> BaseLLMClient:
     if provider == "anthropic":
         return AnthropicClient(
             api_key=api_key,
-            model=model or "claude-3-5-sonnet-latest",
+            model=model or DEFAULT_ANTHROPIC_MODEL,
         )
     raise ValueError(
         f"REPORT_AGENT_PROVIDER không hợp lệ: '{provider}' (chỉ hỗ trợ 'openai', 'gemini', 'anthropic')."
