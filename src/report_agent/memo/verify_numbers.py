@@ -313,13 +313,14 @@ def _ingest_box_row(
     bid = str(row.get("box_id") or "").strip()
     if not bid or not dev:
         return
-    dname = str(row.get("display_name") or "").strip()
     _register_box_alias(alias_map, bid, bid)
-    if dname:
-        _register_box_alias(alias_map, dname, bid)
-        stripped = _TRAILING_PAREN_RE.sub("", dname).strip()
-        if stripped and stripped != dname:
-            _register_box_alias(alias_map, stripped, bid)
+    for label_key in ("display_name", "display_label"):
+        dname = str(row.get(label_key) or "").strip()
+        if dname:
+            _register_box_alias(alias_map, dname, bid)
+            stripped = _TRAILING_PAREN_RE.sub("", dname).strip()
+            if stripped and stripped != dname:
+                _register_box_alias(alias_map, stripped, bid)
 
     _add_expected_value(expected, dev, bid, "view_share_pct", row.get("view_share_pct"))
     _add_expected_value(expected, dev, bid, "click_wow_pct", row.get("click_wow_pct"))
@@ -410,9 +411,10 @@ def _build_structured_box_index(
                 for dev_key in ("mob", "pc"):
                     dev_dec = decomp.get(dev_key)
                     if isinstance(dev_dec, dict):
-                        for mover in dev_dec.get("movers") or []:
-                            if isinstance(mover, dict):
-                                _ingest_box_row(expected, alias_map, dev_key, mover)
+                        for mover_list_key in ("positive_movers", "negative_movers", "movers"):
+                            for mover in dev_dec.get(mover_list_key) or []:
+                                if isinstance(mover, dict):
+                                    _ingest_box_row(expected, alias_map, dev_key, mover)
 
     return expected, alias_map
 
@@ -615,6 +617,321 @@ def verify_table_rows(
     return mismatches
 
 
+_SCORECARD_FIELDS: tuple[str, ...] = (
+    "pv_w1_per_day",
+    "pv_w2_per_day",
+    "pv_wow_pct",
+    "users_w1_per_day",
+    "users_w2_per_day",
+    "users_wow_pct",
+    "detail_views_w1_per_day",
+    "detail_views_w2_per_day",
+    "detail_views_wow_pct",
+    "detail_clicks_w1_per_day",
+    "detail_clicks_w2_per_day",
+    "detail_clicks_delta_per_day",
+    "detail_clicks_wow_pct",
+    "detail_ctr_w1_pct",
+    "detail_ctr_w2_pct",
+    "detail_ctr_delta_pp",
+    "detail_internal_click_share_pct",
+)
+_SCORECARD_SEP_RE = re.compile(r"(?:->|[→·—]|\s[–-]\s)")
+
+
+def _add_scorecard_expected(
+    bucket: dict[tuple[str, str], list[float]],
+    device: str,
+    field: str,
+    raw_val: Any,
+) -> None:
+    if raw_val is None or isinstance(raw_val, bool):
+        return
+    if not isinstance(raw_val, (int, float)):
+        return
+    fval = float(raw_val)
+    key = (device, field)
+    lst = bucket.setdefault(key, [])
+    if not any(abs(existing - fval) <= 1e-9 for existing in lst):
+        lst.append(fval)
+
+
+def _build_structured_scorecard_index(
+    ledger: ToolLedger,
+) -> dict[tuple[str, str], list[float]]:
+    """Collect structured (device, scorecard_field) -> expected values from build_weekly_snapshot payloads."""
+    expected: dict[tuple[str, str], list[float]] = {}
+    for entry in ledger.entries:
+        if entry.status != "ok" or entry.tool != "build_weekly_snapshot":
+            continue
+        cached = ledger.get_data(entry.call_id)
+        if not isinstance(cached, dict):
+            continue
+        sc = cached.get("baseline_scorecard")
+        if not isinstance(sc, dict):
+            continue
+        rows = sc.get("rows")
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            dev = str(row.get("device") or "").strip().lower()
+            if dev not in {"mob", "pc"}:
+                dev = _detect_device_hint(str(row.get("device_label") or "")) or ""
+            if dev not in {"mob", "pc"}:
+                continue
+            for field in _SCORECARD_FIELDS:
+                _add_scorecard_expected(expected, dev, field, row.get(field))
+    return expected
+
+
+def _classify_scorecard_column(header_cell: str) -> Optional[str]:
+    """Map a Baseline Scorecard 2x7 column header to a canonical metric family."""
+    h = _norm_label(header_cell)
+    if not h:
+        return None
+    if re.search(r"\bpv\b", h) or "pageview" in h:
+        return "pv"
+    if ("user" in h or "người dùng" in h or "nguoi dung" in h) and "view" not in h and "box" not in h:
+        return "users"
+    if ("tỷ trọng" in h or "ty trong" in h or "share" in h) and (
+        "detail" in h or "nội bộ" in h or "noi bo" in h or "click" in h
+    ):
+        return "detail_internal_click_share"
+    if "view" in h and "detail" in h and "exit" not in h and "tỷ trọng" not in h and "ty trong" not in h:
+        return "detail_views"
+    if "click" in h and "detail" in h:
+        return "detail_clicks"
+    if "ctr" in h:
+        return "detail_ctr"
+    return None
+
+
+def _extract_scorecard_cell_tokens(cell: str) -> list[str]:
+    cleaned = _FOOTNOTE_MARKER_RE.sub("", cell)
+    cleaned = _MD_STRIP_RE.sub("", cleaned)
+    cleaned = _SCORECARD_SEP_RE.sub(" ", cleaned).strip()
+    if not cleaned or cleaned.lower() in {"n/m", "-", "—", "n/a"}:
+        return []
+    return [m.group(1) for m in _NUMERIC_TOKEN_RE.finditer(cleaned)]
+
+
+def _scorecard_token_checks(
+    col_family: str,
+    header_norm: str,
+    tokens: list[str],
+    device: str,
+    expected: dict[tuple[str, str], list[float]],
+) -> list[tuple[str, str, list[float]]]:
+    """Build (token, metric_field, expected_values) checks for all numeric tokens in one Scorecard cell."""
+
+    def _exp(*fields: str) -> list[float]:
+        out: list[float] = []
+        for f in fields:
+            for v in expected.get((device, f), []):
+                if not any(abs(existing - v) <= 1e-9 for existing in out):
+                    out.append(v)
+        return out
+
+    pp_tokens = [t for t in tokens if t.endswith("pp")]
+    pct_tokens = [t for t in tokens if t.endswith("%")]
+    count_tokens = [t for t in tokens if not t.endswith("pp") and not t.endswith("%")]
+    has_w1 = bool(re.search(r"\bw1\b", header_norm))
+    has_w2 = bool(re.search(r"\bw2\b", header_norm))
+
+    checks: list[tuple[str, str, list[float]]] = []
+
+    if col_family in {"pv", "users", "detail_views"}:
+        w1_f = f"{col_family}_w1_per_day"
+        w2_f = f"{col_family}_w2_per_day"
+        wow_f = f"{col_family}_wow_pct"
+        if len(count_tokens) == 2:
+            checks.append((count_tokens[0], w1_f, _exp(w1_f)))
+            checks.append((count_tokens[1], w2_f, _exp(w2_f)))
+        elif len(count_tokens) == 1:
+            if has_w2 and not has_w1:
+                checks.append((count_tokens[0], w2_f, _exp(w2_f)))
+            elif has_w1 and not has_w2:
+                checks.append((count_tokens[0], w1_f, _exp(w1_f)))
+            else:
+                checks.append((count_tokens[0], w2_f, _exp(w2_f, w1_f)))
+        else:
+            for tok in count_tokens:
+                checks.append((tok, w2_f, _exp(w1_f, w2_f)))
+        for tok in pct_tokens:
+            checks.append((tok, wow_f, _exp(wow_f)))
+        return checks
+
+    if col_family == "detail_clicks":
+        w1_f = "detail_clicks_w1_per_day"
+        w2_f = "detail_clicks_w2_per_day"
+        delta_f = "detail_clicks_delta_per_day"
+        wow_f = "detail_clicks_wow_pct"
+        if len(count_tokens) == 2:
+            if count_tokens[1].startswith(("+", "-")):
+                checks.append((count_tokens[0], w2_f, _exp(w2_f, w1_f)))
+                checks.append((count_tokens[1], delta_f, _exp(delta_f)))
+            else:
+                checks.append((count_tokens[0], w1_f, _exp(w1_f)))
+                checks.append((count_tokens[1], w2_f, _exp(w2_f)))
+        elif len(count_tokens) == 1:
+            tok = count_tokens[0]
+            if tok.startswith(("+", "-")):
+                checks.append((tok, delta_f, _exp(delta_f)))
+            elif has_w2 and not has_w1:
+                checks.append((tok, w2_f, _exp(w2_f)))
+            elif has_w1 and not has_w2:
+                checks.append((tok, w1_f, _exp(w1_f)))
+            else:
+                checks.append((tok, w2_f, _exp(w2_f, w1_f)))
+        elif len(count_tokens) >= 3:
+            checks.append((count_tokens[0], w1_f, _exp(w1_f)))
+            checks.append((count_tokens[1], w2_f, _exp(w2_f)))
+            for tok in count_tokens[2:]:
+                checks.append((tok, delta_f, _exp(delta_f, w1_f, w2_f)))
+        for tok in pct_tokens:
+            checks.append((tok, wow_f, _exp(wow_f)))
+        return checks
+
+    if col_family == "detail_ctr":
+        w1_f = "detail_ctr_w1_pct"
+        w2_f = "detail_ctr_w2_pct"
+        delta_f = "detail_ctr_delta_pp"
+        if len(pct_tokens) == 2:
+            checks.append((pct_tokens[0], w1_f, _exp(w1_f)))
+            checks.append((pct_tokens[1], w2_f, _exp(w2_f)))
+        elif len(pct_tokens) == 1:
+            if has_w2 and not has_w1:
+                checks.append((pct_tokens[0], w2_f, _exp(w2_f)))
+            elif has_w1 and not has_w2:
+                checks.append((pct_tokens[0], w1_f, _exp(w1_f)))
+            else:
+                checks.append((pct_tokens[0], w2_f, _exp(w1_f, w2_f)))
+        else:
+            for tok in pct_tokens:
+                checks.append((tok, w2_f, _exp(w1_f, w2_f)))
+        for tok in pp_tokens:
+            checks.append((tok, delta_f, _exp(delta_f)))
+        return checks
+
+    if col_family == "detail_internal_click_share":
+        share_f = "detail_internal_click_share_pct"
+        for tok in pct_tokens:
+            checks.append((tok, share_f, _exp(share_f)))
+        return checks
+
+    return checks
+
+
+def verify_scorecard_rows(
+    markdown: str,
+    ledger: ToolLedger,
+) -> list[dict[str, Any]]:
+    """Cross-check Baseline Scorecard 2x7 (Mobile Web / PC Desktop) rows against build_weekly_snapshot.
+
+    Catches Mobile <-> PC swaps on PV / Users / View Detail / Click Detail / CTR / Detail Share
+    even when a cell contains 2-3 numeric tokens and every number exists somewhere in ToolLedger.
+    """
+    expected = _build_structured_scorecard_index(ledger)
+    if not expected:
+        return []
+
+    mismatches: list[dict[str, Any]] = []
+    lines = markdown.splitlines()
+    n = len(lines)
+    i = 0
+    in_code_fence = False
+
+    while i < n:
+        stripped = lines[i].strip()
+        if stripped.startswith("```"):
+            in_code_fence = not in_code_fence
+            i += 1
+            continue
+        if in_code_fence:
+            i += 1
+            continue
+
+        if "|" in stripped and i + 1 < n and _TABLE_SEP_RE.match(lines[i + 1].strip()):
+            header_cells = _split_md_table_row(stripped)
+            i += 2
+            body_lines: list[tuple[int, list[str]]] = []
+            while i < n and lines[i].strip().startswith("|"):
+                body_lines.append((i + 1, _split_md_table_row(lines[i])))
+                i += 1
+
+            box_col_idx: Optional[int] = None
+            dev_col_idx: Optional[int] = None
+            scorecard_cols: dict[int, tuple[str, str]] = {}
+
+            for col_idx, h_cell in enumerate(header_cells):
+                nh = _norm_label(h_cell)
+                if box_col_idx is None and "box" in nh and "user" not in nh and "tỷ trọng" not in nh and "ty trong" not in nh:
+                    box_col_idx = col_idx
+                    continue
+                if dev_col_idx is None and any(
+                    k in nh for k in ("nền tảng", "nen tang", "thiết bị", "thiet bi", "device")
+                ):
+                    dev_col_idx = col_idx
+                    continue
+                col_family = _classify_scorecard_column(h_cell)
+                if col_family is not None:
+                    scorecard_cols[col_idx] = (col_family, nh)
+
+            if box_col_idx is not None or dev_col_idx is None or not scorecard_cols:
+                continue
+            # Avoid false positives on a non-scorecard single-box table that only has | Nền tảng | CTR (%) |
+            if len(scorecard_cols) == 1:
+                only_family, only_nh = next(iter(scorecard_cols.values()))
+                if only_family == "detail_ctr" and "detail" not in only_nh and "chung" not in only_nh:
+                    continue
+
+            for row_line_no, row_cells in body_lines:
+                if dev_col_idx >= len(row_cells):
+                    continue
+                raw_dev_cell = row_cells[dev_col_idx]
+                row_device = _detect_device_hint(raw_dev_cell)
+                if row_device not in {"mob", "pc"}:
+                    continue
+
+                for col_idx, (col_family, header_norm) in scorecard_cols.items():
+                    if col_idx >= len(row_cells):
+                        continue
+                    tokens = _extract_scorecard_cell_tokens(row_cells[col_idx])
+                    if not tokens:
+                        continue
+                    for tok, metric_field, exp_vals in _scorecard_token_checks(
+                        col_family, header_norm, tokens, row_device, expected
+                    ):
+                        if not exp_vals:
+                            continue
+                        if not _token_matches_expected(tok, exp_vals):
+                            mismatches.append(
+                                {
+                                    "line": row_line_no,
+                                    "table": "baseline_scorecard",
+                                    "device": row_device,
+                                    "row_label": raw_dev_cell,
+                                    "column": header_cells[col_idx],
+                                    "metric": metric_field,
+                                    "found_token": tok,
+                                    "expected_values": [round(v, 4) for v in exp_vals],
+                                    "message": (
+                                        f"Sai ngữ nghĩa bảng Scorecard tại dòng {row_line_no} "
+                                        f"({row_device} / {raw_dev_cell} / cột '{header_cells[col_idx]}' / {metric_field}): "
+                                        f"ghi '{tok}' nhưng ToolLedger ghi nhận "
+                                        f"{[round(v, 2) for v in exp_vals]}."
+                                    ),
+                                }
+                            )
+            continue
+
+        i += 1
+
+    return mismatches
+
+
 def verify_numbers(
     markdown: str,
     ledger: ToolLedger,
@@ -676,7 +993,10 @@ def verify_numbers(
                     }
                 )
 
-    semantic_mismatches = verify_table_rows(markdown, ledger, site_cfg=site_cfg)
+    semantic_mismatches = (
+        verify_table_rows(markdown, ledger, site_cfg=site_cfg)
+        + verify_scorecard_rows(markdown, ledger)
+    )
     unmatched_count = len(unmatched)
     match_rate_pct = round((matched_tokens / total_tokens) * 100.0, 2) if total_tokens > 0 else 100.0
     report: dict[str, Any] = {

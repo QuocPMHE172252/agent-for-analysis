@@ -175,3 +175,274 @@ def test_build_number_variants_positive_signed_comma_integer_and_verify():
     rep = verify_numbers("Tăng +1,606 click/ngày.", ledger)
     assert rep["ok"] is True
     assert rep["unmatched"] == []
+
+
+# ---------------------------------------------------------------------------
+# Step 4 (P1): Scorecard 2x7 semantic binding, snapshot movers, Hard Gate parity
+# ---------------------------------------------------------------------------
+
+
+def test_verify_scorecard_rows_catches_mobile_pc_swaps():
+    from report_agent.data.local_provider import load_site_config
+    from report_agent.memo import verify_scorecard_rows
+    from report_agent.toolkit import build_weekly_snapshot
+
+    root = Path(__file__).resolve().parents[1]
+    store_root = root / "data" / "store"
+    cfg_path = root / "knowledge" / "sites" / "thanhnien.yaml"
+    site_cfg = load_site_config(cfg_path)
+
+    ledger = ToolLedger(session_id="test-scorecard-swap")
+    snap = build_weekly_snapshot(
+        "thanhnien",
+        "2026-11-02",
+        "2026-11-08",
+        "2026-11-09",
+        "2026-11-15",
+        ledger=ledger,
+        store_root=store_root,
+        site_config_path=cfg_path,
+    )
+    assert snap.status == "ok", snap.error
+
+    sc_md = snap.data["baseline_scorecard"]["scorecard_markdown"]
+    assert verify_scorecard_rows(sc_md, ledger) == []
+    rep_ok = verify_numbers(sc_md, ledger, site_cfg=site_cfg)
+    assert rep_ok["ok"] is True
+    assert rep_ok["semantic_mismatches"] == []
+
+    lines = sc_md.splitlines()
+    assert len(lines) == 4  # header, sep, Mobile Web, PC Desktop
+    mob_cells = [c.strip() for c in lines[2].strip("|").split("|")]
+    pc_cells = [c.strip() for c in lines[3].strip("|").split("|")]
+
+    def _rebuild(m_cells: list[str], p_cells: list[str]) -> str:
+        return "\n".join(
+            [
+                lines[0],
+                lines[1],
+                "| " + " | ".join(m_cells) + " |",
+                "| " + " | ".join(p_cells) + " |",
+            ]
+        )
+
+    # 1. Swap PV nền W2/ngày (WoW) between Mobile and PC (2 tokens per cell)
+    m_pv, p_pv = list(mob_cells), list(pc_cells)
+    m_pv[1], p_pv[1] = p_pv[1], m_pv[1]
+    rep_pv = verify_numbers(_rebuild(m_pv, p_pv), ledger, site_cfg=site_cfg)
+    assert rep_pv["unmatched"] == []
+    assert rep_pv["ok"] is False
+    assert len(rep_pv["semantic_mismatches"]) >= 2
+    assert {m["device"] for m in rep_pv["semantic_mismatches"]} == {"mob", "pc"}
+    assert any(m["metric"] == "pv_w2_per_day" for m in rep_pv["semantic_mismatches"])
+
+    # 2. Swap Click Detail/ngày (W1 -> W2 · WoW) between Mobile and PC (3 tokens per cell)
+    m_clk, p_clk = list(mob_cells), list(pc_cells)
+    m_clk[4], p_clk[4] = p_clk[4], m_clk[4]
+    rep_clk = verify_numbers(_rebuild(m_clk, p_clk), ledger, site_cfg=site_cfg)
+    assert rep_clk["unmatched"] == []
+    assert rep_clk["ok"] is False
+    assert {m["device"] for m in rep_clk["semantic_mismatches"]} == {"mob", "pc"}
+    assert any(m["metric"] == "detail_clicks_w2_per_day" for m in rep_clk["semantic_mismatches"])
+    assert any(m["metric"] == "detail_clicks_wow_pct" for m in rep_clk["semantic_mismatches"])
+
+    # 3. Swap CTR chung Detail (W1 -> W2) between Mobile and PC (3 tokens per cell)
+    m_ctr, p_ctr = list(mob_cells), list(pc_cells)
+    m_ctr[5], p_ctr[5] = p_ctr[5], m_ctr[5]
+    rep_ctr = verify_numbers(_rebuild(m_ctr, p_ctr), ledger, site_cfg=site_cfg)
+    assert rep_ctr["unmatched"] == []
+    assert rep_ctr["ok"] is False
+    assert {m["device"] for m in rep_ctr["semantic_mismatches"]} == {"mob", "pc"}
+    assert any(m["metric"] == "detail_ctr_w2_pct" for m in rep_ctr["semantic_mismatches"])
+
+
+def test_verify_numbers_reads_snapshot_positive_and_negative_movers():
+    """Verify build_weekly_snapshot positive_movers / negative_movers are indexed by verify_numbers."""
+    ledger = ToolLedger(session_id="test-snapshot-movers")
+    snap_res = ToolResult(
+        status="ok",
+        call_id=ledger.next_call_id(),
+        tool="build_weekly_snapshot",
+        params={"site_id": "thanhnien"},
+        data={
+            "decomposition": {
+                "mob": {
+                    "positive_movers": [
+                        {
+                            "box_id": "foryou1",
+                            "display_label": "Dành cho bạn - top",
+                            "contrib_pp": 2.45,
+                            "click_wow_pct": 11.20,
+                            "robust": True,
+                        }
+                    ],
+                    "negative_movers": [
+                        {
+                            "box_id": "related_alg",
+                            "display_label": "Tin liên quan (ALG)",
+                            "contrib_pp": -3.80,
+                            "click_wow_pct": -14.50,
+                            "robust": True,
+                        }
+                    ],
+                },
+                "pc": {
+                    "positive_movers": [],
+                    "negative_movers": [],
+                },
+            }
+        },
+        row_count=2,
+    )
+    ledger.record(snap_res)
+
+    valid_table = (
+        "### Mobile Web\n\n"
+        "| Box | Click WoW | Đóng góp (pp) |\n"
+        "| :--- | ---: | ---: |\n"
+        "| Dành cho bạn - top | +11.20% | +2.45pp |\n"
+        "| Tin liên quan (ALG) | -14.50% | -3.80pp |\n"
+    )
+    rep_ok = verify_numbers(valid_table, ledger)
+    assert rep_ok["ok"] is True
+    assert rep_ok["semantic_mismatches"] == []
+
+    # Swap contrib_pp & click_wow_pct between positive_mover and negative_mover
+    swapped_table = (
+        "### Mobile Web\n\n"
+        "| Box | Click WoW | Đóng góp (pp) |\n"
+        "| :--- | ---: | ---: |\n"
+        "| Dành cho bạn - top | -14.50% | -3.80pp |\n"
+        "| Tin liên quan (ALG) | +11.20% | +2.45pp |\n"
+    )
+    rep_bad = verify_numbers(swapped_table, ledger)
+    assert rep_bad["unmatched"] == []
+    assert rep_bad["ok"] is False
+    assert len(rep_bad["semantic_mismatches"]) == 4
+    assert {m["box_id"] for m in rep_bad["semantic_mismatches"]} == {"foryou1", "related_alg"}
+    assert {m["metric"] for m in rep_bad["semantic_mismatches"]} == {"click_wow_pct", "contrib_pp"}
+
+
+def test_hard_gate_parity_between_mcp_save_memo_and_agent_runner(tmp_path: Path):
+    """Same dirty draft passes through mcp_server.save_memo() and AnalystAgentRunner.run() with identical Hard Gate blocks."""
+    from report_agent import mcp_server
+    from report_agent.agent import AnalystAgentRunner, LLMResponse, MockLLMClient, ToolCallRequest
+
+    root = Path(__file__).resolve().parents[1]
+    store_root = root / "data" / "store"
+    w1_from, w1_to = "2026-11-02", "2026-11-08"
+    w2_from, w2_to = "2026-11-09", "2026-11-15"
+
+    # 1. Run via MCP save_memo with build_weekly_snapshot in an isolated session
+    sid = "parity-mcp-session"
+    mcp_server.reset_session_ledger(sid)
+    snap_mcp = mcp_server.build_weekly_snapshot(
+        site_id="thanhnien",
+        a_from=w1_from,
+        a_to=w1_to,
+        b_from=w2_from,
+        b_to=w2_to,
+        session_id=sid,
+    )
+    assert snap_mcp["status"] == "ok"
+
+    # Build a dirty draft with 3 distinct violations:
+    # (a) fabricated number 88.88%, (b) Mobile<->PC PV swap in Scorecard 2x7, (c) raw box_id + call_id lint warnings
+    sc_lines = snap_mcp["data"]["baseline_scorecard"]["scorecard_markdown"].splitlines()
+    mob_cells = [c.strip() for c in sc_lines[2].strip("|").split("|")]
+    pc_cells = [c.strip() for c in sc_lines[3].strip("|").split("|")]
+    mob_cells[1], pc_cells[1] = pc_cells[1], mob_cells[1]
+    swapped_scorecard = "\n".join(
+        [
+            sc_lines[0],
+            sc_lines[1],
+            "| " + " | ".join(mob_cells) + " |",
+            "| " + " | ".join(pc_cells) + " |",
+        ]
+    )
+
+    dirty_draft = (
+        "# Weekly Analyst Memo — Báo Thanh Niên\n\n"
+        "## Headline\n"
+        "- Box foryou2 tăng ảo 88.88% trong kỳ (c-0001).\n\n"
+        "## Mốc neo tổng quan 60 giây\n\n"
+        f"{swapped_scorecard}\n"
+    )
+
+    mcp_out = tmp_path / "mcp_out"
+    mcp_res = mcp_server.save_memo(
+        markdown=dirty_draft,
+        site_id="thanhnien",
+        run_id="parity_mcp_run",
+        export_docx=True,
+        out_dir=str(mcp_out),
+        session_id=sid,
+    )
+    assert mcp_res["status"] == "needs_revision"
+    assert mcp_res["memo_md_path"] is None
+    assert mcp_res["memo_docx_path"] is None
+    assert Path(mcp_res["draft_md_path"]).exists()
+    assert not (mcp_out / "parity_mcp_run" / "memo.md").exists()
+    assert not (mcp_out / "parity_mcp_run" / "memo.docx").exists()
+
+    # 2. Run exact same dirty draft via AnalystAgentRunner (same snapshot, 0 revisions -> immediate escalation)
+    def _finish_immediately(messages, tools, system_prompt):
+        user_txt = str(messages[0]["content"])
+        payload = json.loads(user_txt[user_txt.find("{") :])
+        aids = [a["anomaly_id"] for a in payload.get("anomalies_queue", [])]
+        return LLMResponse(
+            content="Chốt điều tra.",
+            tool_calls=[
+                ToolCallRequest(
+                    id="tc_fin",
+                    name="finish_investigation",
+                    arguments={
+                        "summary_findings": "Test parity.",
+                        "resolved_anomalies": [
+                            {"anomaly_id": aid, "status": "dismissed", "notes": "test"}
+                            for aid in aids
+                        ],
+                    },
+                )
+            ],
+        )
+
+    mock_llm = MockLLMClient(
+        [
+            _finish_immediately,
+            LLMResponse(content=dirty_draft),
+        ]
+    )
+    runner_out = tmp_path / "runner_out"
+    runner = AnalystAgentRunner(mock_llm, store_root=store_root)
+    outcome = runner.run(
+        site_id="thanhnien",
+        a_from=w1_from,
+        a_to=w1_to,
+        b_from=w2_from,
+        b_to=w2_to,
+        run_id="parity_runner_run",
+        out_dir=runner_out,
+        max_revisions=0,
+        export_docx=True,
+    )
+    assert outcome.status == "needs_human_review"
+    assert outcome.exit_code == 2
+    assert outcome.memo_md_path is None
+    assert outcome.memo_docx_path is None
+    assert len(outcome.draft_paths) == 1
+    assert Path(outcome.draft_paths[0]).exists()
+    assert not (runner_out / "parity_runner_run" / "memo.md").exists()
+    assert not (runner_out / "parity_runner_run" / "memo.docx").exists()
+
+    # 3. Verify identical verify_numbers & style_warnings results across both entrypoints
+    runner_audit = runner_out / "parity_runner_run" / "audit"
+    runner_num_check = json.loads((runner_audit / "memo_numbers_check.json").read_text(encoding="utf-8"))
+    runner_style_check = json.loads((runner_audit / "memo_style_check.json").read_text(encoding="utf-8"))
+
+    assert mcp_res["verify_numbers"] == runner_num_check
+    assert mcp_res["style_warnings"] == runner_style_check["warnings"]
+    assert mcp_res["verify_numbers"]["ok"] is False
+    assert [u["token"] for u in mcp_res["verify_numbers"]["unmatched"]] == ["88.88%"]
+    assert len(mcp_res["verify_numbers"]["semantic_mismatches"]) >= 2
+    assert {w["rule"] for w in mcp_res["style_warnings"]} == {"raw_box_id", "raw_call_id"}

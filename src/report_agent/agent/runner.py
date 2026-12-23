@@ -5,10 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import shutil
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, Sequence, Union
 from uuid import uuid4
@@ -33,12 +31,9 @@ from report_agent.agent.state import (
 )
 from report_agent.data.local_provider import load_site_config
 from report_agent.memo import (
+    evaluate_and_publish_memo,
     get_recent_memos as toolkit_get_recent_memos,
-    lint_executive,
-    verify_numbers,
-    write_run_summary,
 )
-from report_agent.render.memo_docx import render_memo_docx
 from report_agent.schemas import SiteConfig
 from report_agent.session import DEFAULT_SESSION_TTL_SECONDS, SessionManager
 from report_agent.store.ingest import ingest_to_csv
@@ -54,7 +49,6 @@ from report_agent.toolkit import (
 ROOT_DIR = Path(__file__).resolve().parents[3]
 _SITE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _RUN_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
-_IMG_EMBED_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
 _CRITICAL_ANOMALY_CATEGORIES: frozenset[str] = frozenset(
     {"single_day_spike", "platform_divergence"}
 )
@@ -308,27 +302,6 @@ def _assistant_msg_dict(resp: LLMResponse) -> dict[str, Any]:
     if resp.provider_parts is not None:
         msg["provider_parts"] = resp.provider_parts
     return msg
-
-
-def _copy_referenced_charts(
-    markdown: str,
-    chart_map: dict[str, Path],
-    run_dir: Path,
-) -> None:
-    charts_dst_dir = run_dir / "charts"
-    for match in _IMG_EMBED_RE.finditer(markdown):
-        raw_target = match.group(1).strip()
-        if raw_target.startswith("<") and ">" in raw_target:
-            raw_target = raw_target[1 : raw_target.index(">")].strip()
-        else:
-            raw_target = re.sub(r"""\s+(?:"[^"]*"|'[^']*')\s*$""", "", raw_target).strip()
-        norm_target = raw_target.replace("\\", "/")
-        src_png = chart_map.get(norm_target) or chart_map.get(Path(norm_target).name)
-        if src_png is not None and src_png.exists() and src_png.is_file():
-            dst_png = charts_dst_dir / src_png.name
-            if src_png.resolve() != dst_png.resolve():
-                charts_dst_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_png, dst_png)
 
 
 def _save_agent_trace(state: InvestigationState, dst_path: Path) -> Path:
@@ -993,18 +966,7 @@ class AnalystAgentRunner:
             draft_paths: list[str] = []
 
             ledger_path = audit_dir / "tool_ledger.json"
-            check_path = audit_dir / "memo_numbers_check.json"
-            style_check_path = audit_dir / "memo_style_check.json"
-            pub_status_path = audit_dir / "publication_status.json"
             trace_path = audit_dir / "agent_trace.json"
-
-            retention_labels = []
-            for box in site_cfg.registry.boxes:
-                if box.exit_semantics == "retention_proxy":
-                    retention_labels.append(box.box_id)
-                    retention_labels.append(box.display_name)
-                    if box.short_name:
-                        retention_labels.append(box.short_name)
 
             for attempt_idx in range(state.max_revisions + 1):
                 if state.token_usage["total_tokens"] >= state.token_budget:
@@ -1115,85 +1077,37 @@ class AnalystAgentRunner:
 
                 candidate_md = assemble_memo_markdown(draft_text, snap_res.data)
 
-                # Hard Gate verification
+                # Hard Gate verification & publication via shared publish module
                 state.phase = "verify"
                 t_ver = time.perf_counter()
+                draft_num = attempt_idx + 1
                 with session.lock:
-                    session.ledger.save(ledger_path)
-                    style_report = lint_executive(
+                    pub_res = evaluate_and_publish_memo(
                         candidate_md,
+                        site_id=clean_site,
+                        run_id=clean_run_id,
+                        run_dir=run_dir,
+                        ledger=session.ledger,
                         site_cfg=site_cfg,
-                        output_path=style_check_path,
+                        chart_map=dict(session.chart_paths),
+                        attempt=draft_num,
+                        max_attempts=state.max_revisions,
+                        export_docx=export_docx,
+                        force_export=False,
+                        root_dir=self.root_dir,
                     )
-                    check_report = verify_numbers(
-                        candidate_md,
-                        session.ledger,
-                        site_cfg=site_cfg,
-                        output_path=check_path,
-                        strict=False,
-                    )
-                    chart_map = dict(session.chart_paths)
                 ver_ms = (time.perf_counter() - t_ver) * 1000.0
 
-                gate_passed = (
-                    bool(candidate_md.strip())
-                    and bool(check_report["ok"])
-                    and bool(style_report["ok"])
-                )
-
-                if gate_passed:
+                if pub_res["status"] == "ok":
                     state.traces.append(
                         AgentTurnTrace(
                             phase="verify",
-                            turn_index=attempt_idx + 1,
+                            turn_index=draft_num,
                             tool_name="save_memo_gate",
                             status="ok",
                             duration_ms=round(ver_ms, 2),
                         )
                     )
-                    # Pha 4: Publish & Audit Trace
-                    _copy_referenced_charts(candidate_md, chart_map, run_dir)
-                    memo_md_path = run_dir / "memo.md"
-                    memo_md_path.write_text(candidate_md, encoding="utf-8")
-
-                    memo_docx_path: Optional[str] = None
-                    if export_docx:
-                        docx_out = render_memo_docx(
-                            candidate_md,
-                            run_dir / "memo.docx",
-                            base_dir=run_dir,
-                            root_dir=self.root_dir,
-                            strip_audit_refs=True,
-                            site_display_name=site_cfg.metadata.site_display_name,
-                            retention_box_labels=retention_labels or None,
-                        )
-                        memo_docx_path = str(docx_out)
-
-                    published_at = datetime.now(timezone.utc).isoformat()
-                    pub_payload = {
-                        "site_id": clean_site,
-                        "run_id": clean_run_id,
-                        "status": "VERIFIED",
-                        "gate_passed": True,
-                        "force_export": False,
-                        "numbers_ok": True,
-                        "style_ok": True,
-                        "recorded_at": published_at,
-                    }
-                    pub_status_path.write_text(
-                        json.dumps(pub_payload, ensure_ascii=False, indent=2) + "\n",
-                        encoding="utf-8",
-                    )
-
-                    run_summary_path = audit_dir / "run_summary.json"
-                    write_run_summary(
-                        candidate_md,
-                        run_summary_path,
-                        site_id=clean_site,
-                        run_id=clean_run_id,
-                        published_at=published_at,
-                    )
-
                     state.phase = "published"
                     session.plan_state["phase"] = "published"
                     _save_agent_trace(state, trace_path)
@@ -1203,25 +1117,25 @@ class AnalystAgentRunner:
                         site_id=clean_site,
                         run_id=clean_run_id,
                         session_id=sid,
-                        memo_md_path=str(memo_md_path),
-                        memo_docx_path=memo_docx_path,
+                        memo_md_path=pub_res["memo_md_path"],
+                        memo_docx_path=pub_res["memo_docx_path"],
                         agent_trace_path=str(trace_path),
-                        run_summary_path=str(run_summary_path),
-                        tool_ledger_path=str(ledger_path),
+                        run_summary_path=pub_res["run_summary_path"],
+                        tool_ledger_path=pub_res["tool_ledger_path"],
                         draft_paths=draft_paths,
                         state=state,
                     )
 
-                # Hard Gate FAILED -> write draft_v{k}.md ONLY, never memo.md / memo.docx
-                draft_num = attempt_idx + 1
-                draft_path = audit_dir / f"draft_v{draft_num}.md"
-                draft_path.write_text(candidate_md, encoding="utf-8")
-                draft_paths.append(str(draft_path))
+                # Hard Gate FAILED -> draft_v{k}.md only, never memo.md / memo.docx
+                if pub_res.get("draft_md_path"):
+                    draft_paths.append(str(pub_res["draft_md_path"]))
+                check_report = pub_res["verify_numbers"]
+                style_warnings = pub_res["style_warnings"]
 
                 err_summary = (
                     f"unmatched={len(check_report.get('unmatched') or [])}, "
                     f"semantic={len(check_report.get('semantic_mismatches') or [])}, "
-                    f"style={len(style_report.get('warnings') or [])}"
+                    f"style={len(style_warnings)}"
                 )
                 state.traces.append(
                     AgentTurnTrace(
@@ -1234,7 +1148,7 @@ class AnalystAgentRunner:
                     )
                 )
 
-                if state.revision_count < state.max_revisions:
+                if pub_res["status"] == "needs_revision" and state.revision_count < state.max_revisions:
                     state.revision_count += 1
                     feedback = {
                         "status": "needs_revision",
@@ -1242,7 +1156,8 @@ class AnalystAgentRunner:
                         "max_revisions": state.max_revisions,
                         "unmatched_numbers": check_report.get("unmatched") or [],
                         "semantic_mismatches": check_report.get("semantic_mismatches") or [],
-                        "style_warnings": style_report.get("warnings") or [],
+                        "style_warnings": style_warnings,
+                        "revision_hint": pub_res["revision_hint"],
                         "instruction": (
                             "Bản nháp bị chặn bởi Hard Gate (chưa xuất memo.docx). "
                             "Hãy sửa triệt để toàn bộ số sai/sai ngữ nghĩa bảng và cảnh báo lint trên. "

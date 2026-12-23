@@ -5,7 +5,6 @@ import contextlib
 import json
 import logging
 import re
-import shutil
 import sys
 import threading
 from datetime import datetime, timezone
@@ -29,12 +28,10 @@ logger = logging.getLogger(__name__)
 
 from report_agent.data.local_provider import load_site_config
 from report_agent.memo import (
+    evaluate_and_publish_memo,
     get_recent_memos as toolkit_get_recent_memos,
-    lint_executive,
-    verify_numbers,
-    write_run_summary,
 )
-from report_agent.render.memo_docx import render_memo_docx
+from report_agent.memo.publish import DEFAULT_MAX_SAVE_ATTEMPTS
 from report_agent.session import (
     DEFAULT_SESSION_ID,
     DEFAULT_SESSION_TTL_SECONDS,
@@ -64,10 +61,9 @@ _STDOUT_REDIRECT_LOCK = threading.Lock()
 _SESSION_MANAGER = SessionManager(ttl_seconds=DEFAULT_SESSION_TTL_SECONDS)
 _TRANSPORT_MODE_LOCK = threading.RLock()
 _CURRENT_TRANSPORT: Literal["stdio", "streamable-http"] = "stdio"
-_IMG_EMBED_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
 _DEFAULT_STORE_ROOT = ROOT_DIR / "data" / "store"
 _DEFAULT_LEDGER_DIR = ROOT_DIR / "out" / "mcp_sessions"
-_MAX_SAVE_ATTEMPTS = 2
+_MAX_SAVE_ATTEMPTS = DEFAULT_MAX_SAVE_ATTEMPTS
 
 mcp = FastMCP("thanhnien-report-agent")
 
@@ -720,56 +716,6 @@ def plot_chart(
         return _error_payload(exc)
 
 
-def _build_revision_hint(
-    check_report: dict[str, Any],
-    style_report: dict[str, Any],
-    *,
-    attempt: Optional[int] = None,
-    max_attempts: int = _MAX_SAVE_ATTEMPTS,
-) -> str:
-    unmatched = check_report.get("unmatched") or []
-    semantic = check_report.get("semantic_mismatches") or []
-    warnings = style_report.get("warnings") or []
-
-    parts: list[str] = []
-    if unmatched:
-        sample = [f"{item['token']} (dòng {item['line']})" for item in unmatched[:8]]
-        parts.append(
-            f"Còn {len(unmatched)} số chưa khớp ToolLedger: {', '.join(sample)}. "
-            "Đối chiếu lại nguồn dữ liệu hoặc tính qua `calc(inputs=[...])`."
-        )
-    if semantic:
-        sem_sample = [str(item.get("message") or item.get("found_token")) for item in semantic[:3]]
-        parts.append(
-            f"Còn {len(semantic)} lỗi sai ngữ nghĩa bảng KPI: {' | '.join(sem_sample)}."
-        )
-    if warnings:
-        warn_sample = [
-            f"{w['rule']}='{w['match']}' (dòng {w['line']})"
-            for w in warnings[:6]
-        ]
-        parts.append(
-            f"Còn {len(warnings)} cảnh báo Executive lint: {', '.join(warn_sample)}."
-        )
-
-    if not parts:
-        return "Toàn bộ số liệu trong memo đã khớp ToolLedger và sạch cảnh báo Executive lint."
-
-    suffix = ""
-    if attempt is not None:
-        if attempt > max_attempts:
-            suffix = (
-                f" Đã vượt quá {max_attempts} vòng tự sửa (lần thử {attempt}); "
-                "cần analyst rà soát thủ công bản nháp trước khi xuất bản."
-            )
-        else:
-            suffix = (
-                f" (Vòng {attempt}/{max_attempts}: hãy sửa các lỗi trên và gọi `save_memo` lại; "
-                "chưa xuất memo.md / memo.docx chính thức.)"
-            )
-    return " ".join(parts) + suffix
-
-
 @mcp.tool()
 def save_memo(
     markdown: str,
@@ -791,165 +737,31 @@ def save_memo(
         resolved_sid = _resolve_session_id(session_id)
         out_base = _resolve_path(out_dir, "out")
         clean_run_id = _resolve_memo_run_id(clean_site, run_id)
-
         run_dir = out_base / clean_run_id
-        audit_dir = run_dir / "audit"
-        audit_dir.mkdir(parents=True, exist_ok=True)
-
-        ledger_path = audit_dir / "tool_ledger.json"
-        check_path = audit_dir / "memo_numbers_check.json"
-        style_check_path = audit_dir / "memo_style_check.json"
-        pub_status_path = audit_dir / "publication_status.json"
 
         cfg_path = ROOT_DIR / "knowledge" / "sites" / f"{clean_site}.yaml"
         site_cfg = load_site_config(cfg_path) if cfg_path.exists() else None
         session = _SESSION_MANAGER.get_or_create(resolved_sid)
 
-        # 1 & 2. Persist ledger and run lint_executive + verify_numbers BEFORE writing memo.md / memo.docx
         with session.lock:
-            session.ledger.save(ledger_path)
-            style_report = lint_executive(
+            next_attempt = session.save_attempts.get(clean_run_id, 0) + 1
+            result = evaluate_and_publish_memo(
                 markdown,
-                site_cfg=site_cfg,
-                output_path=style_check_path,
-            )
-            check_report = verify_numbers(
-                markdown,
-                session.ledger,
-                site_cfg=site_cfg,
-                output_path=check_path,
-                strict=False,
-            )
-            chart_map = dict(session.chart_paths)
-
-            needs_revision = not bool(check_report["ok"])
-            needs_style_polish = not bool(style_report["ok"])
-            gate_passed = bool(check_report["ok"]) and bool(style_report["ok"])
-
-            # 3 & 4. Hard Gate rejection when not gate_passed and not force_export
-            if not gate_passed and not force_export:
-                attempt = session.save_attempts.get(clean_run_id, 0) + 1
-                session.save_attempts[clean_run_id] = attempt
-                draft_path = audit_dir / f"draft_v{attempt}.md"
-                draft_path.write_text(markdown, encoding="utf-8")
-                status_val = "needs_human_review" if attempt > _MAX_SAVE_ATTEMPTS else "needs_revision"
-                revision_hint = _build_revision_hint(
-                    check_report,
-                    style_report,
-                    attempt=attempt,
-                    max_attempts=_MAX_SAVE_ATTEMPTS,
-                )
-                return {
-                    "status": status_val,
-                    "site_id": clean_site,
-                    "run_id": clean_run_id,
-                    "attempt": attempt,
-                    "max_attempts": _MAX_SAVE_ATTEMPTS,
-                    "draft_md_path": str(draft_path),
-                    "memo_md_path": None,
-                    "memo_docx_path": None,
-                    "tool_ledger_path": str(ledger_path),
-                    "memo_numbers_check_path": str(check_path),
-                    "memo_style_check_path": str(style_check_path),
-                    "verify_numbers": check_report,
-                    "style_warnings": style_report["warnings"],
-                    "needs_style_polish": needs_style_polish,
-                    "needs_revision": needs_revision,
-                    "revision_hint": revision_hint,
-                }
-
-        # 5. Gate passed OR force_export=True -> copy charts, write memo.md, render memo.docx
-        charts_dst_dir = run_dir / "charts"
-        for match in _IMG_EMBED_RE.finditer(markdown):
-            raw_target = match.group(1).strip()
-            if raw_target.startswith("<") and ">" in raw_target:
-                raw_target = raw_target[1 : raw_target.index(">")].strip()
-            else:
-                raw_target = re.sub(r"""\s+(?:"[^"]*"|'[^']*')\s*$""", "", raw_target).strip()
-            norm_target = raw_target.replace("\\", "/")
-            src_png = chart_map.get(norm_target) or chart_map.get(Path(norm_target).name)
-            if src_png is not None and src_png.exists() and src_png.is_file():
-                dst_png = charts_dst_dir / src_png.name
-                if src_png.resolve() != dst_png.resolve():
-                    charts_dst_dir.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src_png, dst_png)
-
-        memo_md_path = run_dir / "memo.md"
-        memo_md_path.write_text(markdown, encoding="utf-8")
-
-        site_display_name = (
-            site_cfg.metadata.site_display_name if site_cfg is not None else None
-        )
-        retention_labels: Optional[list[str]] = None
-        if site_cfg is not None:
-            retention_labels = []
-            for box in site_cfg.registry.boxes:
-                if box.exit_semantics == "retention_proxy":
-                    retention_labels.append(box.box_id)
-                    retention_labels.append(box.display_name)
-                    if box.short_name:
-                        retention_labels.append(box.short_name)
-
-        memo_docx_path: Optional[str] = None
-        if export_docx:
-            docx_out = render_memo_docx(
-                markdown,
-                run_dir / "memo.docx",
-                base_dir=run_dir,
-                root_dir=ROOT_DIR,
-                strip_audit_refs=True,
-                site_display_name=site_display_name,
-                retention_box_labels=retention_labels,
-            )
-            memo_docx_path = str(docx_out)
-
-        quality_flag = "VERIFIED" if gate_passed else "UNVERIFIED_DRAFT"
-        pub_status_payload = {
-            "site_id": clean_site,
-            "run_id": clean_run_id,
-            "status": quality_flag,
-            "gate_passed": gate_passed,
-            "force_export": bool(force_export),
-            "numbers_ok": bool(check_report["ok"]),
-            "style_ok": bool(style_report["ok"]),
-            "recorded_at": datetime.now(timezone.utc).isoformat(),
-        }
-        pub_status_path.write_text(
-            json.dumps(pub_status_payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-
-        run_summary_path: Optional[str] = None
-        if gate_passed:
-            summary_dst = audit_dir / "run_summary.json"
-            write_run_summary(
-                markdown,
-                summary_dst,
                 site_id=clean_site,
                 run_id=clean_run_id,
-                published_at=pub_status_payload["recorded_at"],
+                run_dir=run_dir,
+                ledger=session.ledger,
+                site_cfg=site_cfg,
+                chart_map=dict(session.chart_paths),
+                attempt=next_attempt,
+                max_attempts=_MAX_SAVE_ATTEMPTS,
+                export_docx=export_docx,
+                force_export=force_export,
+                root_dir=ROOT_DIR,
             )
-            run_summary_path = str(summary_dst)
-
-        revision_hint = _build_revision_hint(check_report, style_report)
-        return {
-            "status": "ok",
-            "site_id": clean_site,
-            "run_id": clean_run_id,
-            "export_quality_flag": quality_flag,
-            "publication_status_path": str(pub_status_path),
-            "run_summary_path": run_summary_path,
-            "memo_md_path": str(memo_md_path),
-            "memo_docx_path": memo_docx_path,
-            "tool_ledger_path": str(ledger_path),
-            "memo_numbers_check_path": str(check_path),
-            "memo_style_check_path": str(style_check_path),
-            "verify_numbers": check_report,
-            "style_warnings": style_report["warnings"],
-            "needs_style_polish": needs_style_polish,
-            "needs_revision": needs_revision,
-            "revision_hint": revision_hint,
-        }
+            if result["status"] in {"needs_revision", "needs_human_review"}:
+                session.save_attempts[clean_run_id] = int(result["attempt"])
+            return result
 
     try:
         return _run_with_stderr_stdout(_impl)
