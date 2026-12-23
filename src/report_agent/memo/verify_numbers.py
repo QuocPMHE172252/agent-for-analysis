@@ -51,6 +51,8 @@ _MASK_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"\b(?:tầng|mục|bước|phần|slide|tuần|thứ|hình|bảng)\s+\d+(?:[–-]\d+)?\b",
         re.IGNORECASE,
     ),
+    # Standard editorial reading-time labels from Analyst Playbook headings ("60 giây", "3 phút")
+    re.compile(r"\b(?:60\s*giây|3\s*phút)\b", re.IGNORECASE),
 )
 
 # Match numeric tokens with optional unit suffix, avoiding hyphenated words/box names.

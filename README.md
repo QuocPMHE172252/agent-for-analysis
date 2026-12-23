@@ -1,29 +1,39 @@
-# Weekly Analyst Memo & Dynamic Charts MCP Server (`report-agent`)
+# Bounded Analyst Agent & Dynamic Charts MCP Server (`report-agent`)
 
-Hệ thống phân tích dữ liệu đa đầu báo (config-driven qua `knowledge/sites/<site_id>.yaml`, mặc định cấu hình sẵn `thanhnien`) đóng gói thành **MCP Server (`thanhnien-report-agent`)**, giúp AI Agent tự điều tra dữ liệu từ kho CSV chuẩn hóa (`data/store/<site_id>/`, truy vấn DuckDB in-memory chỉ đọc), vẽ biểu đồ động Canva-ready và xuất trọn bộ **Weekly Analyst Memo** gửi lãnh đạo.
+Hệ thống phân tích dữ liệu đa đầu báo (config-driven qua `knowledge/sites/<site_id>.yaml`, mặc định cấu hình sẵn `thanhnien`) theo kiến trúc lai **Xương sống Deterministic Cấp 3 (`build_weekly_snapshot`) + Bounded Investigation Agent Cấp 4 (`AnalystAgentRunner`)**, vận hành song song trên 2 chế độ:
+1. **Chế độ Headless / Cron / Scheduled CLI (`report-agent-run`)**: chạy tự chủ 4 pha (`Prepare → Investigate → Synthesize/Verify → Publish`) không cần mở IDE hay MCP Host.
+2. **Chế độ Interactive Ad-hoc MCP Server (`report-agent-mcp`)**: gồm **12 MCP tools**, cô lập phiên đa người dùng (`session_id` + TTL 2 giờ) cho cả `stdio` lẫn `streamable-http`.
 
 **Đầu ra chuẩn cho mỗi kỳ phân tích (`out/<site>_memo_<YYYYMMDD>_<YYYYMMDD>/`):**
-1. **Markdown Memo (`memo.md`)** — cấu trúc chuẩn Executive Surface (Headline, 3 phát hiện chính kèm `[SỐ LIỆU]` / `[GIẢ THUYẾT]` / `[CẦN XÁC NHẬN]`, Opportunity Sizing, Action Plan phân vai, Đã kiểm tra nhưng không đáng lo, Câu hỏi cần xác nhận, Phụ lục bảng KPI rút gọn).
-2. **Microsoft Word (`memo.docx`)** — khổ A4, font `Segoe UI`, tự động nhúng biểu đồ và làm sạch mã tham chiếu nội bộ (`strip_audit_refs=True`).
+1. **Markdown Memo (`memo.md`)** — cấu trúc chuẩn Executive Surface (Headline, Bảng Mốc neo tổng quan 60 giây 2×7, 3 phát hiện chính kèm `[SỐ LIỆU]` / `[GIẢ THUYẾT]` / `[CẦN XÁC NHẬN]`, Opportunity Sizing, Bảng giao việc 2 làn P0 & P1/P2, Đã kiểm tra nhưng không đáng lo, Câu hỏi cần xác nhận, Phụ lục bảng KPI 11 cột + dòng Tổng).
+2. **Microsoft Word (`memo.docx`)** — khổ dọc A4 + Phụ lục khổ ngang A4, font `Segoe UI`, footer động theo `site_display_name`, tự động nhúng biểu đồ và làm sạch mã tham chiếu nội bộ (`strip_audit_refs=True`).
 3. **Biểu đồ động PNG (`charts/*.png`, 200 DPI)** — 5 khuôn khai báo (`line_trend`, `waterfall_contrib`, `grouped_bar`, `horizontal_bar`, `stacked_bar`), kiểm tra Zero LLM Math trên tiêu đề/chú thích, legend động, nhãn nền `t-7`, tự Việt hóa `box_id` thô.
 4. **Thư mục kiểm toán (`audit/`):**
-   * `tool_ledger.json` — sổ kiểm toán toàn bộ lệnh MCP và giá trị số gốc của phiên (`ToolLedger`).
-   * `memo_numbers_check.json` — kết quả `verify_numbers` đối chiếu 100% token số trong memo với `ToolLedger`.
-   * `memo_style_check.json` — kết quả `lint_executive` kiểm tra 6 quy tắc vệ sinh bề mặt gửi lãnh đạo (`raw_call_id`, `raw_box_id`, `code_syntax_jargon`, `heavy_decimals_on_counts`, `ambiguous_robust_label`, `repeated_pct_in_questions`).
+   * `tool_ledger.json` — sổ kiểm toán nén gọn toàn bộ lệnh tool và số liệu gốc của phiên (`ToolLedger`, `< 400 KB`).
+   * `memo_numbers_check.json` — kết quả `verify_numbers` (100% số khớp `ToolLedger`, chặn `calc` hằng số giả `constant_only`, whitelist ngưỡng tĩnh `site_cfg.thresholds`, và kiểm tra ngữ nghĩa bảng `verify_table_rows`).
+   * `memo_style_check.json` — kết quả `lint_executive` kiểm tra 8 quy tắc vệ sinh bề mặt gửi lãnh đạo.
+   * `publication_status.json` — trạng thái xuất bản (`VERIFIED` hoặc `UNVERIFIED_DRAFT` khi ép xuất bằng `force_export=True`).
+   * `run_summary.json` — bộ nhớ xuyên kỳ (Headline, Top Findings, P0/P1/P2 Action Plan, Câu hỏi mở) phục vụ `get_recent_memos`.
+   * `agent_trace.json` — nhật ký vòng lặp điều tra, tự sửa lỗi và sử dụng token (che sạch API key) khi chạy qua `report-agent-run`.
 
-> **Muốn dùng ngay qua AI Agent?** Xem hướng dẫn cấu hình đa nền tảng (Antigravity, Claude Desktop, Cursor, VS Code, Gemini CLI, Claude Code, n8n, Open WebUI...) và **8 kịch bản prompt mẫu** tại [`USER_GUIDE.md`](USER_GUIDE.md).
+> **Muốn dùng ngay qua AI Agent?** Xem hướng dẫn cấu hình đa nền tảng (Antigravity, Claude Desktop, Cursor, VS Code, Gemini CLI, Claude Code, n8n, Open WebUI...), chạy headless CLI và **8 kịch bản prompt mẫu** tại [`USER_GUIDE.md`](USER_GUIDE.md).
 
 ---
 
 ## 1. Yêu cầu Môi trường & Font Hiển thị
 
 * **Python:** `3.11` (`>=3.11,<3.12`), quản lý qua `uv` hoặc `.venv` tại thư mục gốc.
-* **Dependencies chính:** `pandas`, `numpy`, `openpyxl`, `pydantic`, `pyyaml`, `matplotlib`, `pillow`, `python-docx`, `mcp`, `duckdb` (không còn phụ thuộc Gemini API hay `.env`).
+* **Dependencies cốt lõi (MCP nhẹ):** `pandas`, `numpy`, `openpyxl`, `pydantic`, `pyyaml`, `matplotlib`, `pillow`, `python-docx`, `mcp`, `duckdb`.
+* **Optional dependencies (Headless Agent CLI `[agent]`):** `openai>=1.50`, `anthropic>=0.40`, `google-genai>=1.0` (tải lười khi dùng `report-agent-run`; có sẵn fallback `urllib.request` cho OpenAI-compatible).
 * **Font bắt buộc trên Windows / Office:** Hệ thống dùng font **`Segoe UI`** cho toàn bộ biểu đồ PNG (`plot_chart`) và tài liệu Word (`memo.docx`, A4). Máy đọc cần có sẵn **Segoe UI** (mặc định có trên Windows 10/11) để hiển thị sắc nét và không vỡ bố cục.
 
 Cài đặt môi trường:
 ```powershell
+# Chỉ cài lõi MCP (nhẹ, không cần LLM SDK):
 uv sync
+
+# Cài thêm nhóm optional [agent] để chạy Headless CLI (report-agent-run):
+uv sync --extra agent
 ```
 
 ---
@@ -33,7 +43,7 @@ uv sync
 ### Nạp dữ liệu kỳ mới vào `data/store/<site_id>/`
 * Kho dữ liệu `data/store/<site_id>/` gồm 2 file chuẩn hóa: `box_daily.csv` và `site_daily.csv`.
 * Bộ dữ liệu mẫu **golden** của `thanhnien` (`2026-11-02` → `2026-11-15`) đã được nạp sẵn tại `data/store/thanhnien/`.
-* Hiện chưa có MCP tool hay lệnh CLI riêng để nạp dữ liệu; khi có file export Metabase kỳ mới (`.xlsx` hoặc `.csv`, đặt tên chứa `website` và `box_rec`/`box` trong thư mục nguồn), nạp bằng 1 lệnh Python:
+* Khi có file export Metabase kỳ mới (`.xlsx` hoặc `.csv`, đặt tên chứa `website` và `box_rec`/`box` trong thư mục con của `data/`), có thể nạp trực tiếp qua MCP tool **`ingest_data(site_id=..., data_dir="data/...")`**, truyền `--ingest-dir data/...` cho `report-agent-run`, hoặc chạy Python:
   ```powershell
   .\.venv\Scripts\python.exe -c "from report_agent.store import ingest_to_csv; print(ingest_to_csv('thanhnien', data_dir='data/golden'))"
   ```
@@ -61,25 +71,46 @@ uv sync
 .\.venv\Scripts\python.exe -c "from report_agent.store import ingest_to_csv; print(ingest_to_csv('thanhnien', data_dir='data/golden'))"
 ```
 
-**3. Khởi chạy MCP Server thủ công:**
+**3. Chạy Headless Bounded Agent (CLI / Cron — không cần IDE/MCP Host):**
+```powershell
+$env:REPORT_AGENT_PROVIDER = "openai"   # hoặc "gemini" | "anthropic"
+$env:REPORT_AGENT_MODEL    = "gpt-4o-mini"
+$env:REPORT_AGENT_API_KEY  = "<your-api-key>"
+
+.\.venv\Scripts\python.exe -m report_agent.agent.runner `
+  --site thanhnien --a-from 2026-11-02 --a-to 2026-11-08 --b-from 2026-11-09 --b-to 2026-11-15
+# Hoặc dùng console script sau khi uv sync:
+.\.venv\Scripts\report-agent-run.exe --site thanhnien --a-from 2026-11-02 --a-to 2026-11-08 --b-from 2026-11-09 --b-to 2026-11-15
+```
+*(Exit code: `0` = xuất bản `VERIFIED`, `2` = dừng an toàn ở `needs_human_review` và không xuất `.docx`, `1` = lỗi cấu hình/dữ liệu.)*
+
+**4. Khởi chạy Interactive MCP Server (`stdio` & `streamable-http` đa phiên an toàn):**
 ```powershell
 # Chế độ stdio (mặc định — tương thích Antigravity, Claude Desktop, Cursor, VS Code...):
 .\.venv\Scripts\python.exe -m report_agent.mcp_server
 # Hoặc dùng console script sau khi uv sync:
 .\.venv\Scripts\report-agent-mcp.exe
 
-# Chế độ Streamable HTTP dùng chung nội bộ (endpoint /mcp, KHÔNG dùng /sse):
+# Chế độ Streamable HTTP dùng chung nội bộ (cô lập hoàn toàn theo session_id + TTL 2 giờ):
 .\.venv\Scripts\python.exe -m report_agent.mcp_server --transport streamable-http --host 127.0.0.1 --port 8000
 ```
 
-**4. Sinh khung cấu hình YAML cho đầu báo mới:**
+**5. Sinh khung cấu hình YAML cho đầu báo mới:**
 ```powershell
 .\.venv\Scripts\python.exe scripts\scaffold_site_yaml.py --site <site_id> --display-name "<Tên hiển thị>" --data-dir "<thư_mục_excel>"
 ```
 
-**5. Chạy toàn bộ bộ kiểm thử tự động (`pytest`):**
+**6. Chạy bộ kiểm thử tự động & Eval Harness (Offline & Live LLM):**
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests/ -v
+# Chạy toàn bộ unit tests + integration tests + Eval Suite:
+.\.venv\Scripts\python.exe -m pytest -q
+
+# Chạy riêng bộ Eval Suite 3 kịch bản chuẩn (CI Gates):
+.\.venv\Scripts\python.exe -m pytest tests/evals/ -v
+
+# Xuất eval_report.json (chế độ offline reference hoặc kèm --live-llm với API key thật):
+.\.venv\Scripts\python.exe -m report_agent.evals.harness --out out/eval_workspace/eval_report.json
+.\.venv\Scripts\python.exe -m report_agent.evals.harness --live-llm --out out/eval_workspace/eval_report_live.json
 ```
 
 ---
@@ -126,21 +157,24 @@ Xem mẫu chuẩn tại [`mcp_config.example.json`](mcp_config.example.json), sa
 }
 ```
 
-### 9 MCP Tools, 1 Resource & 1 Prompt
+### 12 MCP Tools, 1 Resource & 1 Prompt
 
 | Loại | Tên | Vai trò chính |
 | :--- | :--- | :--- |
-| **Tool 1** | `list_sites` | Liệt kê các site cấu hình trong `knowledge/sites/*.yaml` (trừ `_template.yaml`), trạng thái UI PC/Mobile và 5 kỳ memo gần nhất (kèm `numbers_ok`, `match_rate_pct`, `style_ok`, `style_warning_count`). |
-| **Tool 2** | `get_schema` | Trả schema `box_daily` / `site_daily`, mô tả cột, đơn vị, danh sách `box_id`, vùng phủ ngày và caveats. Hỗ trợ `reset_ledger=true` khi bắt đầu phiên/kỳ phân tích mới. |
-| **Tool 3** | `get_site_context` | Trả ngữ cảnh tĩnh của site từ `knowledge/site_context/<site_id>.md` (hoặc tổng hợp từ YAML): sơ đồ UI PC, cảnh báo UI Mobile `unknown`, vai trò box, ngưỡng tham khảo. |
-| **Tool 4** | `query_data` | Chạy SQL chỉ đọc (`SELECT` / `WITH`) qua DuckDB in-memory trên `box_daily` và `site_daily` (có `sql_guard`, mặc định giới hạn 500 dòng). |
-| **Tool 5** | `compare_periods` | So sánh 2 khoảng ngày bất kỳ (`group_by`: `box`, `device`, `site`); trả delta, `%`, `pp`, `eligible_for_wow` và cờ `robust` khi so cặp 7 ngày. |
-| **Tool 6** | `decompose_change` | Phân rã biến động tổng click Detail theo từng box (`contrib_pp`, `click_per_day_delta`, `leave_one_pair_out_wow_pct`, `direction_days_label`, `dominant_share_of_net_delta_pct`, `robust_fail_reasons`, `robust_summary_vi`). |
-| **Tool 7** | `calc` | Tính biểu thức số học phái sinh an toàn bằng AST (`+`, `-`, `*`, `/`, `round`, `abs`; cấm `eval`) và ghi vào `ToolLedger`. |
-| **Tool 8** | `plot_chart` | Vẽ biểu đồ động Canva-ready (200 DPI, `Segoe UI`, 5 khuôn: `line_trend`, `waterfall_contrib`, `grouped_bar`, `horizontal_bar`, `stacked_bar`), kiểm tra Zero LLM Math, legend động, tự gắn nhãn nền `t-7`, định dạng số nguyên cho delta click/view, tự Việt hóa `box_id` thô và ghi `plotted_data` vào `ToolLedger`. |
-| **Tool 9** | `save_memo` | Lưu `memo.md`, tự gom ảnh PNG phiên vào `charts/`, ghi `audit/tool_ledger.json`, chạy `verify_numbers` (`audit/memo_numbers_check.json`) và `lint_executive` (`audit/memo_style_check.json`), xuất `memo.docx` (`strip_audit_refs=True`), hỗ trợ vòng tự sửa tối đa 2 lần. |
+| **Tool 1** | `list_sites` | Liệt kê các site cấu hình trong `knowledge/sites/*.yaml` (trừ `_template.yaml`), trạng thái UI PC/Mobile và 5 kỳ memo gần nhất. |
+| **Tool 2** | `get_schema` | Trả schema `box_daily` / `site_daily`, đơn vị, `box_id`, vùng phủ ngày và caveats. Hỗ trợ `reset_ledger=true` & `session_id` cô lập theo phiên. |
+| **Tool 3** | `get_site_context` | Trả ngữ cảnh tĩnh của site từ `knowledge/site_context/<site_id>.md` (hoặc tổng hợp từ YAML). |
+| **Tool 4** | `build_weekly_snapshot` | **Xương sống Cấp 3 (1 `call_id`):** tính trọn bộ Scorecard 2×7, bảng Phụ lục 11 cột (Mob/PC + Tổng + footnotes), phân rã mover và `anomalies_to_investigate` (spike đơn ngày, phân kỳ PC/Mob, Opportunity Sizing, đối chứng ALG/BTV). |
+| **Tool 5** | `query_data` | Chạy SQL chỉ đọc (`SELECT` / `WITH`) qua DuckDB in-memory trên `box_daily` và `site_daily` (có `sql_guard`, tối đa 500 dòng). |
+| **Tool 6** | `compare_periods` | So sánh 2 khoảng ngày bất kỳ (`group_by`: `box`, `device`, `site`); trả delta, `%`, `pp`, `eligible_for_wow` và cờ `robust`. |
+| **Tool 7** | `decompose_change` | Phân rã biến động tổng click Detail theo từng box (`contrib_pp`, `click_per_day_delta`, `leave_one_pair_out_wow_pct`, `direction_days_label`, `robust_summary_vi`). |
+| **Tool 8** | `calc` | Tính 1 biểu thức (`expression`) hoặc batch nhiều biểu thức (`expressions={name: expr}`) an toàn bằng AST; phân loại nguồn `derived_from_ledger` vs `constant_only` chống bơm số giả. |
+| **Tool 9** | `plot_chart` | Vẽ biểu đồ động Canva-ready (200 DPI, `Segoe UI`, 5 khuôn), kiểm tra Zero LLM Math, tự Việt hóa `box_id` và ghi `plotted_data` vào `ToolLedger`. |
+| **Tool 10** | `save_memo` | **Hard Gate xuất bản:** chạy `verify_numbers` (gồm `verify_table_rows` & threshold whitelist) + `lint_executive` trước khi ghi `memo.md`/`memo.docx`. Nếu fail (`force_export=False`) chỉ lưu `audit/draft_vK.md` và trả `needs_revision`/`needs_human_review`; nếu pass xuất `.docx` + `audit/publication_status.json` + `audit/run_summary.json`. |
+| **Tool 11** | `ingest_data` | Nạp dữ liệu thô (Excel/CSV Metabase) vào `data/store/<site_id>/` (idempotent, khóa an toàn đường dẫn bên trong `data/`). |
+| **Tool 12** | `get_recent_memos` | Bộ nhớ xuyên kỳ: đọc tối đa `limit` kỳ memo gần nhất của đúng `site_id` từ `audit/run_summary.json` (fallback từ `memo.md`) để theo dõi P0/P1 tuần trước. |
 | **Resource** | `report://sites` | Trả JSON danh sách site và 5 kỳ memo gần nhất. |
-| **Prompt** | `weekly_analyst_memo` | Nạp `knowledge/analyst_playbook.md` + ngữ cảnh tĩnh của site để AI Agent điều tra 6 bước, vẽ biểu đồ và lưu `memo.md` / `memo.docx`. |
+| **Prompt** | `weekly_analyst_memo` | Nạp `knowledge/analyst_playbook.md` + bảng ánh xạ `box_id` sinh động từ YAML + site context. |
 
 ### 4 câu lệnh chat mẫu trong AI Agent
 1. **Kiểm tra phạm vi & lịch sử memo:** *"Gọi `list_sites`, `get_schema(site_id='thanhnien', reset_ledger=True)` và `get_site_context('thanhnien')` để kiểm tra vùng phủ ngày và trạng thái giao diện PC/Mobile."*
@@ -176,34 +210,39 @@ c:\agent-for-analysis-local/
 ├── scripts/
 │   └── scaffold_site_yaml.py         # CLI sinh khung knowledge/sites/<site_id>.yaml từ file raw
 ├── src/report_agent/
-│   ├── analytics/                    # engine.py (KPI, robustness, movers, waterfall)
+│   ├── agent/                        # llm_client.py, state.py, runner.py (Bounded Level-4 Runtime & CLI)
+│   ├── analytics/                    # metrics_core.py (active KPI math) + engine.py (legacy compatibility)
 │   ├── data/                         # base.py, local_provider.py (đọc Excel/CSV, phân loại box)
-│   ├── memo/                         # verify_numbers.py, lint_executive.py
-│   ├── render/                       # memo_docx.py (xuất memo.docx A4, strip_audit_refs)
+│   ├── evals/                        # causal_judge.py (5 luật nhân quả) + harness.py (3 kịch bản Eval)
+│   ├── memo/                         # verify_numbers.py (+ verify_table_rows), lint_executive.py, run_summary.py
+│   ├── render/                       # memo_docx.py (xuất memo.docx A4 dọc/ngang, footer đa site)
 │   ├── store/                        # schema.py, ingest.py, repository.py (CSV store)
-│   ├── toolkit/                      # envelope.py, sql_guard.py, query.py, compare.py, calc.py, context.py, charts.py
+│   ├── toolkit/                      # envelope.py, sql_guard.py, query.py, compare.py, calc.py, snapshot.py, context.py, charts.py
+│   ├── session.py                    # SessionManager & SessionState thread-safe theo session_id + TTL 2 giờ
 │   ├── formatting.py                 # Quy ước format & làm tròn half-even
 │   ├── period.py                     # Xử lý cửa sổ ngày & nhãn thứ tiếng Việt
 │   ├── schemas.py                    # Pydantic schema cho SiteConfig & dữ liệu
-│   └── mcp_server.py                 # MCP Server (9 tools, 1 resource, 1 prompt)
-├── tests/                            # 9 file kiểm thử tự động (119 test cases)
+│   └── mcp_server.py                 # MCP Server (12 tools, 1 resource, 1 prompt)
+├── tests/                            # Unit tests, Phase 1–3 hardening/runtime tests & tests/evals/
 └── out/<site>_memo_<YYYYMMDD>_<YYYYMMDD>/
     ├── memo.md                       # Weekly Analyst Memo dạng Markdown
     ├── memo.docx                     # Weekly Analyst Memo xuất Word (A4, Segoe UI)
-    ├── charts/                       # Các biểu đồ động PNG 200 DPI tự gom từ phiên MCP
+    ├── charts/                       # Các biểu đồ động PNG 200 DPI tự gom từ phiên
     └── audit/
-        ├── tool_ledger.json          # Sổ kiểm toán toàn bộ lệnh tool & số liệu phiên
-        ├── memo_numbers_check.json   # Kết quả verify_numbers (mục tiêu 100.00%)
-        └── memo_style_check.json     # Kết quả lint_executive (mục tiêu warnings: [])
+        ├── tool_ledger.json          # Sổ kiểm toán gọn (< 400 KB) toàn bộ lệnh tool & số liệu phiên
+        ├── memo_numbers_check.json   # Kết quả verify_numbers + semantic_mismatches (100.00%)
+        ├── memo_style_check.json     # Kết quả lint_executive (warnings: [])
+        ├── publication_status.json   # VERIFIED / UNVERIFIED_DRAFT
+        ├── run_summary.json          # Bộ nhớ xuyên kỳ (Headline, Findings, P0/P1/P2)
+        └── agent_trace.json          # Nhật ký vòng lặp & token của report-agent-run (che sạch API key)
 ```
 
 ---
 
-## 7. Checklist Mở rộng tiếp theo
+## 7. Checklist Nâng cấp Kiến trúc (Cấp 4 trên Xương Sống Cấp 3)
 
-- [x] **Kiến trúc đa đầu báo config-driven:** Hỗ trợ nhiều site qua `knowledge/sites/<site>.yaml`, mẫu `_template.yaml` và `scripts/scaffold_site_yaml.py`.
-- [x] **Analyst Agent Toolkit, CSV Store, Biểu đồ động & Weekly Memo:** `store/`, `toolkit/` (+ DuckDB `sql_guard`), `plot_chart`, `verify_numbers`, `memo_docx`, 9 MCP tools và prompt `weekly_analyst_memo`.
-- [x] **Executive Polish:** `lint_executive.py` (6 rules + `memo_style_check.json`), độ bền tự giải thích (`direction_days_label`, `robust_summary_vi`), Opportunity Sizing bằng `calc`, legend động + nhãn nền `t-7` + tự Việt hóa `box_id` + số nguyên cho delta trên `plot_chart`, và `strip_audit_refs=True` khi xuất `memo.docx`.
-- [ ] **MCP Tool / CLI ingest vào `data/store/`:** Tự động hóa bước `ingest_to_csv` trực tiếp qua MCP/CLI thay vì gọi lệnh Python thủ công.
+- [x] **Phase 1 — Hardening & Multi-Site:** Cô lập `SessionManager` (`session_id` + TTL 2h), Hard Gate `save_memo` (`draft_vK.md`, `needs_revision`/`needs_human_review`, `UNVERIFIED_DRAFT`), chống reward hacking trong `calc()`, whitelist ngưỡng tĩnh + kiểm tra ngữ nghĩa bảng `verify_table_rows()`, gỡ hoàn toàn hardcode Báo Thanh Niên.
+- [x] **Phase 2 — Xương sống Cấp 3 & Data Lifecycle:** `build_weekly_snapshot` (1 `call_id`), batch `calc()`, cắt spam `caveats` & nén `tool_ledger.json` (< 400 KB), tách `analytics/metrics_core.py`, expose `ingest_data` an toàn trong `data/`, bộ nhớ xuyên kỳ `run_summary.json` + `get_recent_memos`.
+- [x] **Phase 3 — Bounded Agent Runtime Cấp 4:** `agent/llm_client.py` (OpenAI/Gemini/Anthropic/Mock lazy-import + secret redaction), `agent/state.py`, `agent/runner.py` 4 pha + CLI `report-agent-run`.
+- [x] **Phase 4 — Eval Harness & Production Readiness:** `evals/causal_judge.py` (5 luật nhân quả/kỷ luật nghiệp vụ), `evals/harness.py` (3 kịch bản Golden + Synthetic + New Site unknown UI), CI Gate `tests/evals/test_agent_eval_suite.py` & xuất `eval_report.json`.
 - [ ] **Mở khóa Sơ đồ UI Mobile:** Bổ sung tài liệu vị trí các box rec trên Mobile Detail Page để cập nhật `ui_layout.mob.status` trong `knowledge/sites/thanhnien.yaml` từ `unknown` sang `verified`.
-- [ ] **Chu kỳ dài hạn & Bộ nhớ đa kỳ:** Hỗ trợ nền lịch sử nhiều tuần / tháng để phát hiện bất thường và lưu lịch sử hành động/đề xuất qua nhiều kỳ memo.
