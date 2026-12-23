@@ -288,7 +288,10 @@ def _classify_calc_origin(
         if entry.tool == "calc" and entry.origin == "constant_only":
             continue
         has_valid_entry = True
+        excluded_paths = set(entry.excluded_number_paths)
         for num in entry.numbers:
+            if excluded_paths and num.path in excluded_paths:
+                continue
             input_raw_values.append(num.raw)
             input_tokens.update(num.formatted_variants)
 
@@ -314,18 +317,140 @@ def _classify_calc_origin(
 
 
 def calc(
-    expression: str,
+    expression: Optional[str] = None,
     inputs: Optional[Sequence[str]] = None,
     *,
+    expressions: Optional[dict[str, str]] = None,
     ledger: Optional[ToolLedger] = None,
 ) -> ToolResult:
-    """Compute a derived numeric value safely via AST and record it in ToolLedger."""
+    """Compute one or a batch of derived numeric values safely via AST and record in ToolLedger."""
     call_id = ledger.next_call_id() if ledger is not None else "c-0001"
     input_ids = [str(item) for item in (inputs or [])]
-    params = {"expression": expression, "inputs": input_ids}
-    definitions = ["Hỗ trợ +, -, *, /, dấu ngoặc (), round(x[, n]), abs(x). Parse bằng AST, cấm eval()."]
-    caveats = get_standard_caveats()
+    has_single = expression is not None and bool(str(expression).strip())
+    has_batch = expressions is not None
+    params = {
+        "expression": expression,
+        "expressions": dict(expressions) if isinstance(expressions, dict) else expressions,
+        "inputs": input_ids,
+    }
+    definitions = [
+        "Hỗ trợ +, -, *, /, dấu ngoặc (), round(x[, n]), abs(x). Parse bằng AST, cấm eval(). "
+        "Hỗ trợ chế độ đơn lẻ (`expression`) hoặc batch (`expressions={name: expr}`)."
+    ]
+    caveats: list[str] = []
 
+    if has_single and has_batch:
+        result = ToolResult(
+            status="error",
+            call_id=call_id,
+            tool="calc",
+            params=params,
+            error="Chỉ truyền `expression` đơn lẻ HOẶC `expressions` dạng batch, không truyền cả hai.",
+            definitions=definitions,
+            caveats=caveats,
+        )
+        if ledger is not None:
+            ledger.record(result)
+        return result
+
+    if not has_single and not has_batch:
+        result = ToolResult(
+            status="error",
+            call_id=call_id,
+            tool="calc",
+            params=params,
+            error="Phải truyền `expression` hoặc `expressions` (dict không rỗng) cho calc().",
+            definitions=definitions,
+            caveats=caveats,
+        )
+        if ledger is not None:
+            ledger.record(result)
+        return result
+
+    if has_batch:
+        if not isinstance(expressions, dict) or not expressions:
+            result = ToolResult(
+                status="error",
+                call_id=call_id,
+                tool="calc",
+                params=params,
+                error="Tham số `expressions` phải là dict không rỗng dạng {tên_chỉ_số: biểu_thức}.",
+                definitions=definitions,
+                caveats=caveats,
+            )
+            if ledger is not None:
+                ledger.record(result)
+            return result
+
+        results_map: dict[str, float] = {}
+        origins_map: dict[str, Literal["derived_from_ledger", "constant_only"]] = {}
+        for raw_key, raw_expr in expressions.items():
+            key = str(raw_key).strip()
+            if not key:
+                result = ToolResult(
+                    status="error",
+                    call_id=call_id,
+                    tool="calc",
+                    params=params,
+                    error="Tên khóa trong `expressions` không được rỗng.",
+                    definitions=definitions,
+                    caveats=caveats,
+                )
+                if ledger is not None:
+                    ledger.record(result)
+                return result
+            try:
+                cleaned_expr, tree = _parse_expr_tree(raw_expr)
+                value = _eval_node(tree)
+                if math.isnan(value) or math.isinf(value):
+                    raise CalcError("Kết quả phép tính không hữu hạn (NaN/Inf).")
+                value = 0.0 if value == 0.0 else float(value)
+            except CalcError as exc:
+                result = ToolResult(
+                    status="error",
+                    call_id=call_id,
+                    tool="calc",
+                    params=params,
+                    error=f"Lỗi ở biểu thức '{key}': {exc}",
+                    definitions=definitions,
+                    caveats=caveats,
+                )
+                if ledger is not None:
+                    ledger.record(result)
+                return result
+
+            results_map[key] = value
+            origins_map[key] = _classify_calc_origin(tree, cleaned_expr, input_ids, ledger)
+
+        unique_origins = set(origins_map.values())
+        if unique_origins == {"derived_from_ledger"}:
+            overall_origin = "derived_from_ledger"
+        elif unique_origins == {"constant_only"}:
+            overall_origin = "constant_only"
+        else:
+            overall_origin = "mixed"
+
+        result = ToolResult(
+            status="ok",
+            call_id=call_id,
+            tool="calc",
+            params=params,
+            data={
+                "results": results_map,
+                "origins": origins_map,
+                "origin": overall_origin,
+                "inputs": input_ids,
+            },
+            definitions=definitions,
+            caveats=caveats,
+            row_count=len(results_map),
+            truncated=False,
+        )
+        if ledger is not None:
+            ledger.record(result)
+        return result
+
+    assert expression is not None
     try:
         cleaned_expr, tree = _parse_expr_tree(expression)
         value = _eval_node(tree)

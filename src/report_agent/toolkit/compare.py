@@ -8,7 +8,7 @@ from typing import Any, Literal, Optional, Sequence, Union
 
 import pandas as pd
 
-from report_agent.analytics.engine import (
+from report_agent.analytics.metrics_core import (
     compute_box_kpi_rows,
     compute_box_robustness,
     compute_movers_and_waterfall,
@@ -273,7 +273,7 @@ def compare_periods(
         "eligible_for_wow áp dụng ngưỡng site_config.thresholds.min_volume_for_wow.",
         "robust chỉ tính khi cả 2 kỳ dài đúng 7 ngày (bọc compute_box_robustness của engine.py).",
     ]
-    caveats = get_standard_caveats()
+    caveats: list[str] = []
 
     try:
         da_from = _parse_iso_date(a_from, "a_from")
@@ -697,7 +697,7 @@ def decompose_change(
         "Khi cả 2 kỳ dài 7 ngày (không giao nhau), bọc trực tiếp compute_box_robustness, compute_box_kpi_rows và compute_movers_and_waterfall của engine.py.",
         "leave_one_pair_out_wow_pct = Click WoW (%) sau khi loại cặp cùng-thứ có |Click_B - Click_A| lớn nhất (null nếu !eligible_for_wow).",
     ]
-    caveats = get_standard_caveats()
+    caveats: list[str] = []
 
     try:
         da_from = _parse_iso_date(a_from, "a_from")

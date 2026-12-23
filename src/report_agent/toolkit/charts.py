@@ -2474,7 +2474,7 @@ def _error_result(
             params=params,
             error=error_msg,
             definitions=[],
-            caveats=get_standard_caveats(),
+            caveats=[],
         ),
         ledger,
     )
@@ -2793,7 +2793,7 @@ def plot_chart(
                 "Mọi giá trị hiển thị trên biểu đồ đều được ghi vào plotted_data và ToolLedger.",
                 "Chuẩn hóa dấu phẩy phân cách hàng nghìn cho số lượng; 2 chữ số thập phân cho % và pp.",
             ],
-            caveats=get_standard_caveats(),
+            caveats=[],
             row_count=int(adapted["row_count"]),
             truncated=False,
         ),

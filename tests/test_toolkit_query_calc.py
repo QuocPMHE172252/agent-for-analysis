@@ -121,10 +121,7 @@ def test_query_data_adhoc_ctr_by_weekday_related_btv_pc_and_ledger(tmp_path: Pat
     assert res.call_id == "c-0001"
     assert res.row_count == 7
     assert res.truncated is False
-    assert any("user-box-days" in c for c in res.caveats)
-    assert any("Total View" in c for c in res.caveats)
-    assert any("Total Click" in c for c in res.caveats)
-    assert any("50 click/ngày" in c for c in res.caveats)
+    assert res.caveats == []
 
     # Cross-check against pandas directly on golden box_daily.csv
     box_df = load_box_daily("thanhnien", devices=["pc"], box_ids=["related_btv"], store_root=GOLDEN_STORE_ROOT)

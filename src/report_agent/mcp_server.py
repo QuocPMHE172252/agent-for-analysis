@@ -28,12 +28,19 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 from report_agent.data.local_provider import load_site_config
-from report_agent.memo import lint_executive, verify_numbers
+from report_agent.memo import (
+    get_recent_memos as toolkit_get_recent_memos,
+    lint_executive,
+    verify_numbers,
+    write_run_summary,
+)
 from report_agent.render.memo_docx import render_memo_docx
 from report_agent.session import DEFAULT_SESSION_TTL_SECONDS, SessionManager, SessionState
+from report_agent.store.ingest import ingest_to_csv
 from report_agent.store.repository import get_coverage as store_get_coverage
 from report_agent.toolkit import (
     ToolLedger,
+    build_weekly_snapshot as toolkit_build_weekly_snapshot,
     calc as toolkit_calc,
     compare_periods as toolkit_compare_periods,
     decompose_change as toolkit_decompose_change,
@@ -69,6 +76,25 @@ def _resolve_path(raw: Optional[str], default_rel: str) -> Path:
     val = raw.strip() if (raw is not None and raw.strip()) else default_rel
     p = Path(val)
     return p if p.is_absolute() else (ROOT_DIR / p)
+
+
+def _resolve_safe_data_path(raw: str) -> Path:
+    """Resolve an input file/directory strictly inside ROOT_DIR / 'data' (blocks path traversal)."""
+    clean = str(raw).strip()
+    if not clean:
+        raise ValueError("Đường dẫn dữ liệu đầu vào rỗng.")
+    candidate = Path(clean)
+    if not candidate.is_absolute():
+        candidate = ROOT_DIR / candidate
+    resolved = candidate.resolve()
+    allowed_root = (ROOT_DIR / "data").resolve()
+    if not resolved.is_relative_to(allowed_root):
+        raise ValueError(
+            f"Đường dẫn bị từ chối vì nằm ngoài thư mục data/ được phép: '{raw}'."
+        )
+    if not resolved.exists():
+        raise FileNotFoundError(f"Không tìm thấy đường dẫn dữ liệu: '{raw}'.")
+    return resolved
 
 
 def _validate_site_id(site_id: str) -> Path:
@@ -403,17 +429,103 @@ def decompose_change(
 
 @mcp.tool()
 def calc(
-    expression: str,
+    expression: Optional[str] = None,
     inputs: Optional[list[str]] = None,
+    expressions: Optional[dict[str, str]] = None,
     session_id: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Tính toán biểu thức số học phái sinh an toàn bằng AST (+, -, *, /, round, abs; cấm eval) và ghi vào ToolLedger."""
+    """Tính toán 1 biểu thức (`expression`) hoặc batch nhiều biểu thức (`expressions={name: expr}`) an toàn bằng AST và ghi vào ToolLedger."""
     return _call_toolkit_tool(
         toolkit_calc,
         expression,
         inputs=inputs,
+        expressions=expressions,
         session_id=session_id,
     )
+
+
+@mcp.tool()
+def build_weekly_snapshot(
+    site_id: str = "thanhnien",
+    a_from: str = "",
+    a_to: str = "",
+    b_from: str = "",
+    b_to: str = "",
+    session_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Tính trọn bộ phần xác định Cấp 3 trong 1 call_id: Scorecard 2x7, Phụ lục 11 cột (Mob/PC + Tổng), phân rã mover và anomalies_to_investigate."""
+    return _call_toolkit_tool(
+        toolkit_build_weekly_snapshot,
+        site_id.strip(),
+        a_from,
+        a_to,
+        b_from,
+        b_to,
+        validate_site=site_id,
+        session_id=session_id,
+        store_root=_DEFAULT_STORE_ROOT,
+    )
+
+
+@mcp.tool()
+def ingest_data(
+    site_id: str = "thanhnien",
+    data_dir: Optional[str] = None,
+    web_files: Optional[list[str]] = None,
+    box_files: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Nạp dữ liệu thô (Excel/CSV Metabase) vào kho data/store/<site_id>/*.csv (idempotent, chỉ cho phép đường dẫn trong data/)."""
+
+    def _impl() -> dict[str, Any]:
+        _validate_site_id(site_id)
+        clean_site = site_id.strip()
+        safe_dir = _resolve_safe_data_path(data_dir) if data_dir is not None else None
+        safe_web = [_resolve_safe_data_path(p) for p in web_files] if web_files is not None else None
+        safe_box = [_resolve_safe_data_path(p) for p in box_files] if box_files is not None else None
+        report = ingest_to_csv(
+            clean_site,
+            data_dir=safe_dir,
+            web_files=safe_web,
+            box_files=safe_box,
+            store_root=_DEFAULT_STORE_ROOT,
+        )
+        return {
+            "status": "ok",
+            **report.model_dump(mode="json"),
+        }
+
+    try:
+        return _run_with_stderr_stdout(_impl)
+    except (FileNotFoundError, ValueError) as exc:
+        return _error_payload(exc)
+
+
+@mcp.tool()
+def get_recent_memos(
+    site_id: str = "thanhnien",
+    limit: int = 2,
+    out_dir: str = "out",
+    session_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Đọc tóm tắt tối đa `limit` kỳ memo đã xuất bản gần nhất của `site_id` (Headline, Top Findings, P0/P1/P2) để đối chiếu tiến độ xuyên kỳ."""
+
+    def _impl() -> dict[str, Any]:
+        _validate_site_id(site_id)
+        resolved_out = _resolve_path(out_dir, "out")
+        session = _SESSION_MANAGER.get_or_create(_resolve_session_id(session_id))
+        with session.lock:
+            res = toolkit_get_recent_memos(
+                site_id.strip(),
+                limit=limit,
+                out_dir=resolved_out,
+                ledger=session.ledger,
+            )
+        return res.model_dump(mode="json")
+
+    try:
+        return _run_with_stderr_stdout(_impl)
+    except (FileNotFoundError, ValueError) as exc:
+        return _error_payload(exc)
 
 
 @mcp.tool()
@@ -699,6 +811,18 @@ def save_memo(
             encoding="utf-8",
         )
 
+        run_summary_path: Optional[str] = None
+        if gate_passed:
+            summary_dst = audit_dir / "run_summary.json"
+            write_run_summary(
+                markdown,
+                summary_dst,
+                site_id=clean_site,
+                run_id=clean_run_id,
+                published_at=pub_status_payload["recorded_at"],
+            )
+            run_summary_path = str(summary_dst)
+
         revision_hint = _build_revision_hint(check_report, style_report)
         return {
             "status": "ok",
@@ -706,6 +830,7 @@ def save_memo(
             "run_id": clean_run_id,
             "export_quality_flag": quality_flag,
             "publication_status_path": str(pub_status_path),
+            "run_summary_path": run_summary_path,
             "memo_md_path": str(memo_md_path),
             "memo_docx_path": memo_docx_path,
             "tool_ledger_path": str(ledger_path),
@@ -789,8 +914,9 @@ def weekly_analyst_memo(
     return (
         f"Bạn là Analyst Agent phụ trách viết **Weekly Analyst Memo** cho site `{clean_site}` "
         f"trong khoảng ngày `{date_from}` → `{date_to}`.\n\n"
-        "Hãy thực hiện tuần tự bằng các MCP tools có sẵn (`get_schema(site_id=..., reset_ledger=True)` khi bắt đầu kỳ mới, "
-        "`get_site_context`, `compare_periods`, `decompose_change`, `query_data`, `calc`, `plot_chart`) — "
+        "Hãy thực hiện tuần tự bằng các MCP tools có sẵn: ưu tiên `get_schema(site_id=..., reset_ledger=True)` khi bắt đầu kỳ mới, "
+        "`get_site_context`, `get_recent_memos` (đối chiếu đầu việc P0/P1 kỳ trước), và **`build_weekly_snapshot`** (tính trọn bộ Scorecard 2x7, Phụ lục 11 cột, phân rã mover và `anomalies_to_investigate` chỉ trong 1 lượt gọi); "
+        "sau đó chỉ gọi thêm `query_data`, batch `calc(expressions={...}, inputs=[...])`, và `plot_chart` để đào sâu các bất thường (hoặc dùng `compare_periods`, `decompose_change` khi cần truy vấn khung ngày tùy biến) — "
         "tuyệt đối KHÔNG tính nhẩm và KHÔNG bịa số ngoài `ToolLedger`.\n"
         "Khi soạn bản nháp gửi lãnh đạo (Executive Surface), tuyệt đối KHÔNG chèn mã `(c-000X)`, `box_id` thô "
         "hay cờ/cú pháp kỹ thuật vào memo và biểu đồ (truy vết nằm trong `audit/tool_ledger.json`); "

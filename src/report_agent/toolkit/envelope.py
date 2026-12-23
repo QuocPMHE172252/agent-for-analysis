@@ -19,7 +19,9 @@ from report_agent.formatting import round_half_even
 
 DEFAULT_METRIC_DICT_PATH = Path(__file__).resolve().parents[3] / "knowledge" / "metric_dictionary.yaml"
 
-_CACHEABLE_TOOLS: frozenset[str] = frozenset({"query_data", "compare_periods", "decompose_change"})
+_CACHEABLE_TOOLS: frozenset[str] = frozenset(
+    {"query_data", "compare_periods", "decompose_change", "build_weekly_snapshot"}
+)
 _MAX_RESULT_CACHE_ENTRIES: int = 50
 
 DEFAULT_METRIC_CAVEATS: tuple[str, ...] = (
@@ -221,12 +223,20 @@ class LedgerEntry(BaseModel):
     truncated: bool = False
     recorded_at: str
     origin: Optional[str] = None
+    excluded_number_paths: list[str] = Field(default_factory=list)
     numbers: list[LedgerNumber] = Field(default_factory=list)
 
 
-def extract_numbers(data: Any, call_id: str, prefix: str = "") -> list[LedgerNumber]:
-    """Recursively collect every finite numeric value from sanitized tool data."""
+def extract_numbers(
+    data: Any,
+    call_id: str,
+    prefix: str = "",
+    *,
+    dedupe: bool = True,
+) -> list[LedgerNumber]:
+    """Recursively collect finite numeric values from sanitized tool data."""
     found: list[LedgerNumber] = []
+    seen_values: set[float] = set()
 
     def _walk(node: Any, path: str) -> None:
         if node is None or isinstance(node, (bool, np.bool_)):
@@ -246,6 +256,10 @@ def extract_numbers(data: Any, call_id: str, prefix: str = "") -> list[LedgerNum
             if math.isnan(fval) or math.isinf(fval):
                 return
             fval = 0.0 if fval == 0.0 else fval
+            if dedupe:
+                if fval in seen_values:
+                    return
+                seen_values.add(fval)
             found.append(
                 LedgerNumber(
                     call_id=call_id,
@@ -275,12 +289,22 @@ class ToolLedger:
 
     def record(self, result: ToolResult) -> LedgerEntry:
         """Record a ToolResult and extract all numbers when status == 'ok'."""
-        numbers = extract_numbers(result.data, result.call_id) if result.status == "ok" else []
+        numbers = (
+            extract_numbers(result.data, result.call_id, dedupe=(result.tool != "calc"))
+            if result.status == "ok"
+            else []
+        )
         origin: Optional[str] = None
+        excluded_paths: list[str] = []
         if isinstance(result.data, dict):
             raw_origin = result.data.get("origin")
             if isinstance(raw_origin, str) and raw_origin.strip():
                 origin = raw_origin.strip()
+            raw_origins = result.data.get("origins")
+            if result.tool == "calc" and isinstance(raw_origins, dict):
+                for key, item_origin in raw_origins.items():
+                    if item_origin == "constant_only":
+                        excluded_paths.append(f"results.{key}")
         entry = LedgerEntry(
             call_id=result.call_id,
             tool=result.tool,
@@ -290,6 +314,7 @@ class ToolLedger:
             truncated=result.truncated,
             recorded_at=datetime.now(timezone.utc).isoformat(),
             origin=origin,
+            excluded_number_paths=excluded_paths,
             numbers=numbers,
         )
         self.entries.append(entry)
@@ -324,7 +349,11 @@ class ToolLedger:
     def all_numbers(self, *, exclude_constant_only_calc: bool = False) -> list[LedgerNumber]:
         out: list[LedgerNumber] = []
         for entry in self.valid_entries(exclude_constant_only_calc=exclude_constant_only_calc):
-            out.extend(entry.numbers)
+            if exclude_constant_only_calc and entry.excluded_number_paths:
+                excluded = set(entry.excluded_number_paths)
+                out.extend(num for num in entry.numbers if num.path not in excluded)
+            else:
+                out.extend(entry.numbers)
         return out
 
     def all_raw_values(self, *, exclude_constant_only_calc: bool = False) -> list[float]:
@@ -357,13 +386,20 @@ class ToolLedger:
             for num in self.all_numbers(exclude_constant_only_calc=exclude_constant_only_calc)
         )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, include_variants: bool = False) -> dict[str, Any]:
+        entries_payload: list[dict[str, Any]] = []
+        for entry in self.entries:
+            dumped = entry.model_dump(mode="python")
+            if not include_variants:
+                for num_dict in dumped.get("numbers", []):
+                    num_dict.pop("formatted_variants", None)
+            entries_payload.append(dumped)
         return sanitize_json_value(
             {
                 "session_id": self.session_id,
                 "entry_count": len(self.entries),
                 "number_count": sum(len(e.numbers) for e in self.entries),
-                "entries": [e.model_dump(mode="python") for e in self.entries],
+                "entries": entries_payload,
             }
         )
 
@@ -371,19 +407,22 @@ class ToolLedger:
         """Persist ledger to a strict UTF-8 JSON file (e.g., tool_ledger.json)."""
         dst = Path(path)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(self.to_dict(), ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        payload = json.dumps(self.to_dict(include_variants=False), ensure_ascii=False, indent=2, allow_nan=False) + "\n"
         dst.write_text(payload, encoding="utf-8")
         return dst
 
     @classmethod
     def load(cls, path: Union[Path, str]) -> "ToolLedger":
-        """Restore a ToolLedger previously saved to JSON."""
+        """Restore a ToolLedger previously saved to JSON (regenerating formatted_variants on load)."""
         src = Path(path)
         raw = json.loads(src.read_text(encoding="utf-8"))
         ledger = cls(session_id=str(raw.get("session_id", f"session-{uuid4().hex[:8]}")))
         max_num = 0
         for item in raw.get("entries", []):
             entry = LedgerEntry.model_validate(item)
+            for num in entry.numbers:
+                if not num.formatted_variants:
+                    num.formatted_variants = build_number_variants(num.raw)
             ledger.entries.append(entry)
             if entry.call_id.startswith("c-") and entry.call_id[2:].isdigit():
                 max_num = max(max_num, int(entry.call_id[2:]))

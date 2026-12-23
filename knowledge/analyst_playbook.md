@@ -6,20 +6,23 @@ Tài liệu hướng dẫn quy trình tư duy, tiêu chuẩn bằng chứng, c�
 
 ## 1. Quy trình điều tra bắt buộc (6 bước)
 
-1. **Bước 1 — Kiểm tra phạm vi & ngữ cảnh:**
+1. **Bước 1 — Kiểm tra phạm vi, ngữ cảnh & bộ nhớ xuyên kỳ:**
    - Gọi `get_schema(site_id, reset_ledger=True)` khi bắt đầu kỳ phân tích mới (hoặc `get_schema(site_id)` nếu đang tiếp tục cùng phiên) để dọn sổ kiểm toán cũ và xem bảng, cột, đơn vị, danh sách `box_id`, `devices`, vùng phủ ngày (`box_min_date..box_max_date`, `box_days`, `box_missing_dates`).
    - Gọi `get_site_context(site_id)` để đọc sơ đồ UI, vai trò từng box, ràng buộc doanh thu và trạng thái xác minh UI từng thiết bị.
+   - Gọi `get_recent_memos(site_id, limit=2)` để đọc nhanh `Headline`, `Top Findings` và các đầu việc P0/P1 kỳ trước nhằm theo dõi tiến độ xuyên kỳ.
    - Đọc kỹ mọi cảnh báo `is_partial_day`, `missing_dates`, `caveats`. **Nếu thiếu lịch sử nhiều tuần** (ví dụ kho chỉ phủ 14 ngày nên chưa đủ nền nhiều tuần để đánh giá xu hướng dài hạn), phải nói rõ giới hạn đó bằng tiếng Việt tự nhiên trên memo (không tự suy diễn trend dài hạn và **cấm** in token kỹ thuật như `insufficient_history` ra memo).
 
-2. **Bước 2 — Bức tranh tổng (Traffic nền vs Hiệu quả Detail & 4 nguồn nội bộ):**
-   - Gọi `compare_periods(..., group_by="site")` để kiểm tra biến động nền (`pageviews`, `users`, `duration_sec`).
-   - Gọi `compare_periods(..., group_by="device")` để kiểm tra biến động tổng nhóm box trang chi tiết (`views`, `clicks`, `ctr_pct` của W1 và W2) cho từng nền tảng.
-   - Gọi thêm 1 truy vấn `query_data` nhóm theo `chart3_group` trên `box_daily` (lọc `chart3_group != 'Other_Site'`) để lấy tỷ trọng click kỳ báo cáo của 4 nguồn nội bộ (`Home`, `Box rec ở Detail`, `Category`, `Box phụ ở Detail`) trên PC và Mobile.
-   - Ba truy vấn trên là đầu vào trực tiếp để điền **Bảng "Mốc neo tổng quan 60 giây" (Baseline Scorecard)** ngay dưới `Headline`.
+2. **Bước 2 — Dựng bức tranh nền Cấp 3 (`build_weekly_snapshot`) — 1 lượt gọi duy nhất:**
+   - Ưu tiên gọi **`build_weekly_snapshot(site_id, a_from, a_to, b_from, b_to)`** để lấy trọn bộ trong 1 `call_id`:
+     - **Bảng "Mốc neo tổng quan 60 giây" (Baseline Scorecard 2×7)** (`baseline_scorecard.scorecard_markdown`, gồm PV nền, Users nền, View/Click/CTR Detail và tỷ trọng Detail/Click nội bộ nhóm theo `chart3_group != 'Other_Site'`),
+     - **Bảng KPI Phụ lục 11 cột** (`appendix_tables.markdown_mob/pc` + `footnotes_mob/pc` + dòng `Tổng toàn Detail`),
+     - **Phân rã mover** (`decomposition`) và danh sách **`anomalies_to_investigate`** (đột biến 1 ngày kèm `cross_platform_same_day`, phân kỳ PC vs Mobile, Opportunity Sizing, và đối chứng `alg_self_critique_hint`).
+   - Khi cần so sánh khung ngày bất thường khác, có thể gọi bổ sung `compare_periods` (`group_by="site"/"device"/"box"`) hoặc `decompose_change`.
    - Tách bạch rõ: click giảm do traffic nền giảm, do lượt hiển thị box giảm, hay do CTR/CTP nội tại giảm.
 
-3. **Bước 3 — Phân rã nguyên nhân theo box:**
-   - Gọi `decompose_change(..., device="mob")` và `decompose_change(..., device="pc")` để tìm box đóng góp lớn nhất theo `contrib_pp` và chênh lệch `click_per_day_delta`.
+3. **Bước 3 — Phân rã nguyên nhân theo box & tính phái sinh hàng loạt (batch `calc`):**
+   - Dùng `decomposition` từ `build_weekly_snapshot` (hoặc `decompose_change(..., device="mob"/"pc")`) để xác định box đóng góp lớn nhất theo `contrib_pp` và chênh lệch `click_per_day_delta`.
+   - Khi cần tính nhiều chỉ số phái sinh (tỷ số `Ax`, `100% - Exit View`, chênh lệch tùy biến), ưu tiên gom vào **1 lượt batch `calc(expressions={...}, inputs=[...])`** thay vì gọi nhiều lệnh `calc` lẻ tẻ.
    - Không coi thứ hạng mặc định hay một finding cố định về cấu trúc là kết luận của kỳ báo cáo; luôn ưu tiên tác động thực tế bằng **click/ngày** và độ bền dữ liệu.
 
 4. **Bước 4 — Kiểm tra độ bền & đột biến theo ngày:**

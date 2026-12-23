@@ -97,7 +97,7 @@ def query_data(
         "CTP (%) = SUM(user_clicks) / SUM(user_views) * 100 (user-box-days).",
         "Trong DuckDB, cột date có kiểu DATE (ISODOW(date): 1=Thứ 2 .. 7=Chủ nhật).",
     ]
-    caveats = get_standard_caveats()
+    caveats: list[str] = []
 
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         return _finalize(
@@ -208,6 +208,10 @@ def query_data(
             {col: sanitize_json_value(val) for col, val in zip(col_names, row)}
             for row in sliced_rows
         ]
+        if truncated:
+            caveats.append(
+                f"Kết quả truy vấn bị cắt ở giới hạn {effective_limit} dòng; hãy thêm bộ lọc hoặc GROUP BY nếu cần tổng hợp đầy đủ."
+            )
 
         return _finalize(
             ToolResult(

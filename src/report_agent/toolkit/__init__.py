@@ -1,5 +1,6 @@
-"""Analysis toolkit (Phase 2-Lite): envelope, ledger, sql_guard, query, calc, compare, context."""
+"""Analysis toolkit: envelope, ledger, sql_guard, query, calc, compare, snapshot, context, memory."""
 
+from report_agent.memo.run_summary import get_recent_memos
 from report_agent.toolkit.calc import CalcError, calc, safe_eval_expr
 from report_agent.toolkit.charts import PlotChartRequest, load_chart_palette, plot_chart
 from report_agent.toolkit.compare import compare_periods, decompose_change
@@ -22,6 +23,7 @@ from report_agent.toolkit.query import (
     get_schema,
     query_data,
 )
+from report_agent.toolkit.snapshot import build_weekly_snapshot
 from report_agent.toolkit.sql_guard import SqlGuardError, validate_sql
 
 __all__ = [
@@ -36,10 +38,12 @@ __all__ = [
     "ToolLedger",
     "ToolResult",
     "build_number_variants",
+    "build_weekly_snapshot",
     "calc",
     "compare_periods",
     "decompose_change",
     "extract_numbers",
+    "get_recent_memos",
     "get_schema",
     "get_site_context",
     "get_standard_caveats",
