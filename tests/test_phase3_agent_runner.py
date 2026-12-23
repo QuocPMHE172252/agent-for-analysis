@@ -1364,4 +1364,188 @@ def test_phase3_synthesis_prompts_include_executive_7_sections_and_rich_payload(
     assert "robust_summary_vi" in box_kpis["mob"][0]
 
 
+# ---------------------------------------------------------------------------
+# 7. Step 2 (P0): Anti-Hallucination P0/P1 Progress Guard & Same-Period Filtering
+# ---------------------------------------------------------------------------
+
+
+def test_step2_same_period_filtering_and_p0_anti_hallucination_guard(tmp_path: Path):
+    """Verify period persistence, self-exclusion, is_same_period tagging/filtering, and P0 anti-hallucination prompts."""
+    from report_agent.memo import write_run_summary
+
+    current_period = {
+        "a_from": W1_FROM,
+        "a_to": W1_TO,
+        "b_from": W2_FROM,
+        "b_to": W2_TO,
+    }
+    prior_period = {
+        "a_from": "2026-10-26",
+        "a_to": "2026-11-01",
+        "b_from": "2026-11-02",
+        "b_to": "2026-11-08",
+    }
+    seed_md = (
+        "# Weekly Analyst Memo — Báo Thanh Niên\n\n"
+        "## Headline\n"
+        "- Mobile giảm 5.60%, PC tăng 3.77%.\n\n"
+        "## Bảng giao việc tuần\n"
+        "| Ưu tiên | Hạng mục việc cụ thể | Bộ phận đầu mối | Tên cá nhân | Hạn chốt đề xuất | Tiêu chí xong |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| P0 | Xác minh sơ đồ UI Mobile | Product / Frontend | - | Thứ Tư | Có biên bản xác minh UI Mobile |\n"
+        "| P1 | Thử nghiệm CTR box PC | RecSys / Biên tập | - | Sprint tới | Báo cáo đối chứng CTR |\n"
+    )
+
+    # Seed: (1) own run_id from an earlier attempt, (2) legacy same-period run without `period`, (3) real prior-period run
+    write_run_summary(
+        seed_md,
+        tmp_path / "step2_guard_run" / "audit" / "run_summary.json",
+        site_id="thanhnien",
+        run_id="step2_guard_run",
+        published_at="2026-11-16T05:00:00+00:00",
+        period=current_period,
+    )
+    write_run_summary(
+        seed_md,
+        tmp_path / "thanhnien_memo_20261102_20261115_final" / "audit" / "run_summary.json",
+        site_id="thanhnien",
+        run_id="thanhnien_memo_20261102_20261115_final",
+        published_at="2026-11-16T04:00:00+00:00",
+    )
+    write_run_summary(
+        seed_md,
+        tmp_path / "thanhnien_memo_20261026_20261108" / "audit" / "run_summary.json",
+        site_id="thanhnien",
+        run_id="thanhnien_memo_20261026_20261108",
+        published_at="2026-11-09T04:00:00+00:00",
+        period=prior_period,
+    )
+
+    clean_memo = _make_clean_memo_template([]).replace(
+        "Dành cho bạn - top giữ mạch đọc đạt 61.38%",
+        "Dành cho bạn - top ghi nhận chênh lệch rõ theo ngày",
+    )
+
+    # --- Case A: default Python API (exclude_same_period=False) ---
+    # Excludes own run_id, tags same-period legacy run with is_same_period=True, and enforces strict prompt rules.
+    captured_a: dict[str, object] = {}
+
+    def _p2_capture_a(messages, tools, system_prompt):
+        captured_a["p2_sys"] = system_prompt
+        captured_a["p2_payload"] = _extract_json_payload_from_user_message(str(messages[0]["content"]))
+        all_aids = _all_anomalies_from_messages(messages)
+        return LLMResponse(
+            content="Chốt điều tra.",
+            tool_calls=[
+                ToolCallRequest(
+                    id="tc_fin",
+                    name="finish_investigation",
+                    arguments={
+                        "summary_findings": "Hoàn tất điều tra.",
+                        "resolved_anomalies": [
+                            {"anomaly_id": aid, "status": "verified", "evidence_call_ids": ["c-0001"]}
+                            for aid in all_aids
+                        ],
+                    },
+                )
+            ],
+            prompt_tokens=160,
+            completion_tokens=60,
+        )
+
+    def _p3_capture_a(messages, tools, system_prompt):
+        captured_a["p3_sys"] = system_prompt
+        captured_a["p3_user"] = str(messages[0]["content"])
+        captured_a["p3_payload"] = _extract_json_payload_from_user_message(str(messages[0]["content"]))
+        return LLMResponse(content=clean_memo, prompt_tokens=220, completion_tokens=160)
+
+    runner_a = AnalystAgentRunner(MockLLMClient([_p2_capture_a, _p3_capture_a]), store_root=GOLDEN_STORE_ROOT)
+    out_a = runner_a.run(
+        site_id="thanhnien",
+        a_from=W1_FROM,
+        a_to=W1_TO,
+        b_from=W2_FROM,
+        b_to=W2_TO,
+        run_id="step2_guard_run",
+        out_dir=tmp_path,
+        export_docx=False,
+    )
+    assert out_a.status == "published", out_a
+    assert out_a.run_summary_path and Path(out_a.run_summary_path).exists()
+
+    # Newly written audit/run_summary.json must store explicit period metadata
+    written_summary = json.loads(Path(out_a.run_summary_path).read_text(encoding="utf-8"))
+    assert written_summary.get("period") == current_period
+
+    # Verify recent_memos_summary in both Phase 2 and Phase 3
+    for payload_key in ("p2_payload", "p3_payload"):
+        memos = captured_a[payload_key]["recent_memos_summary"]  # type: ignore[index]
+        by_id = {m["run_id"]: m for m in memos}
+        assert "step2_guard_run" not in by_id
+        assert by_id["thanhnien_memo_20261102_20261115_final"]["is_same_period"] is True
+        assert by_id["thanhnien_memo_20261102_20261115_final"]["same_period_previous_run"] is True
+        assert by_id["thanhnien_memo_20261026_20261108"]["is_same_period"] is False
+
+    # Verify anti-hallucination rules are present in Phase 2 & Phase 3 prompts
+    p2_sys = str(captured_a["p2_sys"])
+    p3_sys = str(captured_a["p3_sys"])
+    assert "is_same_period == true" in p2_sys
+    for required_rule in (
+        "is_same_period == false",
+        "is_same_period == true",
+        "đã hoàn tất xác minh",
+        "ui_status.mob == 'unknown'",
+        "đang mở / cần tiếp tục theo dõi",
+    ):
+        assert required_rule in p3_sys, f"Thiếu luật chống bịa P0 trong Pha 3: {required_rule}"
+
+    # --- Case B: exclude_same_period=True (CLI default) ---
+    # Filters out BOTH step2_guard_run (explicit period) AND thanhnien_memo_20261102_20261115_final (legacy run_id)
+    captured_b: dict[str, object] = {}
+
+    def _p2_capture_b(messages, tools, system_prompt):
+        captured_b["p2_payload"] = _extract_json_payload_from_user_message(str(messages[0]["content"]))
+        all_aids = _all_anomalies_from_messages(messages)
+        return LLMResponse(
+            content="Chốt điều tra.",
+            tool_calls=[
+                ToolCallRequest(
+                    id="tc_fin",
+                    name="finish_investigation",
+                    arguments={
+                        "summary_findings": "Hoàn tất điều tra.",
+                        "resolved_anomalies": [
+                            {"anomaly_id": aid, "status": "verified", "evidence_call_ids": ["c-0001"]}
+                            for aid in all_aids
+                        ],
+                    },
+                )
+            ],
+            prompt_tokens=160,
+            completion_tokens=60,
+        )
+
+    def _p3_capture_b(messages, tools, system_prompt):
+        captured_b["p3_payload"] = _extract_json_payload_from_user_message(str(messages[0]["content"]))
+        return LLMResponse(content=clean_memo, prompt_tokens=220, completion_tokens=160)
+
+    runner_b = AnalystAgentRunner(MockLLMClient([_p2_capture_b, _p3_capture_b]), store_root=GOLDEN_STORE_ROOT)
+    out_b = runner_b.run(
+        site_id="thanhnien",
+        a_from=W1_FROM,
+        a_to=W1_TO,
+        b_from=W2_FROM,
+        b_to=W2_TO,
+        run_id="step2_guard_filtered_run",
+        out_dir=tmp_path,
+        export_docx=False,
+        exclude_same_period=True,
+    )
+    assert out_b.status == "published", out_b
+    for payload_key in ("p2_payload", "p3_payload"):
+        memos = captured_b[payload_key]["recent_memos_summary"]  # type: ignore[index]
+        assert [m["run_id"] for m in memos] == ["thanhnien_memo_20261026_20261108"]
+        assert memos[0]["is_same_period"] is False
+
+
 

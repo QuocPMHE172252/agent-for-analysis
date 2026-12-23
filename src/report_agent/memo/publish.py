@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Union
 
 from report_agent.memo.lint_executive import lint_executive
-from report_agent.memo.run_summary import write_run_summary
+from report_agent.memo.run_summary import normalize_period, write_run_summary
 from report_agent.memo.verify_numbers import verify_numbers
 from report_agent.render.memo_docx import render_memo_docx
 from report_agent.schemas import SiteConfig
@@ -110,6 +110,20 @@ def _extract_retention_box_labels(site_cfg: Optional[SiteConfig]) -> Optional[li
     return labels or None
 
 
+def _infer_period_from_ledger(ledger: ToolLedger) -> Optional[dict[str, str]]:
+    """Best-effort extraction of (a_from, a_to, b_from, b_to) from the latest period-scoped ledger call."""
+    for entry in reversed(ledger.entries):
+        if entry.status != "ok":
+            continue
+        if entry.tool in {"build_weekly_snapshot", "compare_periods", "decompose_change"} and isinstance(
+            entry.params, Mapping
+        ):
+            inferred = normalize_period(entry.params)
+            if inferred and all(k in inferred for k in ("a_from", "a_to", "b_from", "b_to")):
+                return inferred
+    return None
+
+
 def evaluate_and_publish_memo(
     markdown: str,
     *,
@@ -124,6 +138,7 @@ def evaluate_and_publish_memo(
     export_docx: bool = True,
     force_export: bool = False,
     root_dir: Optional[Union[Path, str]] = None,
+    period: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Single source of truth for Hard Gate verification and memo publication.
 
@@ -243,6 +258,7 @@ def evaluate_and_publish_memo(
 
     run_summary_path: Optional[str] = None
     if gate_passed:
+        resolved_period = normalize_period(period) or _infer_period_from_ledger(ledger)
         summary_dst = audit_dir / "run_summary.json"
         write_run_summary(
             markdown,
@@ -250,6 +266,7 @@ def evaluate_and_publish_memo(
             site_id=clean_site,
             run_id=clean_run_id,
             published_at=published_at,
+            period=resolved_period,
         )
         run_summary_path = str(summary_dst)
 

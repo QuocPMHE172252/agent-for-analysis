@@ -430,7 +430,9 @@ class AnalystAgentRunner:
             "- Tuyệt đối không tính nhẩm; mọi số phái sinh phải gọi `calc(inputs=[...])`.\n"
             "- Nếu `query_data` báo lỗi SQL/truncated hoặc `plot_chart` chặn Zero LLM Math, hãy đọc lỗi và tự sửa ở lượt kế tiếp.\n"
             "- Không suy diễn vị trí giao diện trên thiết bị có `status == unknown`.\n"
-            "- Không đổ lỗi riêng cho ALG khi BTV/Stream/PV nền cùng giảm.\n\n"
+            "- Không đổ lỗi riêng cho ALG khi BTV/Stream/PV nền cùng giảm.\n"
+            "- Trong `recent_memos_summary`, KHÔNG coi bản ghi có `is_same_period == true` (hoặc `same_period_previous_run == true`) là tuần trước, "
+            "và TUYỆT ĐỐI KHÔNG tự khẳng định P0/P1 kỳ trước đã hoàn tất xác minh khi chưa có bằng chứng tường minh trong dữ liệu/`site_context`.\n\n"
             f"{playbook_text[:2500]}"
         )
         user_payload = {
@@ -536,8 +538,14 @@ class AnalystAgentRunner:
             "`eligible_for_wow`, `leave_one_pair_out`, `is_caution_volume`) lên memo.\n"
             f"- Trạng thái xác minh UI: PC=`{site_cfg.ui_layout.pc.status}`, Mobile=`{site_cfg.ui_layout.mob.status}` "
             "(TUYỆT ĐỐI không suy diễn vị trí hiển thị, phễu tầng hay banner QC trên thiết bị chưa xác minh).\n"
-            "- Nếu `recent_memos_summary` có dữ liệu kỳ trước, hãy đối chiếu ngắn gọn các đầu việc P0/P1 kỳ trước (nếu có) để theo dõi tiến độ "
-            "và tránh lặp khuyến nghị cũ không có cập nhật.\n"
+            "- Kỷ luật đối chiếu trí nhớ xuyên kỳ (`recent_memos_summary`):\n"
+            "  + Chỉ xem các bản ghi có `is_same_period == false` (khác khoảng ngày hiện tại) là memo kỳ trước/tuần trước để đối chiếu tiến độ P0/P1. "
+            "Mọi bản ghi có `is_same_period == true` (hoặc `same_period_previous_run == true`) là bản chạy trước của **CHÍNH KỲ HIỆN TẠI** — "
+            "TUYỆT ĐỐI KHÔNG gọi là 'tuần trước/kỳ trước' và KHÔNG đối chiếu như thể đã qua 1 tuần.\n"
+            "  + TUYỆT ĐỐI KHÔNG tự khẳng định một đầu việc P0/P1 kỳ trước là 'đã hoàn tất xác minh', 'đã hoàn tất' hay 'đã xong' "
+            "nếu không có xác nhận tường minh trong dữ liệu hiện tại hoặc `site_context_excerpt` "
+            "(ví dụ: khi `ui_status.mob == 'unknown'`, cấm viết đã xác minh UI Mobile). "
+            "Khi chưa có bằng chứng hoàn tất tường minh, chỉ ghi nhận trạng thái 'đang mở / cần tiếp tục theo dõi'.\n"
             "- Ánh xạ tên box bắt buộc:\n" + "\n".join(box_lines)
         )
         user_payload = {
@@ -574,8 +582,10 @@ class AnalystAgentRunner:
         user_prompt = (
             "Hãy soạn trọn bản Weekly Analyst Memo hoàn chỉnh theo đúng khung Executive 7 mục bắt buộc "
             "(dùng `{{BASELINE_SCORECARD_TABLE}}` và `{{APPENDIX_TABLES}}`, chèn đủ `markdown_embed` từ `charts_created`) "
-            "từ dữ liệu nền và kết quả điều tra dưới đây. Nếu `recent_memos_summary` có dữ liệu kỳ trước, "
-            "hãy đối chiếu các đầu việc P0/P1 kỳ trước (nếu có):\n\n"
+            "từ dữ liệu nền và kết quả điều tra dưới đây. Nếu `recent_memos_summary` có dữ liệu kỳ trước khác kỳ hiện tại "
+            "(`is_same_period` là `false`), hãy đối chiếu các đầu việc P0/P1 kỳ trước một cách trung thực "
+            "(chỉ ghi nhận 'đang mở / cần tiếp tục theo dõi' trừ khi có bằng chứng hoàn tất tường minh trong dữ liệu/`site_context`; "
+            "không coi bản ghi `is_same_period == true` là kỳ tuần trước):\n\n"
             + json.dumps(user_payload, ensure_ascii=False, indent=2)
         )
         return system_prompt, user_prompt
@@ -838,6 +848,7 @@ class AnalystAgentRunner:
         ingest_dir: Optional[Union[Path, str]] = None,
         export_docx: bool = True,
         session_id: Optional[str] = None,
+        exclude_same_period: bool = False,
     ) -> RunOutcome:
         """Execute full 4-phase bounded agent pipeline and return RunOutcome."""
         clean_site = ""
@@ -913,11 +924,20 @@ class AnalystAgentRunner:
                     self.site_config_path.parent if self.site_config_path is not None else None
                 ),
             )
+            current_period = {
+                "a_from": a_from,
+                "a_to": a_to,
+                "b_from": b_from,
+                "b_to": b_to,
+            }
             recent_res = toolkit_get_recent_memos(
                 clean_site,
                 limit=2,
                 out_dir=out_base,
                 ledger=None,
+                exclude_run_id=clean_run_id,
+                current_period=current_period,
+                exclude_same_period=exclude_same_period,
             )
             with session.lock:
                 snap_res = toolkit_build_weekly_snapshot(
@@ -1270,6 +1290,7 @@ class AnalystAgentRunner:
                         export_docx=export_docx,
                         force_export=False,
                         root_dir=self.root_dir,
+                        period=current_period,
                     )
                 ver_ms = (time.perf_counter() - t_ver) * 1000.0
 
@@ -1397,6 +1418,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--token-budget", type=int, default=120_000, help="Ngân sách token tối đa.")
     parser.add_argument("--ingest-dir", default=None, help="Thư mục dữ liệu thô trong data/ để nạp trước khi chạy.")
     parser.add_argument("--no-docx", action="store_true", help="Chỉ xuất memo.md, không render memo.docx.")
+    parser.add_argument(
+        "--include-same-period",
+        action="store_true",
+        help="Giữ lại các bản memo cùng khoảng ngày trong recent_memos (mặc định CLI lọc bỏ bản trùng kỳ).",
+    )
     return parser
 
 
@@ -1423,6 +1449,7 @@ def main(
             token_budget=args.token_budget,
             ingest_dir=args.ingest_dir,
             export_docx=not bool(args.no_docx),
+            exclude_same_period=not bool(args.include_same_period),
         )
     except Exception as exc:
         err_payload = {"status": "error", "exit_code": 1, "error": redact_secrets(str(exc))}

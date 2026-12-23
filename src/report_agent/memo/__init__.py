@@ -10,6 +10,8 @@ from report_agent.memo.publish import (
 from report_agent.memo.run_summary import (
     extract_run_summary,
     get_recent_memos,
+    is_same_period_memo,
+    normalize_period,
     write_run_summary,
 )
 from report_agent.memo.verify_numbers import (
@@ -27,7 +29,9 @@ __all__ = [
     "evaluate_and_publish_memo",
     "extract_run_summary",
     "get_recent_memos",
+    "is_same_period_memo",
     "lint_executive",
+    "normalize_period",
     "verify_numbers",
     "verify_scorecard_rows",
     "verify_table_rows",

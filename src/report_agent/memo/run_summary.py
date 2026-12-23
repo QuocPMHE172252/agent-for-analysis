@@ -6,7 +6,7 @@ import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Union
 
 if TYPE_CHECKING:
     from report_agent.toolkit.envelope import ToolLedger, ToolResult
@@ -18,6 +18,63 @@ _MD_STRIP_RE = re.compile(r"[*_`~]+")
 _HEADLINE_RE = re.compile(r"headline", re.IGNORECASE)
 _FINDING_HEADING_RE = re.compile(r"(?:phát\s+hiện|finding)\s*\d*", re.IGNORECASE)
 _QUESTION_HEADING_RE = re.compile(r"câu\s+hỏi", re.IGNORECASE)
+_DEADLINE_WORD_RE = re.compile(r"(?:^|\W)hạn(?:\W|$)|deadline", re.IGNORECASE)
+_PERIOD_KEYS: tuple[str, ...] = ("a_from", "a_to", "b_from", "b_to")
+
+
+def normalize_period(period: Optional[Mapping[str, Any]]) -> Optional[dict[str, str]]:
+    """Normalize an optional period mapping {a_from, a_to, b_from, b_to} to clean non-empty strings."""
+    if not isinstance(period, Mapping):
+        return None
+    normalized: dict[str, str] = {}
+    for key in _PERIOD_KEYS:
+        raw_val = period.get(key)
+        if raw_val is not None:
+            val = str(raw_val).strip()
+            if val:
+                normalized[key] = val
+    return normalized or None
+
+
+def is_same_period_memo(
+    memo: Mapping[str, Any],
+    period: Optional[Mapping[str, Any]],
+) -> bool:
+    """Return True if a memo summary belongs to the exact same reporting period as `period`.
+
+    Checks explicit `memo["period"]` first; falls back to legacy `YYYYMMDD_YYYYMMDD` date-range
+    tokens inside `run_id` when `period` is absent (for older `run_summary.json` files).
+    """
+    target = normalize_period(period)
+    if not target:
+        return False
+
+    memo_period = normalize_period(memo.get("period") if isinstance(memo, Mapping) else None)
+    if memo_period:
+        if all(k in target and k in memo_period for k in _PERIOD_KEYS):
+            return all(memo_period[k] == target[k] for k in _PERIOD_KEYS)
+        if "a_from" in target and "b_to" in target and "a_from" in memo_period and "b_to" in memo_period:
+            return memo_period["a_from"] == target["a_from"] and memo_period["b_to"] == target["b_to"]
+        return False
+
+    # Legacy fallback when older run_summary.json does not carry a `period` field
+    run_id = str(memo.get("run_id") or "").strip().lower()
+    if not run_id:
+        return False
+
+    a_from = target.get("a_from", "")
+    b_to = target.get("b_to", "")
+    if not a_from or not b_to:
+        return False
+
+    a_compact = a_from.replace("-", "")
+    b_compact = b_to.replace("-", "")
+    candidate_tokens = (
+        f"{a_compact}_{b_compact}",
+        f"{a_compact}-{b_compact}",
+        f"{a_from}_{b_to}",
+    )
+    return any(tok.lower() in run_id for tok in candidate_tokens if tok)
 
 
 def _strip_md(text: str) -> str:
@@ -39,6 +96,7 @@ def extract_run_summary(
     site_id: str,
     run_id: str,
     published_at: Optional[str] = None,
+    period: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Extract structured cross-week memory (headline, top findings, P0/P1/P2 actions, open questions)."""
     lines = markdown.splitlines()
@@ -87,7 +145,11 @@ def extract_run_summary(
                 None,
             )
             deadline_idx = next(
-                (idx for idx, h in enumerate(h_norms) if "hạn" in h or "deadline" in h),
+                (
+                    idx
+                    for idx, h in enumerate(h_norms)
+                    if idx != task_idx and bool(_DEADLINE_WORD_RE.search(h))
+                ),
                 None,
             )
             done_idx = next(
@@ -156,7 +218,7 @@ def extract_run_summary(
                 headline = _strip_md(st)
                 break
 
-    return {
+    summary: dict[str, Any] = {
         "site_id": site_id.strip(),
         "run_id": run_id.strip(),
         "published_at": published_at or datetime.now(timezone.utc).isoformat(),
@@ -165,6 +227,10 @@ def extract_run_summary(
         "action_items": action_items,
         "open_questions": open_questions,
     }
+    norm_period = normalize_period(period)
+    if norm_period is not None:
+        summary["period"] = norm_period
+    return summary
 
 
 def write_run_summary(
@@ -174,6 +240,7 @@ def write_run_summary(
     site_id: str,
     run_id: str,
     published_at: Optional[str] = None,
+    period: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Extract and write out/<run_id>/audit/run_summary.json."""
     summary = extract_run_summary(
@@ -181,6 +248,7 @@ def write_run_summary(
         site_id=site_id,
         run_id=run_id,
         published_at=published_at,
+        period=period,
     )
     dst = Path(output_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -197,14 +265,24 @@ def get_recent_memos(
     limit: int = 2,
     out_dir: Union[Path, str] = "out",
     ledger: Optional["ToolLedger"] = None,
+    exclude_run_id: Optional[str] = None,
+    current_period: Optional[Mapping[str, Any]] = None,
+    exclude_same_period: bool = False,
 ) -> "ToolResult":
     """Read up to `limit` most recent published memo summaries for `site_id` (cross-week memory)."""
     from report_agent.toolkit.envelope import ToolResult, sanitize_json_value
 
     call_id = ledger.next_call_id() if ledger is not None else "c-0001"
     clean_site = str(site_id).strip()
+    clean_exclude_run = str(exclude_run_id).strip() if exclude_run_id else ""
+    norm_current_period = normalize_period(current_period)
     effective_limit = max(1, min(int(limit), 10))
-    params = {"site_id": clean_site, "limit": effective_limit, "out_dir": str(out_dir)}
+    params: dict[str, Any] = {"site_id": clean_site, "limit": effective_limit, "out_dir": str(out_dir)}
+    if clean_exclude_run:
+        params["exclude_run_id"] = clean_exclude_run
+    if norm_current_period is not None:
+        params["current_period"] = norm_current_period
+        params["exclude_same_period"] = bool(exclude_same_period)
     definitions = [
         "Đọc tối đa `limit` kỳ memo đã xuất bản gần nhất của đúng `site_id` (ưu tiên `audit/run_summary.json`, fallback trích tóm tắt từ `memo.md`)."
     ]
@@ -268,6 +346,16 @@ def get_recent_memos(
                     sort_key = mtime_iso
 
             if summary_obj is not None:
+                entry_run_id = str(summary_obj.get("run_id") or entry.name).strip()
+                if clean_exclude_run and entry_run_id == clean_exclude_run:
+                    continue
+                if norm_current_period is not None:
+                    same_period = is_same_period_memo(summary_obj, norm_current_period)
+                    if exclude_same_period and same_period:
+                        continue
+                    summary_obj["is_same_period"] = same_period
+                    if same_period:
+                        summary_obj["same_period_previous_run"] = True
                 records.append((sort_key, summary_obj))
 
     records.sort(key=lambda item: (item[0], str(item[1].get("run_id") or "")), reverse=True)

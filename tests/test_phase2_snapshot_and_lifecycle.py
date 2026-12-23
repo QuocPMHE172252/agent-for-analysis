@@ -11,7 +11,14 @@ import pytest
 
 from report_agent import mcp_server
 from report_agent.data.local_provider import load_site_config
-from report_agent.memo import get_recent_memos, lint_executive, verify_numbers
+from report_agent.memo import (
+    extract_run_summary,
+    get_recent_memos,
+    is_same_period_memo,
+    lint_executive,
+    verify_numbers,
+    write_run_summary,
+)
 from report_agent.toolkit import (
     ToolLedger,
     build_weekly_snapshot,
@@ -485,3 +492,152 @@ def test_phase2_standard_session_ledger_size_and_call_budget(tmp_path: Path):
     ledger_path = ledger.save(tmp_path / "tool_ledger.json")
     size_bytes = ledger_path.stat().st_size
     assert size_bytes < 400 * 1024, f"tool_ledger.json too large: {size_bytes / 1024:.1f} KB"
+
+
+# ---------------------------------------------------------------------------
+# 6. Step 2 (P0): Period metadata in run_summary.json & same-period filtering
+# ---------------------------------------------------------------------------
+
+
+def test_run_summary_period_storage_and_same_period_filtering(tmp_path: Path):
+    sample_md = (
+        "# Weekly Analyst Memo — Báo Thanh Niên\n\n"
+        "## Headline\n"
+        "- Mobile giảm 5.60%, PC tăng 3.77%.\n\n"
+        "## Bảng giao việc tuần\n"
+        "| Ưu tiên | Hạng mục việc cụ thể | Bộ phận đầu mối | Tên cá nhân | Hạn chốt đề xuất | Tiêu chí xong |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| P0 | Xuất log ngày 12/11 | BI / Tracking | - | Thứ Ba tuần này | Đối chiếu xong log |\n"
+    )
+    current_period = {
+        "a_from": W1_FROM,
+        "a_to": W1_TO,
+        "b_from": W2_FROM,
+        "b_to": W2_TO,
+    }
+    prior_period = {
+        "a_from": "2026-10-26",
+        "a_to": "2026-11-01",
+        "b_from": "2026-11-02",
+        "b_to": "2026-11-08",
+    }
+
+    # Backward compatibility: omitting period omits the key, and deadline doesn't match 'Hạng mục'
+    no_period_summary = extract_run_summary(
+        sample_md,
+        site_id="thanhnien",
+        run_id="legacy_run",
+    )
+    assert "period" not in no_period_summary
+    assert no_period_summary["action_items"][0]["task"] == "Xuất log ngày 12/11"
+    assert no_period_summary["action_items"][0]["deadline"] == "Thứ Ba tuần này"
+
+    # Explicit period detection & legacy YYYYMMDD_YYYYMMDD fallback
+    assert is_same_period_memo({"run_id": "any_name", "period": current_period}, current_period) is True
+    assert is_same_period_memo(
+        {"run_id": "thanhnien_memo_20261102_20261115_diff", "period": prior_period},
+        current_period,
+    ) is False
+    assert is_same_period_memo(
+        {"run_id": "thanhnien_memo_20261102_20261115_final"},
+        current_period,
+    ) is True
+    assert is_same_period_memo(
+        {"run_id": "thanhnien_memo_20261026_20261108"},
+        current_period,
+    ) is False
+
+    # Seed 4 runs: current run_id, explicit same-period run, legacy same-period run, and real prior-period run
+    out_dir = tmp_path / "out"
+    write_run_summary(
+        sample_md,
+        out_dir / "thanhnien_w2_api" / "audit" / "run_summary.json",
+        site_id="thanhnien",
+        run_id="thanhnien_w2_api",
+        published_at="2026-11-16T04:00:00+00:00",
+        period=current_period,
+    )
+    write_run_summary(
+        sample_md,
+        out_dir / "thanhnien_w2_api_prev" / "audit" / "run_summary.json",
+        site_id="thanhnien",
+        run_id="thanhnien_w2_api_prev",
+        published_at="2026-11-16T03:00:00+00:00",
+        period=current_period,
+    )
+    write_run_summary(
+        sample_md,
+        out_dir / "thanhnien_memo_20261102_20261115_final" / "audit" / "run_summary.json",
+        site_id="thanhnien",
+        run_id="thanhnien_memo_20261102_20261115_final",
+        published_at="2026-11-16T02:00:00+00:00",
+    )
+    write_run_summary(
+        sample_md,
+        out_dir / "thanhnien_memo_20261026_20261108" / "audit" / "run_summary.json",
+        site_id="thanhnien",
+        run_id="thanhnien_memo_20261026_20261108",
+        published_at="2026-11-09T02:00:00+00:00",
+        period=prior_period,
+    )
+
+    # 1) exclude_same_period=False annotates is_same_period & excludes current run_id
+    res_tag = get_recent_memos(
+        "thanhnien",
+        limit=5,
+        out_dir=out_dir,
+        exclude_run_id="thanhnien_w2_api",
+        current_period=current_period,
+        exclude_same_period=False,
+    )
+    tagged = {m["run_id"]: m for m in res_tag.data["memos"]}
+    assert "thanhnien_w2_api" not in tagged
+    assert tagged["thanhnien_w2_api_prev"]["is_same_period"] is True
+    assert tagged["thanhnien_w2_api_prev"]["same_period_previous_run"] is True
+    assert tagged["thanhnien_memo_20261102_20261115_final"]["is_same_period"] is True
+    assert tagged["thanhnien_memo_20261102_20261115_final"]["same_period_previous_run"] is True
+    assert tagged["thanhnien_memo_20261026_20261108"]["is_same_period"] is False
+    assert "same_period_previous_run" not in tagged["thanhnien_memo_20261026_20261108"]
+
+    # 2) exclude_same_period=True filters out both explicit & legacy same-period runs before limit=2
+    res_filtered = get_recent_memos(
+        "thanhnien",
+        limit=2,
+        out_dir=out_dir,
+        exclude_run_id="thanhnien_w2_api",
+        current_period=current_period,
+        exclude_same_period=True,
+    )
+    filtered_ids = [m["run_id"] for m in res_filtered.data["memos"]]
+    assert filtered_ids == ["thanhnien_memo_20261026_20261108"]
+    assert res_filtered.data["memos"][0]["is_same_period"] is False
+
+    # 3) save_memo infers period automatically from ToolLedger and persists it in run_summary.json
+    sid = "phase2-period-infer"
+    mcp_server.get_schema(site_id="thanhnien", reset_ledger=True, session_id=sid)
+    snap = mcp_server.build_weekly_snapshot(
+        site_id="thanhnien",
+        a_from=W1_FROM,
+        a_to=W1_TO,
+        b_from=W2_FROM,
+        b_to=W2_TO,
+        session_id=sid,
+    )
+    assert snap["status"] == "ok"
+    saved = mcp_server.save_memo(
+        markdown=(
+            "# Weekly Analyst Memo — Báo Thanh Niên\n\n"
+            "## Headline\n"
+            "- `[SỐ LIỆU]` Mobile giảm 5.60% và PC tăng 3.77%.\n\n"
+            "## Phụ lục\n"
+            "- User View/Click là user-box-days, không phải người dùng độc nhất.\n"
+        ),
+        site_id="thanhnien",
+        run_id="mcp_period_infer_run",
+        export_docx=False,
+        out_dir=str(out_dir),
+        session_id=sid,
+    )
+    assert saved["status"] == "ok", saved
+    saved_summary = json.loads(Path(saved["run_summary_path"]).read_text(encoding="utf-8"))
+    assert saved_summary.get("period") == current_period
