@@ -733,3 +733,412 @@ def test_phase3_pending_anomaly_reminder_and_max_turns_cap(tmp_path: Path):
     assert out_cap.state is not None
     assert out_cap.state.turn_count == 2
 
+
+# ---------------------------------------------------------------------------
+# 5. Step 2 (P0): Runtime Loop Resilience & Phase 3 Cross-week Memory
+# ---------------------------------------------------------------------------
+
+
+def _extract_json_payload_from_user_message(content: str) -> dict:
+    marker = "\n\n{"
+    idx = content.find(marker)
+    if idx != -1:
+        return json.loads(content[idx + 2 :])
+    idx = content.find("{")
+    assert idx != -1, f"Không tìm thấy JSON payload trong message: {content[:200]}"
+    return json.loads(content[idx:])
+
+
+def test_malformed_tool_json_recovers_in_loop(tmp_path: Path):
+    def _phase2_turn2_recover(messages, tools, system_prompt):
+        obs = json.loads(messages[-1]["content"])
+        assert messages[-1]["role"] == "tool"
+        assert obs["status"] == "error"
+        assert "Tham số JSON của tool 'query_data' không hợp lệ" in obs["error"]
+        assert "Expecting ',' delimiter" in obs["error"]
+
+        all_aids = _all_anomalies_from_messages(messages)
+        return LLMResponse(
+            content="Gọi lại query_data với JSON hợp lệ và chốt điều tra.",
+            tool_calls=[
+                ToolCallRequest(
+                    id="tc_q_fixed",
+                    name="query_data",
+                    arguments={
+                        "sql": "SELECT date, device, clicks FROM box_daily ORDER BY date LIMIT 10"
+                    },
+                ),
+                ToolCallRequest(
+                    id="tc_fin",
+                    name="finish_investigation",
+                    arguments={
+                        "summary_findings": "Đã sửa JSON lỗi và xác minh dữ liệu.",
+                        "resolved_anomalies": [
+                            {"anomaly_id": aid, "status": "verified", "evidence_call_ids": ["c-0001"]}
+                            for aid in all_aids
+                        ],
+                    },
+                ),
+            ],
+            prompt_tokens=200,
+            completion_tokens=70,
+        )
+
+    def _phase3_turn2_recover(messages, tools, system_prompt):
+        obs = json.loads(messages[-1]["content"])
+        assert messages[-1]["role"] == "tool"
+        assert obs["status"] == "error"
+        assert "Tham số JSON của tool 'calc' không hợp lệ" in obs["error"]
+        assert "Unterminated string" in obs["error"]
+        return LLMResponse(
+            content=_make_clean_memo_template([], keep_reading_pct="61.38%").replace(
+                "Dành cho bạn - top giữ mạch đọc đạt 61.38%",
+                "Dành cho bạn - top có biến động theo ngày rõ rệt",
+            ),
+            prompt_tokens=250,
+            completion_tokens=150,
+        )
+
+    mock_llm = MockLLMClient(
+        [
+            # Phase 2 Turn 1: malformed tool JSON arguments
+            LLMResponse(
+                content="Gọi query_data nhưng JSON bị hỏng.",
+                tool_calls=[
+                    ToolCallRequest(
+                        id="tc_bad_json",
+                        name="query_data",
+                        arguments={},
+                        raw_arguments_error="Malformed tool JSON arguments: Expecting ',' delimiter",
+                    )
+                ],
+                prompt_tokens=180,
+                completion_tokens=40,
+            ),
+            _phase2_turn2_recover,
+            # Phase 3 Turn 1: malformed calc JSON arguments
+            LLMResponse(
+                content="Gọi calc với JSON lỗi ở Pha 3.",
+                tool_calls=[
+                    ToolCallRequest(
+                        id="tc_p3_bad_json",
+                        name="calc",
+                        arguments={},
+                        raw_arguments_error="Malformed tool JSON arguments: Unterminated string",
+                    )
+                ],
+                prompt_tokens=200,
+                completion_tokens=40,
+            ),
+            _phase3_turn2_recover,
+        ]
+    )
+
+    runner = AnalystAgentRunner(mock_llm, store_root=GOLDEN_STORE_ROOT)
+    outcome = runner.run(
+        site_id="thanhnien",
+        a_from=W1_FROM,
+        a_to=W1_TO,
+        b_from=W2_FROM,
+        b_to=W2_TO,
+        run_id="step2_malformed_json",
+        out_dir=tmp_path,
+        export_docx=False,
+    )
+
+    assert outcome.status == "published", outcome
+    assert outcome.exit_code == 0
+    assert outcome.state is not None
+    err_traces = [t for t in outcome.state.traces if t.status == "error"]
+    assert {(t.phase, t.tool_name) for t in err_traces} == {
+        ("investigate", "query_data"),
+        ("synthesize", "calc"),
+    }
+
+
+def test_bad_tool_arg_type_does_not_crash_runner(tmp_path: Path):
+    def _phase2_turn2_fix_types(messages, tools, system_prompt):
+        # Expect 2 error tool observations from Turn 1 (query_data limit="abc", calc expressions="not_a_dict")
+        tool_msgs = [m for m in messages if m.get("role") == "tool"]
+        assert len(tool_msgs) == 2
+        obs_q = json.loads(tool_msgs[0]["content"])
+        obs_c = json.loads(tool_msgs[1]["content"])
+        assert obs_q["status"] == "error"
+        assert "abc" in obs_q["error"] or "int" in obs_q["error"]
+        assert obs_c["status"] == "error"
+        assert "expressions" in obs_c["error"]
+
+        all_aids = _all_anomalies_from_messages(messages)
+        return LLMResponse(
+            content="Sửa limit thành 50 và chốt điều tra.",
+            tool_calls=[
+                ToolCallRequest(
+                    id="tc_q_fixed",
+                    name="query_data",
+                    arguments={
+                        "sql": "SELECT date, device, clicks FROM box_daily ORDER BY date",
+                        "limit": 50,
+                    },
+                ),
+                ToolCallRequest(
+                    id="tc_fin",
+                    name="finish_investigation",
+                    arguments={
+                        "summary_findings": "Đã sửa kiểu tham số limit=50 và hoàn tất điều tra.",
+                        "resolved_anomalies": [
+                            {"anomaly_id": aid, "status": "verified", "evidence_call_ids": ["c-0001"]}
+                            for aid in all_aids
+                        ],
+                    },
+                ),
+            ],
+            prompt_tokens=200,
+            completion_tokens=70,
+        )
+
+    def _phase3_turn2_after_bad_calc(messages, tools, system_prompt):
+        obs = json.loads(messages[-1]["content"])
+        assert messages[-1]["role"] == "tool"
+        assert obs["status"] == "error"
+        assert "expressions" in obs["error"]
+        return LLMResponse(
+            content=(
+                "# Weekly Analyst Memo — Báo Thanh Niên\n\n"
+                "## Headline\n"
+                "- `[SỐ LIỆU]` Mobile giảm 5.60% và PC tăng 3.77%.\n\n"
+                "{{BASELINE_SCORECARD_TABLE}}\n\n"
+                "## Phụ lục\n\n"
+                "{{APPENDIX_TABLES}}\n"
+            ),
+            prompt_tokens=250,
+            completion_tokens=150,
+        )
+
+    mock_llm = MockLLMClient(
+        [
+            # Phase 2 Turn 1: bad arg types (limit="abc", expressions="not_a_dict")
+            LLMResponse(
+                content="Thử gọi tool với sai kiểu tham số.",
+                tool_calls=[
+                    ToolCallRequest(
+                        id="tc_q_bad_limit",
+                        name="query_data",
+                        arguments={
+                            "sql": "SELECT date, device, clicks FROM box_daily ORDER BY date",
+                            "limit": "abc",
+                        },
+                    ),
+                    ToolCallRequest(
+                        id="tc_c_bad_exprs",
+                        name="calc",
+                        arguments={
+                            "expressions": "not_a_dict",
+                            "inputs": ["c-0001"],
+                        },
+                    ),
+                ],
+                prompt_tokens=180,
+                completion_tokens=60,
+            ),
+            _phase2_turn2_fix_types,
+            # Phase 3 Turn 1: bad calc arg type in synthesis phase
+            LLMResponse(
+                content="Gọi calc sai kiểu expressions ở Pha 3.",
+                tool_calls=[
+                    ToolCallRequest(
+                        id="tc_p3_bad_calc",
+                        name="calc",
+                        arguments={
+                            "expressions": ["1 + 1"],
+                            "inputs": ["c-0001"],
+                        },
+                    )
+                ],
+                prompt_tokens=180,
+                completion_tokens=50,
+            ),
+            _phase3_turn2_after_bad_calc,
+        ]
+    )
+
+    runner = AnalystAgentRunner(mock_llm, store_root=GOLDEN_STORE_ROOT)
+    outcome = runner.run(
+        site_id="thanhnien",
+        a_from=W1_FROM,
+        a_to=W1_TO,
+        b_from=W2_FROM,
+        b_to=W2_TO,
+        run_id="step2_bad_arg_types",
+        out_dir=tmp_path,
+        export_docx=False,
+    )
+
+    assert outcome.status == "published", outcome
+    assert outcome.exit_code == 0
+    assert outcome.state is not None
+    err_traces = [t for t in outcome.state.traces if t.status == "error"]
+    assert {(t.phase, t.tool_name) for t in err_traces} == {
+        ("investigate", "query_data"),
+        ("investigate", "calc"),
+        ("synthesize", "calc"),
+    }
+
+
+def test_phase2_empty_text_triggers_reminder(tmp_path: Path):
+    def _phase2_turn2_after_reminder(messages, tools, system_prompt):
+        assert messages[-1]["role"] == "user"
+        reminder_txt = str(messages[-1]["content"])
+        assert "finish_investigation" in reminder_txt
+        assert "rỗng" in reminder_txt or "bất thường trọng yếu" in reminder_txt
+
+        all_aids = _all_anomalies_from_messages(messages)
+        return LLMResponse(
+            content="Đã nhận nhắc nhở, chốt điều tra đầy đủ.",
+            tool_calls=[
+                ToolCallRequest(
+                    id="tc_fin",
+                    name="finish_investigation",
+                    arguments={
+                        "summary_findings": "Đã hoàn tất điều tra sau khi nhận reminder.",
+                        "resolved_anomalies": [
+                            {"anomaly_id": aid, "status": "verified", "evidence_call_ids": ["c-0001"]}
+                            for aid in all_aids
+                        ],
+                    },
+                )
+            ],
+            prompt_tokens=200,
+            completion_tokens=60,
+        )
+
+    mock_llm = MockLLMClient(
+        [
+            # Phase 2 Turn 1: empty text and no tool calls while critical anomalies are pending
+            LLMResponse(content="", tool_calls=[], prompt_tokens=150, completion_tokens=5),
+            _phase2_turn2_after_reminder,
+            # Phase 3: synthesize clean memo
+            LLMResponse(
+                content=(
+                    "# Weekly Analyst Memo — Báo Thanh Niên\n\n"
+                    "## Headline\n"
+                    "- `[SỐ LIỆU]` Mobile giảm 5.60% và PC tăng 3.77%.\n\n"
+                    "{{BASELINE_SCORECARD_TABLE}}\n\n"
+                    "## Phụ lục\n\n"
+                    "{{APPENDIX_TABLES}}\n"
+                ),
+                prompt_tokens=250,
+                completion_tokens=150,
+            ),
+        ]
+    )
+
+    runner = AnalystAgentRunner(mock_llm, store_root=GOLDEN_STORE_ROOT)
+    outcome = runner.run(
+        site_id="thanhnien",
+        a_from=W1_FROM,
+        a_to=W1_TO,
+        b_from=W2_FROM,
+        b_to=W2_TO,
+        run_id="step2_empty_text_reminder",
+        out_dir=tmp_path,
+        max_turns=6,
+        export_docx=False,
+    )
+
+    assert outcome.status == "published", outcome
+    assert outcome.exit_code == 0
+    assert outcome.state is not None
+    assert outcome.state.turn_count == 2
+    assert any(
+        t.phase == "investigate" and t.turn_index == 1 and t.status == "needs_confirmation"
+        for t in outcome.state.traces
+    )
+
+
+def test_cross_week_memory_reaches_phase3_synthesis(tmp_path: Path):
+    def _finish_all(messages, tools, system_prompt):
+        all_aids = _all_anomalies_from_messages(messages)
+        return LLMResponse(
+            content="Chốt điều tra.",
+            tool_calls=[
+                ToolCallRequest(
+                    id="tc_fin",
+                    name="finish_investigation",
+                    arguments={
+                        "summary_findings": "Mobile giảm 5.60%, PC tăng 3.77%.",
+                        "resolved_anomalies": [
+                            {"anomaly_id": aid, "status": "verified", "evidence_call_ids": ["c-0001"]}
+                            for aid in all_aids
+                        ],
+                    },
+                )
+            ],
+            prompt_tokens=180,
+            completion_tokens=60,
+        )
+
+    # Period 1: publish a memo with P0/P1 action items so run_summary.json is written
+    memo_p1 = _make_clean_memo_template([]).replace(
+        "Dành cho bạn - top giữ mạch đọc đạt 61.38%",
+        "Dành cho bạn - top ghi nhận chênh lệch rõ giữa PC và Mobile",
+    )
+    mock_p1 = MockLLMClient(
+        [
+            _finish_all,
+            LLMResponse(content=memo_p1, prompt_tokens=250, completion_tokens=180),
+        ]
+    )
+    runner_p1 = AnalystAgentRunner(mock_p1, store_root=GOLDEN_STORE_ROOT)
+    out_p1 = runner_p1.run(
+        site_id="thanhnien",
+        a_from=W1_FROM,
+        a_to=W1_TO,
+        b_from=W2_FROM,
+        b_to=W2_TO,
+        run_id="step2_memory_period1",
+        out_dir=tmp_path,
+        export_docx=False,
+    )
+    assert out_p1.status == "published", out_p1
+    assert out_p1.run_summary_path and Path(out_p1.run_summary_path).exists()
+
+    # Period 2: verify recent_memos_summary reaches BOTH Phase 2 and Phase 3 LLM prompts
+    observed_memos: dict[str, list[dict]] = {}
+
+    def _p2_investigate(messages, tools, system_prompt):
+        payload = _extract_json_payload_from_user_message(str(messages[0]["content"]))
+        assert "recent_memos_summary" in payload
+        observed_memos["phase2"] = payload["recent_memos_summary"]
+        return _finish_all(messages, tools, system_prompt)
+
+    def _p2_synthesize(messages, tools, system_prompt):
+        user_content = str(messages[0]["content"])
+        assert "P0/P1" in user_content
+        payload = _extract_json_payload_from_user_message(user_content)
+        assert "recent_memos_summary" in payload
+        observed_memos["phase3"] = payload["recent_memos_summary"]
+        return LLMResponse(content=memo_p1, prompt_tokens=250, completion_tokens=180)
+
+    mock_p2 = MockLLMClient([_p2_investigate, _p2_synthesize])
+    runner_p2 = AnalystAgentRunner(mock_p2, store_root=GOLDEN_STORE_ROOT)
+    out_p2 = runner_p2.run(
+        site_id="thanhnien",
+        a_from=W1_FROM,
+        a_to=W1_TO,
+        b_from=W2_FROM,
+        b_to=W2_TO,
+        run_id="step2_memory_period2",
+        out_dir=tmp_path,
+        export_docx=False,
+    )
+    assert out_p2.status == "published", out_p2
+
+    for phase_key in ("phase2", "phase3"):
+        memos = observed_memos.get(phase_key) or []
+        assert len(memos) >= 1, f"{phase_key} không nhận được recent_memos_summary"
+        p1_entry = next((m for m in memos if m.get("run_id") == "step2_memory_period1"), None)
+        assert p1_entry is not None, f"{phase_key} thiếu run_id kỳ 1: {memos}"
+        priorities = {a.get("priority") for a in (p1_entry.get("action_items") or [])}
+        assert {"P0", "P1"}.issubset(priorities)
+
+

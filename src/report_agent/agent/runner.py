@@ -429,6 +429,7 @@ class AnalystAgentRunner:
         state: InvestigationState,
         site_cfg: SiteConfig,
         snapshot_data: dict[str, Any],
+        recent_memos: Optional[list[dict[str, Any]]] = None,
     ) -> tuple[str, str]:
         box_lines = [
             f"- `{b.box_id}` -> {b.short_name or b.display_name} (`{b.source_type}`, `{b.exit_semantics}`)"
@@ -440,6 +441,7 @@ class AnalystAgentRunner:
             "- Dùng placeholder `{{BASELINE_SCORECARD_TABLE}}` ngay dưới `## Headline` để hệ thống chèn bảng Scorecard 2x7 chuẩn.\n"
             "- Dùng placeholder `{{APPENDIX_TABLES}}` ở mục `## Phụ lục` để hệ thống chèn trọn bảng KPI 11 cột Mobile/PC + footnotes chuẩn.\n"
             "- CẤM in mã `(c-000X)`, `box_id` thô, cờ kỹ thuật (`is_partial_day`, `insufficient_history`, `unknown`), hoặc số chưa có trong ToolLedger.\n"
+            "- Nếu `recent_memos_summary` có dữ liệu kỳ trước, hãy đối chiếu ngắn gọn các đầu việc P0/P1 kỳ trước (nếu có) để theo dõi tiến độ và tránh lặp khuyến nghị cũ không có cập nhật.\n"
             "- Ánh xạ tên box bắt buộc:\n" + "\n".join(box_lines)
         )
         user_payload = {
@@ -455,11 +457,12 @@ class AnalystAgentRunner:
             "anomalies_queue": [a.model_dump(mode="python") for a in state.anomalies_queue],
             "hypotheses": [h.model_dump(mode="python") for h in state.hypotheses],
             "charts_created": state.charts_created,
+            "recent_memos_summary": list(recent_memos or []),
             "snapshot_call_id": state.snapshot_call_id,
         }
         user_prompt = (
             "Hãy soạn trọn bản Weekly Analyst Memo hoàn chỉnh (dùng `{{BASELINE_SCORECARD_TABLE}}` và `{{APPENDIX_TABLES}}`) "
-            "từ kết quả điều tra dưới đây:\n\n"
+            "từ kết quả điều tra dưới đây. Nếu `recent_memos_summary` có dữ liệu kỳ trước, hãy đối chiếu các đầu việc P0/P1 kỳ trước (nếu có):\n\n"
             + json.dumps(user_payload, ensure_ascii=False, indent=2)
         )
         return system_prompt, user_prompt
@@ -478,185 +481,233 @@ class AnalystAgentRunner:
 
         Returns: (observation_dict, finished_phase2, updated_reminded_pending, ledger_call_id, status, error_summary)
         """
-        args = dict(tc.arguments or {})
-        name = tc.name
-
-        if name == "query_data":
-            sql = str(args.get("sql") or "")
-            limit = int(args.get("limit", 200))
-            with session.lock:
-                res = toolkit_query_data(
-                    clean_site,
-                    sql,
-                    limit=limit,
-                    ledger=session.ledger,
-                    store_root=self.store_root,
-                )
-            obs = res.model_dump(mode="json")
-            err = res.error if res.status == "error" else ("truncated=True" if res.truncated else None)
-            return obs, False, reminded_pending, res.call_id, res.status, err
-
-        if name == "calc":
-            with session.lock:
-                res = toolkit_calc(
-                    expression=args.get("expression"),
-                    inputs=args.get("inputs"),
-                    expressions=args.get("expressions"),
-                    ledger=session.ledger,
-                )
-            obs = res.model_dump(mode="json")
-            if res.status == "ok" and isinstance(res.data, dict) and res.data.get("origin") in {"constant_only", "mixed"}:
-                obs["warning"] = (
-                    "Có biểu thức bị gắn origin='constant_only' và sẽ KHÔNG được verify_numbers() chấp nhận; "
-                    "hãy truyền `inputs=[call_id]` khớp đúng số từ ToolLedger."
-                )
-            err = res.error if res.status == "error" else None
-            return obs, False, reminded_pending, res.call_id, res.status, err
-
-        if name == "plot_chart":
-            with session.lock:
-                res = toolkit_plot_chart(
-                    chart_type=args.get("chart_type"),  # type: ignore[arg-type]
-                    title=str(args.get("title") or ""),
-                    site_id=clean_site,
-                    source_call_id=args.get("source_call_id"),
-                    sql=args.get("sql"),
-                    x_field=args.get("x_field"),
-                    y_fields=args.get("y_fields"),
-                    series_field=args.get("series_field"),
-                    split_date=args.get("split_date"),
-                    highlight_x=args.get("highlight_x"),
-                    top_n=args.get("top_n"),
-                    value_format=args.get("value_format", "auto"),
-                    subtitle=args.get("subtitle"),
-                    footnote=args.get("footnote"),
-                    run_id=clean_run_id,
-                    out_dir=str(out_base),
-                    ledger=session.ledger,
-                    store_root=self.store_root,
-                    site_config_path=self.site_config_path,
-                )
-                if res.status == "ok" and isinstance(res.data, dict):
-                    raw_path = res.data.get("chart_path")
-                    rel_path = res.data.get("relative_path")
-                    if raw_path:
-                        cpath = Path(str(raw_path))
-                        if rel_path:
-                            session.chart_paths[str(rel_path).replace("\\", "/")] = cpath
-                        session.chart_paths[cpath.name] = cpath
-                    state.charts_created.append(
-                        {
-                            "call_id": res.call_id,
-                            "chart_type": str(args.get("chart_type") or ""),
-                            "title": str(args.get("title") or ""),
-                            "markdown_embed": str(res.data.get("markdown_embed") or ""),
-                            "chart_path": str(raw_path or ""),
-                        }
-                    )
-            obs = res.model_dump(mode="json")
-            err = res.error if res.status == "error" else None
-            return obs, False, reminded_pending, res.call_id, res.status, err
-
-        if name == "finish_investigation":
-            summary_findings = str(args.get("summary_findings") or "").strip()
-            resolved_items = args.get("resolved_anomalies") or []
-            if isinstance(resolved_items, list):
-                queue_by_id = {a.anomaly_id: a for a in state.anomalies_queue}
-                for item in resolved_items:
-                    if not isinstance(item, dict):
-                        continue
-                    aid = str(item.get("anomaly_id") or "").strip()
-                    st_val = str(item.get("status") or "verified").strip()
-                    if st_val not in {"verified", "dismissed"}:
-                        st_val = "verified"
-                    ev_ids = [str(x) for x in (item.get("evidence_call_ids") or [])]
-                    notes = str(item.get("notes") or "")
-                    if aid in queue_by_id:
-                        queue_by_id[aid].status = st_val  # type: ignore[assignment]
-                        if ev_ids:
-                            queue_by_id[aid].evidence_call_ids = ev_ids
-                        if notes:
-                            queue_by_id[aid].notes = notes
-                    elif aid:
-                        state.anomalies_queue.append(
-                            AnomalyTask(
-                                anomaly_id=aid,
-                                category="ad_hoc",
-                                summary=notes or aid,
-                                status=st_val,  # type: ignore[assignment]
-                                evidence_call_ids=ev_ids,
-                                notes=notes,
-                            )
-                        )
-
-            hyp_items = args.get("hypotheses") or []
-            if isinstance(hyp_items, list):
-                existing_h = {h.hypothesis_id: h for h in state.hypotheses}
-                for h in hyp_items:
-                    if not isinstance(h, dict):
-                        continue
-                    hid = str(h.get("hypothesis_id") or f"h-{len(state.hypotheses) + 1}").strip()
-                    stmt = str(h.get("statement") or "").strip()
-                    if not stmt:
-                        continue
-                    verdict = str(h.get("verdict") or "open").strip()
-                    if verdict not in {"open", "supported", "refuted", "needs_human_confirm"}:
-                        verdict = "open"
-                    rec = HypothesisRecord(
-                        hypothesis_id=hid,
-                        statement=stmt,
-                        supporting_call_ids=[str(x) for x in (h.get("supporting_call_ids") or [])],
-                        counter_evidence_call_ids=[str(x) for x in (h.get("counter_evidence_call_ids") or [])],
-                        verdict=verdict,  # type: ignore[arg-type]
-                    )
-                    if hid in existing_h:
-                        idx = state.hypotheses.index(existing_h[hid])
-                        state.hypotheses[idx] = rec
-                    else:
-                        state.hypotheses.append(rec)
-                        existing_h[hid] = rec
-
-            # Remind once if critical anomalies are still pending and budget permits
-            pending_critical = [
-                a.anomaly_id
-                for a in state.anomalies_queue
-                if a.status == "pending" and a.category in _CRITICAL_ANOMALY_CATEGORIES
-            ]
-            if pending_critical and not reminded_pending and state.turn_count < state.max_turns - 1:
-                return (
-                    {
-                        "status": "pending_anomalies",
-                        "pending_anomaly_ids": pending_critical,
-                        "message": (
-                            f"Vẫn còn bất thường trọng yếu chưa xử lý: {pending_critical}. "
-                            "Hãy kiểm tra thêm hoặc đánh dấu rõ `verified`/`dismissed` kèm lý do rồi gọi `finish_investigation` lại."
-                        ),
-                    },
-                    False,
-                    True,
-                    None,
-                    "needs_confirmation",
-                    f"pending_critical={pending_critical}",
-                )
-
-            state.investigation_summary = summary_findings or "Hoàn tất điều tra Pha 2."
+        if tc.raw_arguments_error is not None:
+            safe_raw_err = redact_secrets(tc.raw_arguments_error)
+            err_msg = (
+                f"Tham số JSON của tool '{tc.name}' không hợp lệ: {safe_raw_err}. "
+                "Hãy gọi lại với JSON hợp lệ."
+            )
             return (
-                {"status": "ok", "message": "Đã chốt kết quả điều tra Pha 2."},
-                True,
+                {"status": "error", "error": err_msg},
+                False,
                 reminded_pending,
                 None,
-                "ok",
-                None,
+                "error",
+                err_msg,
             )
 
-        return (
-            {"status": "error", "error": f"Tool không được hỗ trợ trong Pha 2: '{name}'."},
-            False,
-            reminded_pending,
-            None,
-            "error",
-            f"Unsupported tool: {name}",
-        )
+        try:
+            args = dict(tc.arguments or {})
+            name = tc.name
+
+            if name == "query_data":
+                raw_sql = args.get("sql")
+                if raw_sql is None or not isinstance(raw_sql, str):
+                    raise TypeError("Tham số 'sql' của query_data phải là chuỗi (str).")
+                raw_limit = args.get("limit", 200)
+                if isinstance(raw_limit, bool):
+                    raise TypeError("Tham số 'limit' của query_data phải là số nguyên (int).")
+                limit = int(raw_limit)
+                with session.lock:
+                    res = toolkit_query_data(
+                        clean_site,
+                        raw_sql,
+                        limit=limit,
+                        ledger=session.ledger,
+                        store_root=self.store_root,
+                    )
+                obs = res.model_dump(mode="json")
+                err = res.error if res.status == "error" else ("truncated=True" if res.truncated else None)
+                return obs, False, reminded_pending, res.call_id, res.status, err
+
+            if name == "calc":
+                raw_expressions = args.get("expressions")
+                if raw_expressions is not None and not isinstance(raw_expressions, dict):
+                    raise TypeError("Tham số 'expressions' của calc phải là dict {tên: biểu_thức}.")
+                raw_inputs = args.get("inputs")
+                if raw_inputs is not None and not isinstance(raw_inputs, list):
+                    raise TypeError("Tham số 'inputs' của calc phải là danh sách call_id (list[str]).")
+                with session.lock:
+                    res = toolkit_calc(
+                        expression=args.get("expression"),
+                        inputs=raw_inputs,
+                        expressions=raw_expressions,
+                        ledger=session.ledger,
+                    )
+                obs = res.model_dump(mode="json")
+                if res.status == "ok" and isinstance(res.data, dict) and res.data.get("origin") in {"constant_only", "mixed"}:
+                    obs["warning"] = (
+                        "Có biểu thức bị gắn origin='constant_only' và sẽ KHÔNG được verify_numbers() chấp nhận; "
+                        "hãy truyền `inputs=[call_id]` khớp đúng số từ ToolLedger."
+                    )
+                err = res.error if res.status == "error" else None
+                return obs, False, reminded_pending, res.call_id, res.status, err
+
+            if name == "plot_chart":
+                raw_top_n = args.get("top_n")
+                if raw_top_n is not None:
+                    if isinstance(raw_top_n, bool):
+                        raise TypeError("Tham số 'top_n' của plot_chart phải là số nguyên (int).")
+                    raw_top_n = int(raw_top_n)
+                raw_y_fields = args.get("y_fields")
+                if raw_y_fields is not None and not isinstance(raw_y_fields, list):
+                    raise TypeError("Tham số 'y_fields' của plot_chart phải là danh sách chuỗi (list[str]).")
+                raw_highlight_x = args.get("highlight_x")
+                if raw_highlight_x is not None and not isinstance(raw_highlight_x, list):
+                    raise TypeError("Tham số 'highlight_x' của plot_chart phải là danh sách chuỗi (list[str]).")
+                with session.lock:
+                    res = toolkit_plot_chart(
+                        chart_type=args.get("chart_type"),  # type: ignore[arg-type]
+                        title=str(args.get("title") or ""),
+                        site_id=clean_site,
+                        source_call_id=args.get("source_call_id"),
+                        sql=args.get("sql"),
+                        x_field=args.get("x_field"),
+                        y_fields=raw_y_fields,
+                        series_field=args.get("series_field"),
+                        split_date=args.get("split_date"),
+                        highlight_x=raw_highlight_x,
+                        top_n=raw_top_n,
+                        value_format=args.get("value_format", "auto"),
+                        subtitle=args.get("subtitle"),
+                        footnote=args.get("footnote"),
+                        run_id=clean_run_id,
+                        out_dir=str(out_base),
+                        ledger=session.ledger,
+                        store_root=self.store_root,
+                        site_config_path=self.site_config_path,
+                    )
+                    if res.status == "ok" and isinstance(res.data, dict):
+                        raw_path = res.data.get("chart_path")
+                        rel_path = res.data.get("relative_path")
+                        if raw_path:
+                            cpath = Path(str(raw_path))
+                            if rel_path:
+                                session.chart_paths[str(rel_path).replace("\\", "/")] = cpath
+                            session.chart_paths[cpath.name] = cpath
+                        state.charts_created.append(
+                            {
+                                "call_id": res.call_id,
+                                "chart_type": str(args.get("chart_type") or ""),
+                                "title": str(args.get("title") or ""),
+                                "markdown_embed": str(res.data.get("markdown_embed") or ""),
+                                "chart_path": str(raw_path or ""),
+                            }
+                        )
+                obs = res.model_dump(mode="json")
+                err = res.error if res.status == "error" else None
+                return obs, False, reminded_pending, res.call_id, res.status, err
+
+            if name == "finish_investigation":
+                summary_findings = str(args.get("summary_findings") or "").strip()
+                resolved_items = args.get("resolved_anomalies") or []
+                if isinstance(resolved_items, list):
+                    queue_by_id = {a.anomaly_id: a for a in state.anomalies_queue}
+                    for item in resolved_items:
+                        if not isinstance(item, dict):
+                            continue
+                        aid = str(item.get("anomaly_id") or "").strip()
+                        st_val = str(item.get("status") or "verified").strip()
+                        if st_val not in {"verified", "dismissed"}:
+                            st_val = "verified"
+                        ev_ids = [str(x) for x in (item.get("evidence_call_ids") or [])]
+                        notes = str(item.get("notes") or "")
+                        if aid in queue_by_id:
+                            queue_by_id[aid].status = st_val  # type: ignore[assignment]
+                            if ev_ids:
+                                queue_by_id[aid].evidence_call_ids = ev_ids
+                            if notes:
+                                queue_by_id[aid].notes = notes
+                        elif aid:
+                            state.anomalies_queue.append(
+                                AnomalyTask(
+                                    anomaly_id=aid,
+                                    category="ad_hoc",
+                                    summary=notes or aid,
+                                    status=st_val,  # type: ignore[assignment]
+                                    evidence_call_ids=ev_ids,
+                                    notes=notes,
+                                )
+                            )
+
+                hyp_items = args.get("hypotheses") or []
+                if isinstance(hyp_items, list):
+                    existing_h = {h.hypothesis_id: h for h in state.hypotheses}
+                    for h in hyp_items:
+                        if not isinstance(h, dict):
+                            continue
+                        hid = str(h.get("hypothesis_id") or f"h-{len(state.hypotheses) + 1}").strip()
+                        stmt = str(h.get("statement") or "").strip()
+                        if not stmt:
+                            continue
+                        verdict = str(h.get("verdict") or "open").strip()
+                        if verdict not in {"open", "supported", "refuted", "needs_human_confirm"}:
+                            verdict = "open"
+                        rec = HypothesisRecord(
+                            hypothesis_id=hid,
+                            statement=stmt,
+                            supporting_call_ids=[str(x) for x in (h.get("supporting_call_ids") or [])],
+                            counter_evidence_call_ids=[str(x) for x in (h.get("counter_evidence_call_ids") or [])],
+                            verdict=verdict,  # type: ignore[arg-type]
+                        )
+                        if hid in existing_h:
+                            idx = state.hypotheses.index(existing_h[hid])
+                            state.hypotheses[idx] = rec
+                        else:
+                            state.hypotheses.append(rec)
+                            existing_h[hid] = rec
+
+                # Remind once if critical anomalies are still pending and budget permits
+                pending_critical = [
+                    a.anomaly_id
+                    for a in state.anomalies_queue
+                    if a.status == "pending" and a.category in _CRITICAL_ANOMALY_CATEGORIES
+                ]
+                if pending_critical and not reminded_pending and state.turn_count < state.max_turns - 1:
+                    return (
+                        {
+                            "status": "pending_anomalies",
+                            "pending_anomaly_ids": pending_critical,
+                            "message": (
+                                f"Vẫn còn bất thường trọng yếu chưa xử lý: {pending_critical}. "
+                                "Hãy kiểm tra thêm hoặc đánh dấu rõ `verified`/`dismissed` kèm lý do rồi gọi `finish_investigation` lại."
+                            ),
+                        },
+                        False,
+                        True,
+                        None,
+                        "needs_confirmation",
+                        f"pending_critical={pending_critical}",
+                    )
+
+                state.investigation_summary = summary_findings or "Hoàn tất điều tra Pha 2."
+                return (
+                    {"status": "ok", "message": "Đã chốt kết quả điều tra Pha 2."},
+                    True,
+                    reminded_pending,
+                    None,
+                    "ok",
+                    None,
+                )
+
+            return (
+                {"status": "error", "error": f"Tool không được hỗ trợ trong Pha 2: '{name}'."},
+                False,
+                reminded_pending,
+                None,
+                "error",
+                f"Unsupported tool: {name}",
+            )
+        except (TypeError, ValueError, KeyError, RuntimeError) as exc:
+            safe_err = redact_secrets(str(exc))
+            return (
+                {"status": "error", "error": safe_err},
+                False,
+                reminded_pending,
+                None,
+                "error",
+                safe_err,
+            )
 
     def run(
         self,
@@ -825,6 +876,53 @@ class AnalystAgentRunner:
                 inv_messages.append(_assistant_msg_dict(resp))
 
                 if not resp.tool_calls:
+                    pending_critical = [
+                        a.anomaly_id
+                        for a in state.anomalies_queue
+                        if a.status == "pending" and a.category in _CRITICAL_ANOMALY_CATEGORIES
+                    ]
+                    is_empty_text = not resp.content.strip()
+                    if (
+                        (is_empty_text or pending_critical)
+                        and not reminded_pending
+                        and state.turn_count < state.max_turns - 1
+                    ):
+                        reminded_pending = True
+                        reasons: list[str] = []
+                        if is_empty_text:
+                            reasons.append("phản hồi trước đó rỗng và không gọi công cụ nào")
+                        if pending_critical:
+                            reasons.append(f"còn bất thường trọng yếu chưa xử lý: {pending_critical}")
+                        err_sum = "; ".join(reasons)
+                        state.traces.append(
+                            AgentTurnTrace(
+                                phase="investigate",
+                                turn_index=state.turn_count,
+                                tool_name=None,
+                                status="needs_confirmation",
+                                error_summary=err_sum,
+                                tokens=turn_tokens,
+                                duration_ms=round(turn_ms, 2),
+                            )
+                        )
+                        pending_note = (
+                            f" Các bất thường trọng yếu đang chờ xử lý: {pending_critical}."
+                            if pending_critical
+                            else ""
+                        )
+                        inv_messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"Pha 2 điều tra chưa được chốt rõ ràng vì {err_sum}.{pending_note} "
+                                    "Hãy gọi công cụ (`query_data`, `calc`, `plot_chart`) để kiểm chứng "
+                                    "hoặc gọi `finish_investigation` kèm trạng thái xử lý (`verified`/`dismissed`) "
+                                    "để hoàn tất Pha 2."
+                                ),
+                            }
+                        )
+                        continue
+
                     state.traces.append(
                         AgentTurnTrace(
                             phase="investigate",
@@ -888,6 +986,7 @@ class AnalystAgentRunner:
                 state,
                 site_cfg,
                 snap_res.data,
+                recent_memos,
             )
             synth_messages: list[dict[str, Any]] = [{"role": "user", "content": synth_user}]
             draft_paths: list[str] = []
@@ -925,18 +1024,53 @@ class AnalystAgentRunner:
 
                     if resp.tool_calls:
                         for idx, tc in enumerate(resp.tool_calls):
-                            if tc.name == "calc":
-                                with session.lock:
-                                    c_res = toolkit_calc(
-                                        expression=tc.arguments.get("expression"),
-                                        inputs=tc.arguments.get("inputs"),
-                                        expressions=tc.arguments.get("expressions"),
-                                        ledger=session.ledger,
-                                    )
-                                obs = c_res.model_dump(mode="json")
-                                l_cid = c_res.call_id
-                                st_v = c_res.status
-                                err_s = c_res.error
+                            if tc.raw_arguments_error is not None:
+                                safe_raw_err = redact_secrets(tc.raw_arguments_error)
+                                err_s = (
+                                    f"Tham số JSON của tool '{tc.name}' không hợp lệ: {safe_raw_err}. "
+                                    "Hãy gọi lại với JSON hợp lệ."
+                                )
+                                obs = {"status": "error", "error": err_s}
+                                l_cid = None
+                                st_v = "error"
+                            elif tc.name == "calc":
+                                try:
+                                    args = dict(tc.arguments or {})
+                                    raw_expressions = args.get("expressions")
+                                    if raw_expressions is not None and not isinstance(raw_expressions, dict):
+                                        raise TypeError(
+                                            "Tham số 'expressions' của calc phải là dict {tên: biểu_thức}."
+                                        )
+                                    raw_inputs = args.get("inputs")
+                                    if raw_inputs is not None and not isinstance(raw_inputs, list):
+                                        raise TypeError(
+                                            "Tham số 'inputs' của calc phải là danh sách call_id (list[str])."
+                                        )
+                                    with session.lock:
+                                        c_res = toolkit_calc(
+                                            expression=args.get("expression"),
+                                            inputs=raw_inputs,
+                                            expressions=raw_expressions,
+                                            ledger=session.ledger,
+                                        )
+                                    obs = c_res.model_dump(mode="json")
+                                    if (
+                                        c_res.status == "ok"
+                                        and isinstance(c_res.data, dict)
+                                        and c_res.data.get("origin") in {"constant_only", "mixed"}
+                                    ):
+                                        obs["warning"] = (
+                                            "Có biểu thức bị gắn origin='constant_only' và sẽ KHÔNG được verify_numbers() chấp nhận; "
+                                            "hãy truyền `inputs=[call_id]` khớp đúng số từ ToolLedger."
+                                        )
+                                    l_cid = c_res.call_id
+                                    st_v = c_res.status
+                                    err_s = c_res.error
+                                except (TypeError, ValueError, KeyError, RuntimeError) as exc:
+                                    err_s = redact_secrets(str(exc))
+                                    obs = {"status": "error", "error": err_s}
+                                    l_cid = None
+                                    st_v = "error"
                             else:
                                 obs = {"status": "error", "error": f"Chỉ hỗ trợ `calc` trong Pha 3, không hỗ trợ '{tc.name}'."}
                                 l_cid = None
