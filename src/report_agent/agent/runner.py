@@ -1075,6 +1075,40 @@ class AnalystAgentRunner:
                     draft_text = resp.content.strip()
                     break
 
+                # If all helper calc steps were consumed (or model returned empty text),
+                # perform one final tool-free turn so the LLM emits the full revised Markdown.
+                if not draft_text and state.token_usage["total_tokens"] < state.token_budget:
+                    synth_messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Đã hoàn tất các bước gọi `calc` hỗ trợ trong Pha 3. "
+                                "KHÔNG gọi thêm tool; hãy xuất ngay toàn văn Weekly Analyst Memo "
+                                "dạng Markdown đầy đủ (giữ nguyên các placeholder bảng bắt buộc)."
+                            ),
+                        }
+                    )
+                    t_syn = time.perf_counter()
+                    resp = self.llm_client.chat_with_tools(
+                        synth_messages,
+                        [],
+                        system_prompt=synth_sys,
+                    )
+                    syn_ms = (time.perf_counter() - t_syn) * 1000.0
+                    syn_tokens = self._add_tokens(state, resp)
+                    synth_messages.append(_assistant_msg_dict(resp))
+                    state.traces.append(
+                        AgentTurnTrace(
+                            phase="synthesize",
+                            turn_index=attempt_idx + 1,
+                            tool_name=None,
+                            status="ok",
+                            tokens=syn_tokens,
+                            duration_ms=round(syn_ms, 2),
+                        )
+                    )
+                    draft_text = resp.content.strip()
+
                 candidate_md = assemble_memo_markdown(draft_text, snap_res.data)
 
                 # Hard Gate verification & publication via shared publish module

@@ -1142,3 +1142,98 @@ def test_cross_week_memory_reaches_phase3_synthesis(tmp_path: Path):
         assert {"P0", "P1"}.issubset(priorities)
 
 
+def test_phase3_exhausting_calc_steps_triggers_tool_free_finalization_turn(tmp_path: Path):
+    """When Phase 3 consumes all 3 calc helper steps, runner forces 1 tool-free synthesis turn instead of empty draft."""
+    seen_final_tools: list[list[dict]] = []
+
+    def _p2_finish(messages, tools, system_prompt):
+        all_aids = _all_anomalies_from_messages(messages)
+        return LLMResponse(
+            content="Chốt điều tra.",
+            tool_calls=[
+                ToolCallRequest(
+                    id="tc_fin",
+                    name="finish_investigation",
+                    arguments={
+                        "summary_findings": "Đã kiểm tra tổng quan.",
+                        "resolved_anomalies": [
+                            {"anomaly_id": aid, "status": "verified", "evidence_call_ids": ["c-0001"]}
+                            for aid in all_aids
+                        ],
+                    },
+                )
+            ],
+            prompt_tokens=150,
+            completion_tokens=60,
+        )
+
+    def _p3_final_no_tools(messages, tools, system_prompt):
+        seen_final_tools.append(list(tools))
+        assert tools == []
+        return LLMResponse(
+            content=_make_clean_memo_template([], keep_reading_pct="61.38%"),
+            prompt_tokens=200,
+            completion_tokens=180,
+        )
+
+    mock_llm = MockLLMClient(
+        [
+            _p2_finish,
+            # 3 consecutive calc calls in Phase 3 (exhausts _helper_step in range(3))
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCallRequest(
+                        id="c1",
+                        name="calc",
+                        arguments={"expression": "'bad_str'", "inputs": ["c-0001"]},
+                    )
+                ],
+                prompt_tokens=120,
+                completion_tokens=30,
+            ),
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCallRequest(
+                        id="c2",
+                        name="calc",
+                        arguments={"expressions": {"empty": ""}, "inputs": ["c-0001"]},
+                    )
+                ],
+                prompt_tokens=120,
+                completion_tokens=30,
+            ),
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCallRequest(
+                        id="c3",
+                        name="calc",
+                        arguments={"expression": "round(100 - 38.62, 2)", "inputs": ["c-0001"]},
+                    )
+                ],
+                prompt_tokens=120,
+                completion_tokens=30,
+            ),
+            # 4th call: tool-free finalization turn must be invoked and publish cleanly
+            _p3_final_no_tools,
+        ]
+    )
+
+    runner = AnalystAgentRunner(mock_llm, store_root=GOLDEN_STORE_ROOT)
+    outcome = runner.run(
+        site_id="thanhnien",
+        a_from=W1_FROM,
+        a_to=W1_TO,
+        b_from=W2_FROM,
+        b_to=W2_TO,
+        run_id="phase3_calc_exhaustion_recovery",
+        out_dir=tmp_path,
+        export_docx=False,
+    )
+    assert outcome.status == "published", outcome
+    assert outcome.exit_code == 0
+    assert seen_final_tools == [[]]
+
+

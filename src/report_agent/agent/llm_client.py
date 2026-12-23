@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from typing import Any, Callable, Optional, Sequence, Union
+from typing import Any, Callable, Optional, Sequence, TypeVar, Union
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
+
+logger = logging.getLogger(__name__)
+_R = TypeVar("_R")
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"AIza[0-9A-Za-z\-_]{16,}"),
@@ -27,10 +32,93 @@ _SECRET_ENV_VARS: tuple[str, ...] = (
     "ANTHROPIC_API_KEY",
 )
 DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-20250514"
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_RETRY_BASE_DELAY_SEC = 2.0
+DEFAULT_RETRY_MAX_DELAY_SEC = 65.0
 _REASONING_MODEL_RE = re.compile(
     r"^(?:.*/)?(?:o1(?:$|[-_.])|o3(?:$|[-_.])|o4(?:$|[-_.])|gpt-5(?:$|[-_.]))",
     re.IGNORECASE,
 )
+_TRANSIENT_HTTP_CODES = frozenset({429, 503, 529})
+_TRANSIENT_ERROR_RE = re.compile(
+    r"(?:\b(?:429|503|529)\b|RESOURCE_EXHAUSTED|UNAVAILABLE|rate[\s_-]?limit|overloaded|high demand|too many requests)",
+    re.IGNORECASE,
+)
+_RETRY_DELAY_RE = re.compile(
+    r"(?:retry\s+in\s+(\d+(?:\.\d+)?)s|retryDelay['\"]?\s*:\s*['\"]?(\d+(?:\.\d+)?)s)",
+    re.IGNORECASE,
+)
+
+
+def _is_transient_api_error(exc: Exception) -> bool:
+    """Return True if exception looks like a retryable 429/503/529 rate-limit or overload error."""
+    for attr in ("status_code", "code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int) and val in _TRANSIENT_HTTP_CODES:
+            return True
+    return bool(_TRANSIENT_ERROR_RE.search(str(exc)))
+
+
+def _extract_retry_delay_sec(
+    exc: Exception,
+    attempt: int,
+    *,
+    base_delay_sec: float = DEFAULT_RETRY_BASE_DELAY_SEC,
+    max_delay_sec: float = DEFAULT_RETRY_MAX_DELAY_SEC,
+) -> float:
+    """Compute retry delay respecting Retry-After / Gemini retryDelay when available."""
+    headers = getattr(exc, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        ra = headers.get("Retry-After") or headers.get("retry-after")
+        if ra is not None:
+            try:
+                return max(1.0, min(float(str(ra).strip()) + 1.0, max_delay_sec))
+            except ValueError:
+                pass
+    m = _RETRY_DELAY_RE.search(str(exc))
+    if m:
+        raw_sec = m.group(1) or m.group(2)
+        if raw_sec:
+            try:
+                return max(1.0, min(float(raw_sec) + 1.0, max_delay_sec))
+            except ValueError:
+                pass
+    return max(0.0, min(base_delay_sec * (2**attempt), max_delay_sec))
+
+
+def _call_with_transient_retry(
+    fn: Callable[[], _R],
+    *,
+    provider_label: str,
+    extra_secrets: Sequence[str] = (),
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    base_delay_sec: float = DEFAULT_RETRY_BASE_DELAY_SEC,
+    max_delay_sec: float = DEFAULT_RETRY_MAX_DELAY_SEC,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> _R:
+    """Invoke an LLM API call with automatic backoff retry on transient 429/503/529 errors."""
+    for attempt in range(max_retries + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            if attempt >= max_retries or not _is_transient_api_error(exc):
+                raise
+            delay = _extract_retry_delay_sec(
+                exc,
+                attempt,
+                base_delay_sec=base_delay_sec,
+                max_delay_sec=max_delay_sec,
+            )
+            logger.warning(
+                "[%s] Lỗi tạm thời 429/503 (lần %d/%d), tự động thử lại sau %.1fs: %s",
+                provider_label,
+                attempt + 1,
+                max_retries,
+                delay,
+                redact_secrets(str(exc)[:220], extra_secrets=extra_secrets),
+            )
+            sleep_fn(delay)
+    raise RuntimeError("Unreachable retry loop exit.")
 
 
 def redact_secrets(text: str, *, extra_secrets: Sequence[str] = ()) -> str:
@@ -485,7 +573,11 @@ class OpenAICompatibleClient(BaseLLMClient):
                 base_url=self.base_url,
                 timeout=self.timeout_sec,
             )
-            resp = client.chat.completions.create(**payload)
+            resp = _call_with_transient_retry(
+                lambda: client.chat.completions.create(**payload),
+                provider_label="OpenAI",
+                extra_secrets=[self._api_key],
+            )
             choice = resp.choices[0].message
             tcs: list[ToolCallRequest] = []
             for tc in getattr(choice, "tool_calls", None) or []:
@@ -522,9 +614,16 @@ class OpenAICompatibleClient(BaseLLMClient):
             },
             method="POST",
         )
-        try:
+        def _do_urlopen() -> dict[str, Any]:
             with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-                raw = json.loads(resp.read().decode("utf-8"))
+                return json.loads(resp.read().decode("utf-8"))
+
+        try:
+            raw = _call_with_transient_retry(
+                _do_urlopen,
+                provider_label="OpenAI-HTTP",
+                extra_secrets=[self._api_key],
+            )
         except urllib.error.HTTPError as exc:
             body = ""
             try:
@@ -598,10 +697,14 @@ class GoogleGenAIClient(BaseLLMClient):
                 temperature=float(temperature),
                 tools=[types.Tool(function_declarations=fn_decls)] if fn_decls else None,
             )
-            resp = client.models.generate_content(
-                model=self.model,
-                contents=contents,
-                config=cfg,
+            resp = _call_with_transient_retry(
+                lambda: client.models.generate_content(
+                    model=self.model,
+                    contents=contents,
+                    config=cfg,
+                ),
+                provider_label="GoogleGenAI",
+                extra_secrets=[self._api_key],
             )
 
             tcs: list[ToolCallRequest] = []
@@ -690,7 +793,11 @@ class AnthropicClient(BaseLLMClient):
             if ant_tools:
                 kwargs["tools"] = ant_tools
 
-            resp = client.messages.create(**kwargs)
+            resp = _call_with_transient_retry(
+                lambda: client.messages.create(**kwargs),
+                provider_label="Anthropic",
+                extra_secrets=[self._api_key],
+            )
             text_parts: list[str] = []
             tcs: list[ToolCallRequest] = []
             for block in getattr(resp, "content", None) or []:

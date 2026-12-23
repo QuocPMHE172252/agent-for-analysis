@@ -542,3 +542,59 @@ def test_openai_urllib_fallback_sets_raw_arguments_error_and_reasoning_tokens(mo
 
     assert resp.tool_calls[2].arguments == {"sql": "SELECT 2"}
     assert resp.tool_calls[2].raw_arguments_error is None
+
+
+# ---------------------------------------------------------------------------
+# 5. Transient 429/503 retry with backoff & retryDelay parsing
+# ---------------------------------------------------------------------------
+
+
+def test_transient_retry_handles_429_retry_delay_and_503_backoff():
+    from report_agent.agent.llm_client import _call_with_transient_retry
+
+    sleeps: list[float] = []
+    attempts = {"n": 0}
+
+    def _flaky_call() -> str:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError(
+                "429 RESOURCE_EXHAUSTED. Please retry in 36.5s. {'retryDelay': '36s'}"
+            )
+        if attempts["n"] == 2:
+            raise RuntimeError("503 UNAVAILABLE: This model is currently experiencing high demand.")
+        return "ok-after-retries"
+
+    result = _call_with_transient_retry(
+        _flaky_call,
+        provider_label="GoogleGenAI",
+        max_retries=3,
+        base_delay_sec=2.0,
+        sleep_fn=sleeps.append,
+    )
+    assert result == "ok-after-retries"
+    assert attempts["n"] == 3
+    assert len(sleeps) == 2
+    assert sleeps[0] == pytest.approx(37.5, abs=0.01)  # 36.5s + 1.0s buffer
+    assert sleeps[1] == pytest.approx(4.0, abs=0.01)  # 2.0 * 2**1
+
+
+def test_transient_retry_does_not_retry_400_or_404():
+    from report_agent.agent.llm_client import _call_with_transient_retry
+
+    sleeps: list[float] = []
+    attempts = {"n": 0}
+
+    def _bad_req() -> str:
+        attempts["n"] += 1
+        raise RuntimeError("404 NOT_FOUND: model not available")
+
+    with pytest.raises(RuntimeError, match="404 NOT_FOUND"):
+        _call_with_transient_retry(
+            _bad_req,
+            provider_label="GoogleGenAI",
+            max_retries=3,
+            sleep_fn=sleeps.append,
+        )
+    assert attempts["n"] == 1
+    assert sleeps == []
