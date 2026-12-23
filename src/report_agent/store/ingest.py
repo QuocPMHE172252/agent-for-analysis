@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, Optional, Sequence, Union
@@ -27,7 +28,75 @@ from report_agent.store.schema import (
     coerce_site_daily_dtypes,
 )
 
-_DEFAULT_SITES_DIR = Path(__file__).resolve().parents[3] / "knowledge" / "sites"
+_ROOT_DIR = Path(__file__).resolve().parents[3]
+_DEFAULT_SITES_DIR = _ROOT_DIR / "knowledge" / "sites"
+DEFAULT_ALLOWED_DATA_ROOT = _ROOT_DIR / "data"
+_SITE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+
+
+def _validate_site_id(site_id: str) -> str:
+    """Validate site_id against strict slug pattern to prevent path traversal."""
+    if not isinstance(site_id, str):
+        raise ValueError(
+            f"site_id không hợp lệ '{site_id}'. Phải bắt đầu bằng chữ thường/số và chỉ chứa chữ thường, số, '-' và '_'."
+        )
+    clean = site_id.strip()
+    if not _SITE_ID_RE.match(clean):
+        raise ValueError(
+            f"site_id không hợp lệ '{site_id}'. Phải bắt đầu bằng chữ thường/số và chỉ chứa chữ thường, số, '-' và '_'."
+        )
+    return clean
+
+
+def _resolve_allowed_data_root(allowed_data_root: Optional[Union[Path, str]]) -> Path:
+    """Resolve the allowed root directory for raw data ingestion (defaults to ROOT_DIR / 'data')."""
+    if allowed_data_root is None:
+        return DEFAULT_ALLOWED_DATA_ROOT.resolve()
+    candidate = Path(allowed_data_root)
+    if not candidate.is_absolute():
+        candidate = _ROOT_DIR / candidate
+    return candidate.resolve()
+
+
+def _validate_path_within_root(
+    raw_path: Union[Path, str],
+    allowed_root: Path,
+    *,
+    label: str = "data path",
+) -> Path:
+    """Ensure raw_path resolves strictly inside allowed_root (blocks path traversal & escaping symlinks)."""
+    raw_str = str(raw_path).strip()
+    if not raw_str:
+        raise ValueError(f"Đường dẫn {label} rỗng.")
+    candidate = Path(raw_str)
+    if not candidate.is_absolute():
+        candidate = _ROOT_DIR / candidate
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(allowed_root):
+        raise ValueError(
+            f"Đường dẫn {label} bị từ chối vì nằm ngoài thư mục dữ liệu được phép ({allowed_root}): '{raw_path}'."
+        )
+    return resolved
+
+
+def _validate_and_normalize_files(
+    files: Union[Path, str, Sequence[Union[Path, str]]],
+    allowed_root: Path,
+    *,
+    label: str = "files",
+) -> list[Path]:
+    """Validate every file path against allowed_root before checking existence."""
+    if isinstance(files, (Path, str)):
+        raw_items: list[Union[Path, str]] = [files]
+    else:
+        raw_items = list(files)
+    if not raw_items:
+        raise ValueError("Danh sách file đầu vào rỗng.")
+    validated = [
+        _validate_path_within_root(item, allowed_root, label=label)
+        for item in raw_items
+    ]
+    return LocalDataProvider._normalize_paths(validated)
 
 
 def _resolve_site_config(
@@ -36,9 +105,14 @@ def _resolve_site_config(
     site_config: Optional[SiteConfig] = None,
     site_config_path: Optional[Union[Path, str]] = None,
 ) -> SiteConfig:
+    clean_site = _validate_site_id(site_id)
     if site_config is not None:
         return site_config
-    cfg_path = Path(site_config_path) if site_config_path is not None else (_DEFAULT_SITES_DIR / f"{site_id}.yaml")
+    cfg_path = (
+        Path(site_config_path)
+        if site_config_path is not None
+        else (_DEFAULT_SITES_DIR / f"{clean_site}.yaml")
+    )
     if not cfg_path.exists():
         raise FileNotFoundError(f"Không tìm thấy cấu hình site: {cfg_path}")
     return load_site_config(cfg_path)
@@ -159,6 +233,7 @@ def build_box_daily(
     site_config_path: Optional[Union[Path, str]] = None,
     sort_by_mtime: bool = False,
     ingested_at: Optional[str] = None,
+    allowed_data_root: Optional[Union[Path, str]] = None,
 ) -> pd.DataFrame:
     """Build a normalized box_daily DataFrame from raw Box Rec export files.
 
@@ -166,14 +241,16 @@ def build_box_daily(
     `build_detail_mask` from `local_provider.py`. Does not require 14 days
     and never drops unmapped boxes (sets `box_id='unmapped'`).
     """
-    cfg = _resolve_site_config(site_id, site_config=site_config, site_config_path=site_config_path)
-    paths = LocalDataProvider._normalize_paths(files)
+    clean_site = _validate_site_id(site_id)
+    allowed_root = _resolve_allowed_data_root(allowed_data_root)
+    paths = _validate_and_normalize_files(files, allowed_root, label="box_files")
+    cfg = _resolve_site_config(clean_site, site_config=site_config, site_config_path=site_config_path)
     raw_df = _read_raw_with_sha(paths, "box", sort_by_mtime=sort_by_mtime)
 
     if raw_df.empty:
         return coerce_box_daily_dtypes(pd.DataFrame())
 
-    allowed = _allowed_domains(cfg, site_id)
+    allowed = _allowed_domains(cfg, clean_site)
     work = raw_df[raw_df["Domain"].isin(allowed) & raw_df["Type"].isin(["pc", "mob"])].copy()
     if work.empty:
         return coerce_box_daily_dtypes(pd.DataFrame())
@@ -217,7 +294,7 @@ def build_box_daily(
     ts_ingested = ingested_at or datetime.now(timezone.utc).isoformat()
     out = pd.DataFrame(
         {
-            "site_id": site_id,
+            "site_id": clean_site,
             "date": work["date_dt"].map(lambda d: d.isoformat()),
             "device": work["Type"].astype(str),
             "box_id": box_ids,
@@ -261,16 +338,19 @@ def build_site_daily(
     site_config_path: Optional[Union[Path, str]] = None,
     sort_by_mtime: bool = False,
     ingested_at: Optional[str] = None,
+    allowed_data_root: Optional[Union[Path, str]] = None,
 ) -> pd.DataFrame:
     """Build a normalized site_daily DataFrame from raw Website Overview export files."""
-    cfg = _resolve_site_config(site_id, site_config=site_config, site_config_path=site_config_path)
-    paths = LocalDataProvider._normalize_paths(files)
+    clean_site = _validate_site_id(site_id)
+    allowed_root = _resolve_allowed_data_root(allowed_data_root)
+    paths = _validate_and_normalize_files(files, allowed_root, label="web_files")
+    cfg = _resolve_site_config(clean_site, site_config=site_config, site_config_path=site_config_path)
     raw_df = _read_raw_with_sha(paths, "web", sort_by_mtime=sort_by_mtime)
 
     if raw_df.empty:
         return coerce_site_daily_dtypes(pd.DataFrame())
 
-    allowed = _allowed_domains(cfg, site_id)
+    allowed = _allowed_domains(cfg, clean_site)
     work = raw_df[raw_df["Domain"].isin(allowed) & raw_df["Type"].isin(["pc", "mob", "others"])].copy()
     if work.empty:
         return coerce_site_daily_dtypes(pd.DataFrame())
@@ -278,7 +358,7 @@ def build_site_daily(
     ts_ingested = ingested_at or datetime.now(timezone.utc).isoformat()
     out = pd.DataFrame(
         {
-            "site_id": site_id,
+            "site_id": clean_site,
             "date": work["date_dt"].map(lambda d: d.isoformat()),
             "device": work["Type"].astype(str),
             "pageviews": _numeric_col_or_nan(work, "Pageview").values,
@@ -312,26 +392,47 @@ def ingest_to_csv(
     store_root: Optional[Union[Path, str]] = None,
     site_config: Optional[SiteConfig] = None,
     site_config_path: Optional[Union[Path, str]] = None,
+    allowed_data_root: Optional[Union[Path, str]] = None,
 ) -> IngestReport:
     """Ingest raw Website and/or Box Rec files into data/store/<site_id>/*.csv (idempotent)."""
+    clean_site = _validate_site_id(site_id)
     if data_dir is not None and (web_files is not None or box_files is not None):
         raise ValueError("Chỉ truyền data_dir HOẶC (web_files / box_files), không truyền cả hai.")
     if data_dir is None and web_files is None and box_files is None:
         raise ValueError("Phải truyền data_dir hoặc ít nhất một trong web_files / box_files.")
 
-    cfg = _resolve_site_config(site_id, site_config=site_config, site_config_path=site_config_path)
-    drop_threshold = cfg.thresholds.quality_gate_limits.last_day_drop_warn
+    allowed_root = _resolve_allowed_data_root(allowed_data_root)
 
     if data_dir is not None:
-        web_paths, box_paths = LocalDataProvider._discover_in_dir(Path(data_dir))
+        safe_data_dir = _validate_path_within_root(data_dir, allowed_root, label="data_dir")
+        discovered_web, discovered_box = LocalDataProvider._discover_in_dir(safe_data_dir)
+        web_paths = [
+            _validate_path_within_root(p, allowed_root, label="web_files")
+            for p in discovered_web
+        ]
+        box_paths = [
+            _validate_path_within_root(p, allowed_root, label="box_files")
+            for p in discovered_box
+        ]
         sort_by_mtime = True
     else:
-        web_paths = LocalDataProvider._normalize_paths(web_files) if web_files is not None else []
-        box_paths = LocalDataProvider._normalize_paths(box_files) if box_files is not None else []
+        web_paths = (
+            _validate_and_normalize_files(web_files, allowed_root, label="web_files")
+            if web_files is not None
+            else []
+        )
+        box_paths = (
+            _validate_and_normalize_files(box_files, allowed_root, label="box_files")
+            if box_files is not None
+            else []
+        )
         sort_by_mtime = False
 
+    cfg = _resolve_site_config(clean_site, site_config=site_config, site_config_path=site_config_path)
+    drop_threshold = cfg.thresholds.quality_gate_limits.last_day_drop_warn
+
     resolved_root = Path(store_root) if store_root is not None else DEFAULT_STORE_ROOT
-    store_dir = get_store_dir(site_id, store_root=resolved_root)
+    store_dir = get_store_dir(clean_site, store_root=resolved_root)
     store_dir.mkdir(parents=True, exist_ok=True)
 
     ts_ingested = datetime.now(timezone.utc).isoformat()
@@ -347,16 +448,17 @@ def ingest_to_csv(
     if box_paths:
         target_box_path = store_dir / "box_daily.csv"
         new_box_df = build_box_daily(
-            site_id,
+            clean_site,
             box_paths,
             site_config=cfg,
             sort_by_mtime=sort_by_mtime,
             ingested_at=ts_ingested,
+            allowed_data_root=allowed_root,
         )
         box_rows_ingested = int(len(new_box_df))
 
         if target_box_path.exists():
-            existing_box_df = load_box_daily(site_id, store_root=resolved_root)
+            existing_box_df = load_box_daily(clean_site, store_root=resolved_root)
             combined_box = pd.concat([existing_box_df, new_box_df], ignore_index=True)
             before_dedup = len(combined_box)
             merged_box = combined_box.drop_duplicates(
@@ -391,16 +493,17 @@ def ingest_to_csv(
     if web_paths:
         target_site_path = store_dir / "site_daily.csv"
         new_site_df = build_site_daily(
-            site_id,
+            clean_site,
             web_paths,
             site_config=cfg,
             sort_by_mtime=sort_by_mtime,
             ingested_at=ts_ingested,
+            allowed_data_root=allowed_root,
         )
         site_rows_ingested = int(len(new_site_df))
 
         if target_site_path.exists():
-            existing_site_df = load_site_daily(site_id, store_root=resolved_root)
+            existing_site_df = load_site_daily(clean_site, store_root=resolved_root)
             combined_site = pd.concat([existing_site_df, new_site_df], ignore_index=True)
             before_dedup = len(combined_site)
             merged_site = combined_site.drop_duplicates(
@@ -424,7 +527,7 @@ def ingest_to_csv(
     date_max = max(all_dates) if all_dates else None
 
     return IngestReport(
-        site_id=site_id,
+        site_id=clean_site,
         store_dir=str(store_dir),
         box_daily_path=box_daily_path,
         site_daily_path=site_daily_path,

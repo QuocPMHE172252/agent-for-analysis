@@ -753,6 +753,7 @@ class AnalystAgentRunner:
                     data_dir=safe_dir,
                     store_root=self.store_root,
                     site_config=site_cfg,
+                    allowed_data_root=self.root_dir / "data",
                 )
                 ingest_ms = (time.perf_counter() - t0) * 1000.0
             else:

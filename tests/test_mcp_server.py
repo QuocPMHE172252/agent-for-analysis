@@ -174,7 +174,7 @@ def test_mcp_plot_chart_reset_ledger_security_and_e2e_memo_embed(tmp_path: Path)
     from report_agent import mcp_server
 
     # 1. Seed old ledger entry, then verify get_schema(reset_ledger=True) resets to c-0001
-    mcp_server.reset_session_ledger(session_id="pre-reset")
+    mcp_server.reset_session_ledger()
     old_calc = mcp_server.calc(expression="1 + 1")
     assert old_calc["status"] == "ok"
     assert old_calc["call_id"] == "c-0001"

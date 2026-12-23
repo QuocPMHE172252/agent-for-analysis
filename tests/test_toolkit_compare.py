@@ -259,12 +259,14 @@ def test_get_site_context_yaml_fallback_and_markdown_override(tmp_path: Path):
 
 
 def test_mcp_new_tools_shared_ledger_save_and_security(tmp_path: Path):
-    mcp_server.reset_session_ledger(session_id="pytest-mcp-session")
+    sid = "pytest-mcp-session"
+    mcp_server.reset_session_ledger(session_id=sid)
 
-    r1 = mcp_server.get_schema(site_id="thanhnien")
+    r1 = mcp_server.get_schema(site_id="thanhnien", session_id=sid)
     r2 = mcp_server.query_data(
         site_id="thanhnien",
         sql="SELECT device, SUM(clicks) AS c FROM box_daily WHERE is_detail = true GROUP BY device ORDER BY device",
+        session_id=sid,
     )
     r3 = mcp_server.compare_periods(
         site_id="thanhnien",
@@ -274,6 +276,7 @@ def test_mcp_new_tools_shared_ledger_save_and_security(tmp_path: Path):
         b_to=W2_TO,
         device="mob",
         box_ids=["foryou2"],
+        session_id=sid,
     )
     r4 = mcp_server.decompose_change(
         site_id="thanhnien",
@@ -282,9 +285,10 @@ def test_mcp_new_tools_shared_ledger_save_and_security(tmp_path: Path):
         b_from=W2_FROM,
         b_to=W2_TO,
         device="mob",
+        session_id=sid,
     )
-    r5 = mcp_server.calc(expression="round(27099.57 - 28705.71, 2)", inputs=[r2["call_id"]])
-    r6 = mcp_server.get_site_context(site_id="thanhnien")
+    r5 = mcp_server.calc(expression="round(27099.57 - 28705.71, 2)", inputs=[r2["call_id"]], session_id=sid)
+    r6 = mcp_server.get_site_context(site_id="thanhnien", session_id=sid)
 
     for r in (r1, r2, r3, r4, r5, r6):
         assert r["status"] == "ok"
@@ -298,15 +302,15 @@ def test_mcp_new_tools_shared_ledger_save_and_security(tmp_path: Path):
         "c-0006",
     ]
 
-    saved_path = mcp_server.save_session_ledger(str(tmp_path / "tool_ledger.json"))
+    saved_path = mcp_server.save_session_ledger(str(tmp_path / "tool_ledger.json"), session_id=sid)
     assert saved_path.exists()
     reloaded = ToolLedger.load(saved_path)
-    assert reloaded.session_id == "pytest-mcp-session"
+    assert reloaded.session_id == sid
     assert len(reloaded.entries) == 6
     assert reloaded.contains_value(-1606.14, tol=1e-6)
 
     # Path traversal blocked cleanly on MCP tools
-    bad = mcp_server.query_data(site_id="../evil", sql="SELECT 1")
+    bad = mcp_server.query_data(site_id="../evil", sql="SELECT 1", session_id=sid)
     assert bad["status"] == "error"
     assert bad["error_type"] == "ValueError"
 

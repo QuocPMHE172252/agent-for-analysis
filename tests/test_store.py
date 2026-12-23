@@ -179,7 +179,7 @@ def test_unmapped_boxes_preserved_and_labeled(golden_raw_frames, tmp_path: Path)
     sample.to_csv(syn_csv, index=False, encoding="utf-8-sig")
 
     syn_store = tmp_path / "syn_store"
-    ingest_to_csv("thanhnien", box_files=[syn_csv], store_root=syn_store)
+    ingest_to_csv("thanhnien", box_files=[syn_csv], store_root=syn_store, allowed_data_root=tmp_path)
     syn_df = load_box_daily("thanhnien", store_root=syn_store)
     assert len(syn_df) == 2
     assert set(syn_df["box_id"].tolist()) == {"unmapped"}
@@ -209,7 +209,13 @@ def test_partial_history_under_14_days_and_missing_date_coverage(golden_raw_fram
     b_sub.to_csv(b_file, index=False, encoding="utf-8-sig")
 
     store_3d = tmp_path / "store_3d"
-    ingest_to_csv("thanhnien", web_files=[w_file], box_files=[b_file], store_root=store_3d)
+    ingest_to_csv(
+        "thanhnien",
+        web_files=[w_file],
+        box_files=[b_file],
+        store_root=store_3d,
+        allowed_data_root=tmp_path,
+    )
     cov_3d = get_coverage("thanhnien", store_root=store_3d)
     assert cov_3d.has_box_daily is True
     assert cov_3d.has_site_daily is True
@@ -227,7 +233,7 @@ def test_partial_history_under_14_days_and_missing_date_coverage(golden_raw_fram
     b_gap.to_csv(b_gap_file, index=False, encoding="utf-8-sig")
 
     store_gap = tmp_path / "store_gap"
-    ingest_to_csv("thanhnien", box_files=[b_gap_file], store_root=store_gap)
+    ingest_to_csv("thanhnien", box_files=[b_gap_file], store_root=store_gap, allowed_data_root=tmp_path)
     cov_gap = get_coverage("thanhnien", store_root=store_gap)
     assert cov_gap.box_min_date == "2026-11-02"
     assert cov_gap.box_max_date == "2026-11-05"
@@ -278,7 +284,13 @@ def test_repository_filters_dtypes_and_partial_day_flag(golden_raw_frames, tmp_p
     b_partial.to_csv(pb_file, index=False, encoding="utf-8-sig")
 
     partial_store = tmp_path / "partial_store"
-    ingest_to_csv("thanhnien", web_files=[pw_file], box_files=[pb_file], store_root=partial_store)
+    ingest_to_csv(
+        "thanhnien",
+        web_files=[pw_file],
+        box_files=[pb_file],
+        store_root=partial_store,
+        allowed_data_root=tmp_path,
+    )
 
     b_p = load_box_daily("thanhnien", store_root=partial_store)
     w_p = load_site_daily("thanhnien", include_others=False, store_root=partial_store)

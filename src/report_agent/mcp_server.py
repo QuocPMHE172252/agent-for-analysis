@@ -16,7 +16,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 
@@ -35,7 +35,12 @@ from report_agent.memo import (
     write_run_summary,
 )
 from report_agent.render.memo_docx import render_memo_docx
-from report_agent.session import DEFAULT_SESSION_TTL_SECONDS, SessionManager, SessionState
+from report_agent.session import (
+    DEFAULT_SESSION_ID,
+    DEFAULT_SESSION_TTL_SECONDS,
+    SessionManager,
+    SessionState,
+)
 from report_agent.store.ingest import ingest_to_csv
 from report_agent.store.repository import get_coverage as store_get_coverage
 from report_agent.toolkit import (
@@ -57,8 +62,8 @@ _RUN_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 _API_KEY_RE = re.compile(r"AIza[0-9A-Za-z\-_]{20,}")
 _STDOUT_REDIRECT_LOCK = threading.Lock()
 _SESSION_MANAGER = SessionManager(ttl_seconds=DEFAULT_SESSION_TTL_SECONDS)
-_DEFAULT_SESSION_LOCK = threading.RLock()
-_ACTIVE_DEFAULT_SESSION_ID = "default"
+_TRANSPORT_MODE_LOCK = threading.RLock()
+_CURRENT_TRANSPORT: Literal["stdio", "streamable-http"] = "stdio"
 _IMG_EMBED_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
 _DEFAULT_STORE_ROOT = ROOT_DIR / "data" / "store"
 _DEFAULT_LEDGER_DIR = ROOT_DIR / "out" / "mcp_sessions"
@@ -237,29 +242,130 @@ def list_sites(out_dir: str = "out") -> dict[str, Any]:
     return _run_with_stderr_stdout(_impl)
 
 
-def _resolve_session_id(session_id: Optional[str]) -> str:
+def get_transport_mode() -> Literal["stdio", "streamable-http"]:
+    """Return the active MCP transport mode ('stdio' or 'streamable-http')."""
+    with _TRANSPORT_MODE_LOCK:
+        return _CURRENT_TRANSPORT
+
+
+def set_transport_mode(transport: Literal["stdio", "streamable-http"]) -> None:
+    """Set the active MCP transport mode used for session isolation enforcement."""
+    global _CURRENT_TRANSPORT
+    if transport not in ("stdio", "streamable-http"):
+        raise ValueError(f"Transport không hợp lệ: '{transport}'.")
+    with _TRANSPORT_MODE_LOCK:
+        _CURRENT_TRANSPORT = transport
+
+
+def _extract_session_id_from_context(ctx: Optional[Context] = None) -> Optional[str]:
+    """Extract transport/request session identifier from FastMCP Context when available."""
+    active_ctx = ctx
+    if active_ctx is None:
+        try:
+            active_ctx = mcp.get_context()
+        except Exception:
+            return None
+    if active_ctx is None:
+        return None
+
+    try:
+        req_ctx = active_ctx.request_context
+    except (ValueError, LookupError, AttributeError):
+        return None
+    if req_ctx is None:
+        return None
+
+    # 1. Streamable HTTP request headers (e.g. Mcp-Session-Id / X-Session-Id)
+    req = getattr(req_ctx, "request", None)
+    if req is not None:
+        headers = getattr(req, "headers", None)
+        if headers is not None:
+            lowered_headers: dict[str, str] = {}
+            if hasattr(headers, "items"):
+                for k, v in headers.items():
+                    if k is not None and v is not None:
+                        lowered_headers[str(k).strip().lower()] = str(v).strip()
+            for header_name in ("mcp-session-id", "x-mcp-session-id", "x-session-id"):
+                val = lowered_headers.get(header_name, "")
+                if val:
+                    return val
+        req_sid = getattr(req, "session_id", None)
+        if isinstance(req_sid, str) and req_sid.strip():
+            return req_sid.strip()
+
+    # 2. MCP request _meta fields (session_id / client_id)
+    meta = getattr(req_ctx, "meta", None)
+    if meta is not None:
+        for attr in ("session_id", "client_id"):
+            val = getattr(meta, attr, None)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        extra = getattr(meta, "model_extra", None)
+        if isinstance(extra, dict):
+            for key in ("session_id", "client_id"):
+                val = extra.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        if isinstance(meta, dict):
+            for key in ("session_id", "client_id"):
+                val = meta.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+
+    # 3. Explicit transport session attribute on underlying session object
+    session_obj = getattr(req_ctx, "session", None)
+    if session_obj is not None:
+        for attr in ("mcp_session_id", "session_id"):
+            val = getattr(session_obj, attr, None)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+
+    return None
+
+
+def _resolve_session_id(
+    session_id: Optional[str],
+    *,
+    ctx: Optional[Context] = None,
+) -> str:
+    """Resolve logical session_id.
+
+    - Explicit non-blank `session_id` always takes precedence.
+    - Otherwise tries extracting from FastMCP request Context (headers/meta/session).
+    - In `streamable-http` mode, missing both explicit `session_id` and transport context
+      raises ValueError (never falls back to a shared 'default' session).
+    - In single-user `stdio` mode, falls back to immutable `'default'`.
+    """
     if session_id is not None and str(session_id).strip():
         return str(session_id).strip()
-    with _DEFAULT_SESSION_LOCK:
-        return _ACTIVE_DEFAULT_SESSION_ID
+    ctx_sid = _extract_session_id_from_context(ctx)
+    if ctx_sid:
+        return ctx_sid
+    if get_transport_mode() == "streamable-http":
+        raise ValueError(
+            "Chế độ streamable-http yêu cầu truyền tham số `session_id` hoặc header "
+            "`Mcp-Session-Id` hợp lệ (không được fallback về session 'default' dùng chung)."
+        )
+    return DEFAULT_SESSION_ID
 
 
 def get_session_state(session_id: Optional[str] = None) -> SessionState:
-    """Return the active SessionState for the given session_id (defaults to active default session)."""
+    """Return the active SessionState for the given session_id (defaults to 'default' on stdio)."""
     return _SESSION_MANAGER.get_or_create(_resolve_session_id(session_id))
 
 
 def get_session_ledger(session_id: Optional[str] = None) -> ToolLedger:
-    """Return the active MCP session ToolLedger instance (backward-compatible default session)."""
+    """Return the active MCP session ToolLedger instance (defaults to 'default' on stdio)."""
     return _SESSION_MANAGER.get_or_create(_resolve_session_id(session_id)).ledger
 
 
 def reset_session_ledger(session_id: Optional[str] = None) -> ToolLedger:
-    """Reset only the specified MCP session ToolLedger; updates default alias for legacy callers."""
-    global _ACTIVE_DEFAULT_SESSION_ID
-    target_sid = str(session_id).strip() if (session_id is not None and str(session_id).strip()) else "default"
-    with _DEFAULT_SESSION_LOCK:
-        _ACTIVE_DEFAULT_SESSION_ID = target_sid
+    """Reset only the specified MCP session ToolLedger without mutating any default alias."""
+    target_sid = (
+        str(session_id).strip()
+        if (session_id is not None and str(session_id).strip())
+        else DEFAULT_SESSION_ID
+    )
     return _SESSION_MANAGER.reset(target_sid).ledger
 
 
@@ -488,6 +594,7 @@ def ingest_data(
             web_files=safe_web,
             box_files=safe_box,
             store_root=_DEFAULT_STORE_ROOT,
+            allowed_data_root=ROOT_DIR / "data",
         )
         return {
             "status": "ok",
@@ -681,6 +788,7 @@ def save_memo(
         if not markdown or not markdown.strip():
             raise ValueError("Nội dung markdown của memo rỗng.")
 
+        resolved_sid = _resolve_session_id(session_id)
         out_base = _resolve_path(out_dir, "out")
         clean_run_id = _resolve_memo_run_id(clean_site, run_id)
 
@@ -695,7 +803,7 @@ def save_memo(
 
         cfg_path = ROOT_DIR / "knowledge" / "sites" / f"{clean_site}.yaml"
         site_cfg = load_site_config(cfg_path) if cfg_path.exists() else None
-        session = _SESSION_MANAGER.get_or_create(_resolve_session_id(session_id))
+        session = _SESSION_MANAGER.get_or_create(resolved_sid)
 
         # 1 & 2. Persist ledger and run lint_executive + verify_numbers BEFORE writing memo.md / memo.docx
         with session.lock:
@@ -974,6 +1082,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     args = build_arg_parser().parse_args(argv)
+    set_transport_mode(args.transport)
     mcp.settings.host = args.host
     mcp.settings.port = int(args.port)
     mcp.run(transport=args.transport)
