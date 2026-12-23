@@ -1237,3 +1237,131 @@ def test_phase3_exhausting_calc_steps_triggers_tool_free_finalization_turn(tmp_p
     assert seen_final_tools == [[]]
 
 
+# ---------------------------------------------------------------------------
+# 6. Step 1 (P0): Phase 3 Synthesis Prompts — Executive 7 Sections & Rich Context
+# ---------------------------------------------------------------------------
+
+
+def test_phase3_synthesis_prompts_include_executive_7_sections_and_rich_payload(tmp_path: Path):
+    """Verify Phase 3 synthesis system_prompt (7 Executive sections + 6-col table) and rich user_payload."""
+    captured: dict[str, object] = {}
+
+    def _p2_finish(messages, tools, system_prompt):
+        all_aids = _all_anomalies_from_messages(messages)
+        return LLMResponse(
+            content="Chốt điều tra.",
+            tool_calls=[
+                ToolCallRequest(
+                    id="tc_fin",
+                    name="finish_investigation",
+                    arguments={
+                        "summary_findings": "Đã kiểm tra phân kỳ PC/Mobile và đột biến ngày 12/11.",
+                        "resolved_anomalies": [
+                            {"anomaly_id": aid, "status": "verified", "evidence_call_ids": ["c-0001"]}
+                            for aid in all_aids
+                        ],
+                    },
+                )
+            ],
+            prompt_tokens=150,
+            completion_tokens=60,
+        )
+
+    def _p3_capture_and_emit(messages, tools, system_prompt):
+        captured["system_prompt"] = system_prompt
+        captured["user_prompt"] = str(messages[0]["content"])
+        captured["payload"] = _extract_json_payload_from_user_message(str(messages[0]["content"]))
+        return LLMResponse(
+            content=_make_clean_memo_template([]).replace(
+                "Dành cho bạn - top giữ mạch đọc đạt 61.38%",
+                "Dành cho bạn - top ghi nhận biến động nổi bật theo ngày",
+            ),
+            prompt_tokens=300,
+            completion_tokens=200,
+        )
+
+    mock_llm = MockLLMClient([_p2_finish, _p3_capture_and_emit])
+    runner = AnalystAgentRunner(mock_llm, store_root=GOLDEN_STORE_ROOT)
+    outcome = runner.run(
+        site_id="thanhnien",
+        a_from=W1_FROM,
+        a_to=W1_TO,
+        b_from=W2_FROM,
+        b_to=W2_TO,
+        run_id="step1_synthesis_prompt_parity",
+        out_dir=tmp_path,
+        export_docx=False,
+    )
+    assert outcome.status == "published", outcome
+
+    sys_prompt = str(captured["system_prompt"])
+    # 7 Executive required sections + title format + Appendix UI context + placeholders
+    for required_fragment in (
+        "# Weekly Analyst Memo — Báo Thanh Niên (02/11–15/11/2026)",
+        "## Headline",
+        "[SỐ LIỆU]",
+        "[ƯU TIÊN HÀNH ĐỘNG]",
+        "## Mốc neo tổng quan 60 giây",
+        "{{BASELINE_SCORECARD_TABLE}}",
+        "## Phát hiện chính",
+        "### Phát hiện 1",
+        "### Phát hiện 2",
+        "### Phát hiện 3",
+        "**Giả thuyết:**",
+        "**Kiểm chứng:**",
+        "## Bảng giao việc tuần",
+        "| Ưu tiên | Hạng mục việc cụ thể | Bộ phận đầu mối | Tên cá nhân | Hạn chốt đề xuất | Tiêu chí xong |",
+        "## Đã kiểm tra nhưng không đáng lo",
+        "## Câu hỏi cần người trả lời",
+        "[CẦN XÁC NHẬN]",
+        "## Phụ lục",
+        "### Ngữ cảnh vị trí & vai trò box",
+        "user-box-days, không phải người dùng độc nhất",
+        "CTR ≥ 2.00%, CTP ≥ 10.00%",
+        "< 50 click/ngày",
+        "{{APPENDIX_TABLES}}",
+    ):
+        assert required_fragment in sys_prompt, f"Thiếu mục/quy ước bắt buộc trong system_prompt: {required_fragment}"
+
+    payload = captured["payload"]
+    assert isinstance(payload, dict)
+
+    # Required rich fields in user_payload
+    for key in (
+        "decomposition",
+        "anomalies_detail",
+        "ui_status",
+        "site_context_excerpt",
+        "thresholds",
+        "baseline_scorecard",
+        "box_kpis",
+        "charts_created",
+        "recent_memos_summary",
+    ):
+        assert key in payload, f"Thiếu trường '{key}' trong user_payload Pha 3"
+
+    assert payload["ui_status"] == {"pc": "verified", "mob": "unknown"}
+    assert payload["thresholds"] == {
+        "ctr_good": 2.0,
+        "ctp_good": 10.0,
+        "min_click_per_day": 50,
+    }
+    assert isinstance(payload["site_context_excerpt"], str)
+    assert len(payload["site_context_excerpt"]) > 0
+    assert len(payload["site_context_excerpt"]) <= 1800
+
+    decomp = payload["decomposition"]
+    assert isinstance(decomp, dict) and {"mob", "pc"}.issubset(decomp.keys())
+    anomalies_detail = payload["anomalies_detail"]
+    assert isinstance(anomalies_detail, dict)
+    assert "structural_gaps_and_opportunity_sizing" in anomalies_detail
+    assert "single_day_spikes" in anomalies_detail
+
+    box_kpis = payload["box_kpis"]
+    assert isinstance(box_kpis, dict) and {"mob", "pc"}.issubset(box_kpis.keys())
+    assert len(box_kpis["mob"]) > 0
+    assert "click_per_day_delta" in box_kpis["mob"][0]
+    assert "robust_summary_vi" in box_kpis["mob"][0]
+
+
+

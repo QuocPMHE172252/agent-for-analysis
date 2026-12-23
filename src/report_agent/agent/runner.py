@@ -260,6 +260,63 @@ def _populate_anomalies_queue(snapshot_data: dict[str, Any]) -> list[AnomalyTask
     return tasks
 
 
+def _format_period_range_vn(a_from: str, b_to: str) -> str:
+    """Format ISO date range (a_from, b_to) as compact Vietnamese range dd/mm–dd/mm/YYYY."""
+    m_a = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", str(a_from).strip())
+    m_b = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", str(b_to).strip())
+    if not m_a or not m_b:
+        return f"{a_from}–{b_to}"
+    ya, ma, da = m_a.groups()
+    yb, mb, db = m_b.groups()
+    if ya == yb:
+        return f"{da}/{ma}–{db}/{mb}/{yb}"
+    return f"{da}/{ma}/{ya}–{db}/{mb}/{yb}"
+
+
+def _compact_box_kpis(snapshot_data: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Extract concise per-box KPIs (delta click/ngày, CTR/CTP, Exit View, robust_summary_vi) for Phase 3."""
+    app = snapshot_data.get("appendix_tables") or {}
+    fields = (
+        "display_label",
+        "source_type",
+        "views_per_day",
+        "view_share_pct",
+        "clicks_per_day",
+        "click_per_day_delta",
+        "click_wow_pct",
+        "ctr_pct",
+        "ctp_pct",
+        "ctp_wow_pct",
+        "exit_view_pct",
+        "contrib_pp",
+        "eligible_for_wow",
+        "robust",
+        "robust_summary_vi",
+    )
+    out: dict[str, list[dict[str, Any]]] = {}
+    for dev, key in (("mob", "rows_mob"), ("pc", "rows_pc")):
+        rows = app.get(key) or []
+        out[dev] = [
+            {f: r.get(f) for f in fields if f in r}
+            for r in rows
+            if isinstance(r, dict)
+        ]
+    return out
+
+
+def _extract_min_click_per_day(site_cfg: SiteConfig) -> Union[int, dict[str, int]]:
+    min_cpd_by_dev = {
+        dev: int(cfg.min_click_per_day)
+        for dev, cfg in site_cfg.thresholds.min_volume_for_wow.items()
+    }
+    unique_vals = sorted(set(min_cpd_by_dev.values()))
+    if len(unique_vals) == 1:
+        return unique_vals[0]
+    if min_cpd_by_dev:
+        return min_cpd_by_dev
+    return 50
+
+
 def _build_appendix_block(snapshot_data: dict[str, Any]) -> str:
     app = snapshot_data.get("appendix_tables") or {}
     parts: list[str] = []
@@ -403,18 +460,84 @@ class AnalystAgentRunner:
         site_cfg: SiteConfig,
         snapshot_data: dict[str, Any],
         recent_memos: Optional[list[dict[str, Any]]] = None,
+        site_ctx_text: str = "",
     ) -> tuple[str, str]:
+        period_vn = _format_period_range_vn(state.a_from, state.b_to)
+        ctr_good = float(site_cfg.thresholds.ctr_good)
+        ctp_good = float(site_cfg.thresholds.ctp_good)
+        min_click_per_day = _extract_min_click_per_day(site_cfg)
+        if isinstance(min_click_per_day, dict):
+            min_cpd_label = "/".join(
+                f"{dev.upper()}: {val}" for dev, val in sorted(min_click_per_day.items())
+            )
+        else:
+            min_cpd_label = str(min_click_per_day)
+
         box_lines = [
-            f"- `{b.box_id}` -> {b.short_name or b.display_name} (`{b.source_type}`, `{b.exit_semantics}`)"
+            f"- `{b.box_id}` -> {b.short_name or b.display_name} "
+            f"(đầy đủ: {b.display_name}; nguồn `{b.source_type}`, `{b.exit_semantics}`)"
             for b in site_cfg.registry.boxes
         ]
+        box_lines.append("- `cross_device_known` -> Cross-device (đã biết)")
+
         system_prompt = (
             f"Bạn là Executive Analyst Agent (Pha 3 — Tổng hợp Memo) cho `{site_cfg.metadata.site_display_name}`.\n"
-            "Viết phần thân Weekly Analyst Memo bằng Markdown tiếng Việt súc tích (≤ 1,200 từ trước Phụ lục):\n"
-            "- Dùng placeholder `{{BASELINE_SCORECARD_TABLE}}` ngay dưới `## Headline` để hệ thống chèn bảng Scorecard 2x7 chuẩn.\n"
-            "- Dùng placeholder `{{APPENDIX_TABLES}}` ở mục `## Phụ lục` để hệ thống chèn trọn bảng KPI 11 cột Mobile/PC + footnotes chuẩn.\n"
-            "- CẤM in mã `(c-000X)`, `box_id` thô, cờ kỹ thuật (`is_partial_day`, `insufficient_history`, `unknown`), hoặc số chưa có trong ToolLedger.\n"
-            "- Nếu `recent_memos_summary` có dữ liệu kỳ trước, hãy đối chiếu ngắn gọn các đầu việc P0/P1 kỳ trước (nếu có) để theo dõi tiến độ và tránh lặp khuyến nghị cũ không có cập nhật.\n"
+            "Hãy viết trọn bản Weekly Analyst Memo gửi lãnh đạo bằng Markdown tiếng Việt súc tích, chuẩn đọc 3 phút "
+            "(phần thân từ `Headline` đến hết `Câu hỏi cần người trả lời`, trước `## Phụ lục`, tối đa ≤ 1,200 từ).\n\n"
+            "### KHUNG CẤU TRÚC EXECUTIVE 7 MỤC BẮT BUỘC (giữ đúng thứ tự & tiêu đề)\n"
+            f"0. Tiêu đề chính: `# Weekly Analyst Memo — {site_cfg.metadata.site_display_name} ({period_vn})`\n"
+            "1. `## Headline`: Đúng **2 bullet bắt buộc** để hệ thống xuất Callout Box `#F4F7FA` chuẩn:\n"
+            "   - `- [SỐ LIỆU] ...` (bức tranh chính & độ lớn `click/ngày` làm tròn số nguyên + `%`, ≤ 35 từ).\n"
+            "   - `- [ƯU TIÊN HÀNH ĐỘNG] ...` (hành động ưu tiên số 1 trong tuần, ≤ 30 từ).\n"
+            "2. `## Mốc neo tổng quan 60 giây`:\n"
+            "   - Đặt nguyên văn placeholder `{{BASELINE_SCORECARD_TABLE}}` ngay dưới tiêu đề để hệ thống chèn bảng Scorecard 2×7 chuẩn.\n"
+            "   - Ngay bên dưới bảng viết đúng **2–3 bullet siêu gọn** (≤ 30 từ/bullet): **Đầu kéo**, **Điểm nghẽn cấu trúc**, "
+            "và **Giữ mạch đọc & phạm vi dữ liệu** (ghi nhận giới hạn nếu kho dữ liệu mới phủ 14 ngày).\n"
+            "3. `## Phát hiện chính` gồm đúng **3 tiểu mục**: `### Phát hiện 1: ...`, `### Phát hiện 2: ...`, `### Phát hiện 3: ...`:\n"
+            "   - Phân bổ trọng tâm dựa trên bằng chứng thực: (1) Phân kỳ nền tảng / bức tranh tổng & tự phản biện ALG vs BTV/Stream/PV nền "
+            "(KHÔNG quy kết riêng cho ALG khi cả BTV và ALG cùng giảm); (2) Đột biến đơn ngày (dùng leave-one-out từ `robust_summary_vi`) "
+            "/ box kéo mạnh nhất theo `click_per_day_delta` & `contrib_pp`; (3) Cơ hội cấu trúc & Opportunity Sizing (kịch bản bảo thủ 25%–50% "
+            "và trần lý thuyết từ `anomalies_detail`, ghi rõ là ước tính tiềm năng, không phải cam kết) trên thiết bị có UI đã xác minh.\n"
+            "   - Mỗi phát hiện tối đa 3–4 bullet ngắn (≤ 40 từ/bullet; CẤM nhồi `>= 8` con số vào 1 bullet văn xuôi).\n"
+            "   - Mỗi phát hiện mở đầu bằng `[SỐ LIỆU]` (chỉ gắn ở ý mở đầu chính của từng phát hiện, không lặp cơ học ở các bullet nối tiếp).\n"
+            "   - Chèn trực tiếp nguyên văn `markdown_embed` từ `charts_created` vào đúng phát hiện tương ứng, kèm 1 dòng chú thích ngắn in nghiêng "
+            "(không lặp nguyên văn tiêu đề xanh đã nằm trong ảnh PNG).\n"
+            "   - Kết thúc mỗi phát hiện bằng câu văn 2 vế tự nhiên: `**Giả thuyết:** ... **Kiểm chứng:** ...` "
+            "(cấm dùng chuỗi cụt `Ủng hộ: ... Chưa đủ: ... Kiểm chứng: ...`).\n"
+            "4. `## Bảng giao việc tuần`:\n"
+            "   - Đúng **1 bảng duy nhất gồm 6 cột**:\n"
+            "     `| Ưu tiên | Hạng mục việc cụ thể | Bộ phận đầu mối | Tên cá nhân | Hạn chốt đề xuất | Tiêu chí xong |`\n"
+            "   - Gồm **5–6 dòng** cân bằng **2 làn rõ ràng**:\n"
+            "     - **Làn P0 (Điều tra & Xác minh tuần này — Thứ Ba–Thứ Tư, 2–3 dòng):** xuất log click/view theo giờ ngày đột biến & top bài chi phối "
+            "(`BI / Tracking`); đối chiếu lịch release/tracking/biên tập & xác minh sơ đồ UI trên thiết bị chưa xác minh (`Product / Frontend`).\n"
+            "     - **Làn P1/P2 (Tối ưu Sản phẩm / UX / Thuật toán vào Sprint — Thứ Sáu / Sprint tới, 2–3 dòng):** đề xuất cụ thể cho điểm nghẽn cấu trúc "
+            "trên thiết bị đã xác minh UI (`RecSys / Biên tập`, `Product / Frontend`), luôn tôn trọng mọi ràng buộc doanh thu/quảng cáo trong `site_context` "
+            "(cấm đề xuất xóa/giảm banner QC).\n"
+            "5. `## Đã kiểm tra nhưng không đáng lo`: **2–3 bullet ngắn** (box lưu lượng nền nhỏ `n/m`, box giữ mạch đọc giữa bài — diễn giải tỷ lệ tiếp tục đọc "
+            "nếu đã tính qua `calc`/ToolLedger, biến động nhỏ chưa bền, và ghi nhận phạm vi dữ liệu không thiếu ngày nào trong kỳ nhưng mới phủ 14 ngày).\n"
+            "6. `## Câu hỏi cần người trả lời`: Đúng **1–2 câu hỏi** gắn `[CẦN XÁC NHẬN]` dành riêng cho Lãnh đạo / Ban Biên tập "
+            "(CẤM chép lại nguyên văn các dòng P0 trong Bảng giao việc tuần; CẤM nhồi `>= 3` con số `%` trong mục Câu hỏi).\n"
+            "7. `## Phụ lục`:\n"
+            "   - Dòng giải thích ký hiệu chuẩn khớp cấu hình site: "
+            f"`pp = điểm phần trăm; n/m = chưa đủ ngưỡng tính biến động tuần (< {min_cpd_label} click/ngày); "
+            f"ngưỡng tham chiếu: CTR ≥ {ctr_good:.2f}%, CTP ≥ {ctp_good:.2f}% (trừ box giữa bài giữ mạch đọc). "
+            "User View/Click cấp box là user-box-days, không phải người dùng độc nhất.`\n"
+            "   - Khối `### Ngữ cảnh vị trí & vai trò box` (**4–5 dòng** trích ngắn từ `site_context_excerpt`): tách rõ thiết bị đã xác minh "
+            "(vai trò box giữ mạch đọc, cặp đối chứng BTV/ALG, box điểm dừng cuối trang, ràng buộc banner QC) vs thiết bị chưa xác minh "
+            "(ghi rõ chưa có sơ đồ giao diện được xác minh, không suy diễn vị trí, phễu hay banner trên thiết bị đó).\n"
+            "   - Đặt nguyên văn placeholder `{{APPENDIX_TABLES}}` ở cuối `## Phụ lục` để hệ thống chèn trọn bảng KPI 11 cột Mobile/PC + footnotes chuẩn.\n\n"
+            "### QUY TẮC VỆ SINH BỀ MẶT & KỶ LUẬT BẰNG CHỨNG\n"
+            "- Tuyệt đối KHÔNG tự bịa số hoặc tính nhẩm ngoài `ToolLedger` (nếu cần số phái sinh mới, hãy gọi `calc(inputs=[...])`).\n"
+            "- Số lượng `>= 10` làm tròn số nguyên (vd: `1,606 click/ngày`); tỷ lệ `%`, `pp`, tỷ số `x` giữ 2 chữ số thập phân. "
+            "Sau động từ 'tăng'/'giảm' dùng số dương (Đúng: `giảm 5.60%`; Cấm: `giảm -5.60%`).\n"
+            "- Trong thân bài dùng cụm `\"lượt tiếp cận box/ngày\"` thay cho `user-box-days/ngày`; chỉ giữ đúng 1 câu giải thích `user-box-days, không phải người dùng độc nhất` ở đầu Phụ lục.\n"
+            "- CẤM in mã `(c-000X)`, `box_id` thô tiếng Anh, hoặc cú pháp/token kỹ thuật (`= true/false`, `==`, `[]`, `is_partial_day`, `insufficient_history`, "
+            "`unknown`, `single_day_spike`, `robust_fail`, `platform_divergence`, `structural_gap`, `alg_self_critique`, `retention_proxy`, `contrib_pp`, "
+            "`eligible_for_wow`, `leave_one_pair_out`, `is_caution_volume`) lên memo.\n"
+            f"- Trạng thái xác minh UI: PC=`{site_cfg.ui_layout.pc.status}`, Mobile=`{site_cfg.ui_layout.mob.status}` "
+            "(TUYỆT ĐỐI không suy diễn vị trí hiển thị, phễu tầng hay banner QC trên thiết bị chưa xác minh).\n"
+            "- Nếu `recent_memos_summary` có dữ liệu kỳ trước, hãy đối chiếu ngắn gọn các đầu việc P0/P1 kỳ trước (nếu có) để theo dõi tiến độ "
+            "và tránh lặp khuyến nghị cũ không có cập nhật.\n"
             "- Ánh xạ tên box bắt buộc:\n" + "\n".join(box_lines)
         )
         user_payload = {
@@ -424,8 +547,23 @@ class AnalystAgentRunner:
                 "a_to": state.a_to,
                 "b_from": state.b_from,
                 "b_to": state.b_to,
+                "display_range_vn": period_vn,
             },
             "coverage_and_warnings": snapshot_data.get("coverage_and_warnings"),
+            "baseline_scorecard": (snapshot_data.get("baseline_scorecard") or {}).get("rows"),
+            "decomposition": snapshot_data.get("decomposition"),
+            "box_kpis": _compact_box_kpis(snapshot_data),
+            "anomalies_detail": snapshot_data.get("anomalies_to_investigate"),
+            "ui_status": {
+                "pc": site_cfg.ui_layout.pc.status,
+                "mob": site_cfg.ui_layout.mob.status,
+            },
+            "thresholds": {
+                "ctr_good": ctr_good,
+                "ctp_good": ctp_good,
+                "min_click_per_day": min_click_per_day,
+            },
+            "site_context_excerpt": site_ctx_text[:1800],
             "investigation_summary": state.investigation_summary,
             "anomalies_queue": [a.model_dump(mode="python") for a in state.anomalies_queue],
             "hypotheses": [h.model_dump(mode="python") for h in state.hypotheses],
@@ -434,8 +572,10 @@ class AnalystAgentRunner:
             "snapshot_call_id": state.snapshot_call_id,
         }
         user_prompt = (
-            "Hãy soạn trọn bản Weekly Analyst Memo hoàn chỉnh (dùng `{{BASELINE_SCORECARD_TABLE}}` và `{{APPENDIX_TABLES}}`) "
-            "từ kết quả điều tra dưới đây. Nếu `recent_memos_summary` có dữ liệu kỳ trước, hãy đối chiếu các đầu việc P0/P1 kỳ trước (nếu có):\n\n"
+            "Hãy soạn trọn bản Weekly Analyst Memo hoàn chỉnh theo đúng khung Executive 7 mục bắt buộc "
+            "(dùng `{{BASELINE_SCORECARD_TABLE}}` và `{{APPENDIX_TABLES}}`, chèn đủ `markdown_embed` từ `charts_created`) "
+            "từ dữ liệu nền và kết quả điều tra dưới đây. Nếu `recent_memos_summary` có dữ liệu kỳ trước, "
+            "hãy đối chiếu các đầu việc P0/P1 kỳ trước (nếu có):\n\n"
             + json.dumps(user_payload, ensure_ascii=False, indent=2)
         )
         return system_prompt, user_prompt
@@ -961,6 +1101,7 @@ class AnalystAgentRunner:
                 site_cfg,
                 snap_res.data,
                 recent_memos,
+                site_ctx_text=site_ctx_text,
             )
             synth_messages: list[dict[str, Any]] = [{"role": "user", "content": synth_user}]
             draft_paths: list[str] = []
