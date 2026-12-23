@@ -618,6 +618,8 @@ def test_phase3_escalation_safety_needs_human_review_and_cli(tmp_path: Path):
             str(tmp_path),
             "--max-revisions",
             "2",
+            "--min-charts",
+            "0",
         ],
         llm_client=cli_mock,
     )
@@ -1546,6 +1548,420 @@ def test_step2_same_period_filtering_and_p0_anti_hallucination_guard(tmp_path: P
         memos = captured_b[payload_key]["recent_memos_summary"]  # type: ignore[index]
         assert [m["run_id"] for m in memos] == ["thanhnien_memo_20261026_20261108"]
         assert memos[0]["is_same_period"] is False
+
+
+# ---------------------------------------------------------------------------
+# 8. Step 3 (P0): Phase 2 Investigation & Chart Discipline (min_charts & XOR)
+# ---------------------------------------------------------------------------
+
+
+def test_step3_investigation_prompts_include_xor_chart_examples_and_dismiss_guard(tmp_path: Path):
+    """Verify Phase 2 system_prompt includes plot_chart XOR examples, 2-3 chart goal, and anti-mass-dismiss guard."""
+    from report_agent.agent.runner import INVESTIGATION_TOOLS
+
+    plot_tool = next(t for t in INVESTIGATION_TOOLS if t["name"] == "plot_chart")
+    assert "XOR" in plot_tool["description"]
+    assert "build_weekly_snapshot" in plot_tool["description"]
+
+    captured: dict[str, str] = {}
+
+    def _p2_capture_and_finish(messages, tools, system_prompt):
+        captured["p2_sys"] = system_prompt
+        all_aids = _all_anomalies_from_messages(messages)
+        return LLMResponse(
+            content="Chốt điều tra.",
+            tool_calls=[
+                ToolCallRequest(
+                    id="tc_fin",
+                    name="finish_investigation",
+                    arguments={
+                        "summary_findings": "Hoàn tất điều tra.",
+                        "resolved_anomalies": [
+                            {"anomaly_id": aid, "status": "verified", "evidence_call_ids": ["c-0001"]}
+                            for aid in all_aids
+                        ],
+                    },
+                )
+            ],
+            prompt_tokens=150,
+            completion_tokens=60,
+        )
+
+    clean_memo = _make_clean_memo_template([]).replace(
+        "Dành cho bạn - top giữ mạch đọc đạt 61.38%",
+        "Dành cho bạn - top ghi nhận chênh lệch rõ theo ngày",
+    )
+    runner = AnalystAgentRunner(
+        MockLLMClient(
+            [
+                _p2_capture_and_finish,
+                LLMResponse(content=clean_memo, prompt_tokens=200, completion_tokens=150),
+            ]
+        ),
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    outcome = runner.run(
+        site_id="thanhnien",
+        a_from=W1_FROM,
+        a_to=W1_TO,
+        b_from=W2_FROM,
+        b_to=W2_TO,
+        run_id="step3_prompt_check",
+        out_dir=tmp_path,
+        export_docx=False,
+    )
+    assert outcome.status == "published", outcome
+
+    p2_sys = captured["p2_sys"]
+    for required_fragment in (
+        "XOR",
+        "build_weekly_snapshot",
+        "Mẫu 1 (2 bước",
+        "query_data(sql=\"SELECT date, device, SUM(clicks) AS clicks FROM box_daily WHERE is_detail = true GROUP BY date, device ORDER BY date, device\")",
+        f'split_date="{W2_FROM}"',
+        "Mẫu 2 (1 bước SQL trực tiếp",
+        "horizontal_bar",
+        "grouped_bar",
+        "2–3 biểu đồ",
+        "dismissed",
+        "query_data",
+    ):
+        assert required_fragment in p2_sys, f"Thiếu hướng dẫn Pha 2 bắt buộc: {required_fragment}"
+
+
+def test_step3_min_charts_reminder_recovers_with_query_and_plots(tmp_path: Path):
+    """When min_charts=2 and agent calls finish_investigation early with 0 charts + mass dismiss, runner reminds once and recovers."""
+    captured_embeds: list[str] = []
+
+    def _turn1_premature_mass_dismiss(messages, tools, system_prompt):
+        all_aids = _all_anomalies_from_messages(messages)
+        return LLMResponse(
+            content="Thử chốt sớm không vẽ biểu đồ và dismiss toàn bộ.",
+            tool_calls=[
+                ToolCallRequest(
+                    id="tc_fin_early",
+                    name="finish_investigation",
+                    arguments={
+                        "summary_findings": "Dismiss toàn bộ không truy vấn.",
+                        "resolved_anomalies": [
+                            {"anomaly_id": aid, "status": "dismissed", "notes": "bỏ qua nhanh"}
+                            for aid in all_aids
+                        ],
+                    },
+                )
+            ],
+            prompt_tokens=200,
+            completion_tokens=60,
+        )
+
+    def _turn2_after_charts_reminder_query_and_plot1(messages, tools, system_prompt):
+        obs = json.loads(messages[-1]["content"])
+        assert obs["status"] == "needs_more_charts"
+        assert obs["charts_created_count"] == 0
+        assert obs["min_charts"] == 2
+        assert obs["missing_charts_count"] == 2
+        assert obs["unqueried_mass_dismiss"] is True
+        assert "query_data" in obs["message"]
+        assert "XOR" in obs["message"]
+
+        return LLMResponse(
+            content="Chạy query_data theo ngày và vẽ biểu đồ 1 bằng SQL trực tiếp.",
+            tool_calls=[
+                ToolCallRequest(
+                    id="tc_q_daily",
+                    name="query_data",
+                    arguments={
+                        "sql": "SELECT date, device, SUM(clicks) AS clicks FROM box_daily WHERE is_detail = true GROUP BY date, device ORDER BY date, device"
+                    },
+                ),
+                ToolCallRequest(
+                    id="tc_plot_bar",
+                    name="plot_chart",
+                    arguments={
+                        "chart_type": "horizontal_bar",
+                        "title": "So sánh CTR các box Detail trên PC trong kỳ báo cáo",
+                        "sql": (
+                            "SELECT box_id, SUM(clicks) / NULLIF(SUM(views), 0) * 100.0 AS ctr_pct "
+                            "FROM box_daily WHERE device = 'pc' AND is_detail = true GROUP BY box_id ORDER BY ctr_pct DESC"
+                        ),
+                        "x_field": "box_id",
+                        "y_fields": ["ctr_pct"],
+                    },
+                ),
+            ],
+            prompt_tokens=240,
+            completion_tokens=90,
+        )
+
+    def _turn3_plot2_and_finish(messages, tools, system_prompt):
+        q_cid = None
+        for m in messages:
+            if m.get("role") == "tool" and m.get("name") == "query_data":
+                obs = json.loads(m["content"])
+                if obs.get("status") == "ok":
+                    q_cid = obs["call_id"]
+            if m.get("role") == "tool" and m.get("name") == "plot_chart":
+                obs = json.loads(m["content"])
+                if obs.get("status") == "ok":
+                    captured_embeds.append(obs["data"]["markdown_embed"])
+        assert q_cid is not None
+        all_aids = _all_anomalies_from_messages(messages)
+        return LLMResponse(
+            content="Vẽ biểu đồ 2 line_trend từ query_data rồi chốt điều tra.",
+            tool_calls=[
+                ToolCallRequest(
+                    id="tc_plot_line",
+                    name="plot_chart",
+                    arguments={
+                        "chart_type": "line_trend",
+                        "title": "Diễn biến tổng click Detail theo ngày phân kỳ giữa PC và Mobile",
+                        "source_call_id": q_cid,
+                        "x_field": "date",
+                        "y_fields": ["clicks"],
+                        "series_field": "device",
+                        "split_date": W2_FROM,
+                        "highlight_x": ["2026-11-12"],
+                    },
+                ),
+                ToolCallRequest(
+                    id="tc_fin_ok",
+                    name="finish_investigation",
+                    arguments={
+                        "summary_findings": "Đã kiểm chứng qua query_data và vẽ đủ 2 biểu đồ takeaway.",
+                        "resolved_anomalies": [
+                            {"anomaly_id": aid, "status": "verified", "evidence_call_ids": ["c-0001", q_cid]}
+                            for aid in all_aids
+                        ],
+                    },
+                ),
+            ],
+            prompt_tokens=260,
+            completion_tokens=110,
+        )
+
+    def _turn4_synth(messages, tools, system_prompt):
+        payload = _extract_json_payload_from_user_message(str(messages[0]["content"]))
+        embeds = [c["markdown_embed"] for c in payload.get("charts_created", [])]
+        assert len(embeds) == 2
+        memo = _make_clean_memo_template(embeds).replace(
+            "Dành cho bạn - top giữ mạch đọc đạt 61.38%",
+            "Dành cho bạn - top ghi nhận chênh lệch rõ theo ngày",
+        )
+        return LLMResponse(content=memo, prompt_tokens=300, completion_tokens=200)
+
+    runner = AnalystAgentRunner(
+        MockLLMClient(
+            [
+                _turn1_premature_mass_dismiss,
+                _turn2_after_charts_reminder_query_and_plot1,
+                _turn3_plot2_and_finish,
+                _turn4_synth,
+            ]
+        ),
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    outcome = runner.run(
+        site_id="thanhnien",
+        a_from=W1_FROM,
+        a_to=W1_TO,
+        b_from=W2_FROM,
+        b_to=W2_TO,
+        run_id="step3_min_charts_recovery",
+        out_dir=tmp_path,
+        max_turns=6,
+        min_charts=2,
+        export_docx=True,
+    )
+    assert outcome.status == "published", outcome
+    assert outcome.exit_code == 0
+    assert outcome.state is not None
+    assert outcome.state.min_charts == 2
+    assert outcome.state.turn_count == 3
+    assert len(outcome.state.charts_created) == 2
+    assert outcome.memo_docx_path and Path(outcome.memo_docx_path).exists()
+    doc = Document(outcome.memo_docx_path)
+    assert len(doc.inline_shapes) == 2
+
+
+def test_step3_reminded_charts_independent_from_reminded_pending_and_cli_default(tmp_path: Path):
+    """reminded_charts fires independently after reminded_pending, never loops infinitely, and CLI defaults --min-charts=2."""
+    from report_agent.agent.runner import build_arg_parser
+
+    # Verify CLI default --min-charts is 2
+    parsed = build_arg_parser().parse_args(
+        [
+            "--site",
+            "thanhnien",
+            "--a-from",
+            W1_FROM,
+            "--a-to",
+            W1_TO,
+            "--b-from",
+            W2_FROM,
+            "--b-to",
+            W2_TO,
+        ]
+    )
+    assert parsed.min_charts == 2
+
+    # Part A: Turn 1 triggers pending_anomalies; Turn 2 resolves anomalies (0 charts) -> triggers needs_more_charts;
+    # Turn 3 still calls finish_investigation with 0 charts -> finishes cleanly (no infinite loop).
+    seen_statuses: list[str] = []
+
+    def _turn2_resolve_without_charts(messages, tools, system_prompt):
+        obs = json.loads(messages[-1]["content"])
+        seen_statuses.append(obs["status"])
+        assert obs["status"] == "pending_anomalies"
+        return LLMResponse(
+            content="Đánh dấu xong các bất thường nhưng chưa vẽ biểu đồ.",
+            tool_calls=[
+                ToolCallRequest(
+                    id="tc_fin_2",
+                    name="finish_investigation",
+                    arguments={
+                        "summary_findings": "Đã xử lý bất thường.",
+                        "resolved_anomalies": [
+                            {"anomaly_id": aid, "status": "verified", "evidence_call_ids": ["c-0001"]}
+                            for aid in obs["pending_anomaly_ids"]
+                        ],
+                    },
+                )
+            ],
+            prompt_tokens=160,
+            completion_tokens=60,
+        )
+
+    def _turn3_still_no_charts_exits_cleanly(messages, tools, system_prompt):
+        obs = json.loads(messages[-1]["content"])
+        seen_statuses.append(obs["status"])
+        assert obs["status"] == "needs_more_charts"
+        return LLMResponse(
+            content="Chốt lần cuối không tạo thêm biểu đồ.",
+            tool_calls=[
+                ToolCallRequest(
+                    id="tc_fin_3",
+                    name="finish_investigation",
+                    arguments={"summary_findings": "Chốt Pha 2 sau khi đã nhận đủ 2 nhắc nhở độc lập."},
+                )
+            ],
+            prompt_tokens=160,
+            completion_tokens=50,
+        )
+
+    clean_memo = _make_clean_memo_template([]).replace(
+        "Dành cho bạn - top giữ mạch đọc đạt 61.38%",
+        "Dành cho bạn - top ghi nhận chênh lệch rõ theo ngày",
+    )
+    runner = AnalystAgentRunner(
+        MockLLMClient(
+            [
+                LLMResponse(
+                    content="Thử chốt sớm không xử lý bất thường và không vẽ biểu đồ.",
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="tc_fin_1",
+                            name="finish_investigation",
+                            arguments={"summary_findings": "Chốt sớm lần 1"},
+                        )
+                    ],
+                    prompt_tokens=150,
+                    completion_tokens=40,
+                ),
+                _turn2_resolve_without_charts,
+                _turn3_still_no_charts_exits_cleanly,
+                LLMResponse(content=clean_memo, prompt_tokens=200, completion_tokens=150),
+            ]
+        ),
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    outcome = runner.run(
+        site_id="thanhnien",
+        a_from=W1_FROM,
+        a_to=W1_TO,
+        b_from=W2_FROM,
+        b_to=W2_TO,
+        run_id="step3_independent_reminders",
+        out_dir=tmp_path,
+        max_turns=6,
+        min_charts=2,
+        export_docx=False,
+    )
+    assert outcome.status == "published", outcome
+    assert seen_statuses == ["pending_anomalies", "needs_more_charts"]
+    assert outcome.state is not None
+    assert outcome.state.turn_count == 3
+
+    # Part B: CLI main() enforces default --min-charts 2 without needing explicit flag
+    cli_seen: list[str] = []
+
+    def _cli_turn1_early(messages, tools, system_prompt):
+        all_aids = _all_anomalies_from_messages(messages)
+        return LLMResponse(
+            content="Chốt sớm qua CLI.",
+            tool_calls=[
+                ToolCallRequest(
+                    id="cli_fin_1",
+                    name="finish_investigation",
+                    arguments={
+                        "summary_findings": "Chốt sớm qua CLI.",
+                        "resolved_anomalies": [
+                            {"anomaly_id": aid, "status": "verified", "evidence_call_ids": ["c-0001"]}
+                            for aid in all_aids
+                        ],
+                    },
+                )
+            ],
+            prompt_tokens=150,
+            completion_tokens=50,
+        )
+
+    def _cli_turn2_after_needs_more_charts(messages, tools, system_prompt):
+        obs = json.loads(messages[-1]["content"])
+        cli_seen.append(obs["status"])
+        assert obs["status"] == "needs_more_charts"
+        assert obs["min_charts"] == 2
+        return LLMResponse(
+            content="Chốt sau nhắc nhở CLI.",
+            tool_calls=[
+                ToolCallRequest(
+                    id="cli_fin_2",
+                    name="finish_investigation",
+                    arguments={"summary_findings": "Chốt Pha 2 qua CLI."},
+                )
+            ],
+            prompt_tokens=150,
+            completion_tokens=50,
+        )
+
+    rc = runner_cli_main(
+        [
+            "--site",
+            "thanhnien",
+            "--a-from",
+            W1_FROM,
+            "--a-to",
+            W1_TO,
+            "--b-from",
+            W2_FROM,
+            "--b-to",
+            W2_TO,
+            "--run-id",
+            "step3_cli_min_charts_default",
+            "--out-dir",
+            str(tmp_path),
+            "--no-docx",
+        ],
+        llm_client=MockLLMClient(
+            [
+                _cli_turn1_early,
+                _cli_turn2_after_needs_more_charts,
+                LLMResponse(content=clean_memo, prompt_tokens=200, completion_tokens=150),
+            ]
+        ),
+    )
+    assert rc == 0
+    assert cli_seen == ["needs_more_charts"]
+
 
 
 

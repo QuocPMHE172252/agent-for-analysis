@@ -91,7 +91,9 @@ INVESTIGATION_TOOLS: list[dict[str, Any]] = [
         "name": "plot_chart",
         "description": (
             "Vẽ biểu đồ Canva-ready (line_trend, waterfall_contrib, grouped_bar, horizontal_bar, stacked_bar). "
-            "Mọi số trong title/subtitle/footnote phải đã có trong ToolLedger/plotted_data."
+            "Bắt buộc truyền ĐÚNG 1 trong 2 (XOR): `source_call_id` (chỉ từ `query_data`, KHÔNG dùng call_id của "
+            "`build_weekly_snapshot`) HOẶC `sql` (SELECT/WITH trực tiếp) — KHÔNG bỏ trống cả hai và KHÔNG truyền "
+            "đồng thời cả hai. Mọi số trong title/subtitle/footnote phải đã có trong ToolLedger/plotted_data."
         ),
         "parameters": {
             "type": "object",
@@ -128,8 +130,9 @@ INVESTIGATION_TOOLS: list[dict[str, Any]] = [
     {
         "name": "finish_investigation",
         "description": (
-            "Chốt Pha 2 điều tra sau khi đã xác minh hoặc loại trừ có lý do các bất thường trọng yếu, "
-            "lưu tổng kết điều tra và giả thuyết để chuyển sang Pha 3 viết memo."
+            "Chốt Pha 2 điều tra sau khi đã gọi `query_data` kiểm chứng (không `dismiss` hàng loạt bất thường trọng yếu "
+            "khi chưa truy vấn), tạo đủ biểu đồ takeaway tối thiểu qua `plot_chart`, rồi lưu tổng kết điều tra và giả thuyết "
+            "để chuyển sang Pha 3 viết memo."
         ),
         "parameters": {
             "type": "object",
@@ -421,14 +424,33 @@ class AnalystAgentRunner:
             if playbook_path.exists()
             else ""
         )
+        chart_target_note = (
+            f"tối thiểu {state.min_charts} biểu đồ (khuyến nghị 2–3 biểu đồ)"
+            if state.min_charts > 0
+            else "mục tiêu tối thiểu 2–3 biểu đồ"
+        )
+        snap_cid = state.snapshot_call_id or "c-0001"
         system_prompt = (
             f"Bạn là Bounded Analyst Agent (Pha 2 — Điều tra) phụ trách site `{site_cfg.metadata.site_display_name}` "
             f"(`{state.site_id}`) kỳ `{state.a_from}..{state.a_to}` vs `{state.b_from}..{state.b_to}`.\n"
-            "Mục tiêu: dùng tối đa 4 công cụ (`query_data`, `calc`, `plot_chart`, `finish_investigation`) để kiểm chứng "
-            "các bất thường trong `anomalies_queue`, tạo 2–4 biểu đồ takeaway sạch (Zero LLM Math), rồi gọi `finish_investigation`.\n"
+            f"Mục tiêu: dùng tối đa 4 công cụ (`query_data`, `calc`, `plot_chart`, `finish_investigation`) để kiểm chứng "
+            f"các bất thường trong `anomalies_queue`, tạo {chart_target_note} takeaway sạch (Zero LLM Math), rồi gọi `finish_investigation`.\n"
             "Quy tắc bắt buộc:\n"
             "- Tuyệt đối không tính nhẩm; mọi số phái sinh phải gọi `calc(inputs=[...])`.\n"
-            "- Nếu `query_data` báo lỗi SQL/truncated hoặc `plot_chart` chặn Zero LLM Math, hãy đọc lỗi và tự sửa ở lượt kế tiếp.\n"
+            "- Kỷ luật điều tra & chống `dismiss` hàng loạt: CẤM đánh dấu `dismissed` hàng loạt các bất thường trọng yếu "
+            "(`single_day_spike`, `platform_divergence`) khi chưa gọi ít nhất 1 truy vấn `query_data` kiểm tra chuỗi theo ngày trên `box_daily`/`site_daily`. "
+            "Mỗi mục trong `resolved_anomalies` cần dẫn `evidence_call_ids` thực tế và lý do ngắn dựa trên dữ liệu.\n"
+            "- Hướng dẫn gọi `plot_chart` chuẩn chống lỗi XOR (bắt buộc truyền ĐÚNG 1 trong 2: `source_call_id` HOẶC `sql`; "
+            f"**KHÔNG** truyền `source_call_id` của `build_weekly_snapshot` như `{snap_cid}` và **KHÔNG** truyền đồng thời cả `source_call_id` lẫn `sql`):\n"
+            "  + Mẫu 1 (2 bước — ưu tiên cho `line_trend` theo ngày làm rõ ngày đột biến + phân kỳ PC/Mobile):\n"
+            "    1) `query_data(sql=\"SELECT date, device, SUM(clicks) AS clicks FROM box_daily WHERE is_detail = true GROUP BY date, device ORDER BY date, device\")` -> nhận `call_id`.\n"
+            f"    2) `plot_chart(chart_type=\"line_trend\", source_call_id=\"<call_id>\", x_field=\"date\", y_fields=[\"clicks\"], series_field=\"device\", split_date=\"{state.b_from}\", highlight_x=[\"<ngày_đột_biến>\"], title=\"<câu kết luận takeaway >= 12 ký tự>\")`.\n"
+            "  + Mẫu 2 (1 bước SQL trực tiếp — cho `horizontal_bar` hoặc `grouped_bar` so sánh biến động box giữa 2 nền tảng / khoảng cách CTR):\n"
+            "    `plot_chart(chart_type=\"horizontal_bar\", sql=\"SELECT box_id, SUM(clicks) / NULLIF(SUM(views), 0) * 100.0 AS ctr_pct FROM box_daily WHERE device = 'pc' AND is_detail = true GROUP BY box_id ORDER BY ctr_pct DESC\", x_field=\"box_id\", y_fields=[\"ctr_pct\"], title=\"<câu kết luận takeaway>\")` "
+            "hoặc `plot_chart(chart_type=\"grouped_bar\", sql=\"SELECT box_id, device, SUM(clicks) / 14.0 AS clicks_per_day FROM box_daily WHERE is_detail = true GROUP BY box_id, device ORDER BY clicks_per_day DESC\", x_field=\"box_id\", y_fields=[\"clicks_per_day\"], series_field=\"device\", top_n=6, title=\"<câu kết luận takeaway>\")`.\n"
+            "  + Ưu tiên tối thiểu 2–3 biểu đồ: (1) 1 `line_trend` theo ngày làm rõ ngày đột biến + phân kỳ PC/Mobile; "
+            "(2) 1 `horizontal_bar` hoặc `grouped_bar` so sánh biến động box giữa 2 nền tảng / khoảng cách CTR (có thể thêm 1 `line_trend` cho box đột biến chính).\n"
+            "- Nếu `query_data` báo lỗi SQL/truncated hoặc `plot_chart` chặn Zero LLM Math/XOR, hãy đọc lỗi và tự sửa ở lượt kế tiếp.\n"
             "- Không suy diễn vị trí giao diện trên thiết bị có `status == unknown`.\n"
             "- Không đổ lỗi riêng cho ALG khi BTV/Stream/PV nền cùng giảm.\n"
             "- Trong `recent_memos_summary`, KHÔNG coi bản ghi có `is_same_period == true` (hoặc `same_period_previous_run == true`) là tuần trước, "
@@ -599,10 +621,11 @@ class AnalystAgentRunner:
         clean_run_id: str,
         out_base: Path,
         reminded_pending: bool,
-    ) -> tuple[dict[str, Any], bool, bool, Optional[str], str, Optional[str]]:
+        reminded_charts: bool = False,
+    ) -> tuple[dict[str, Any], bool, bool, bool, Optional[str], str, Optional[str]]:
         """Execute one Phase 2 tool call.
 
-        Returns: (observation_dict, finished_phase2, updated_reminded_pending, ledger_call_id, status, error_summary)
+        Returns: (observation_dict, finished_phase2, updated_reminded_pending, updated_reminded_charts, ledger_call_id, status, error_summary)
         """
         if tc.raw_arguments_error is not None:
             safe_raw_err = redact_secrets(tc.raw_arguments_error)
@@ -614,6 +637,7 @@ class AnalystAgentRunner:
                 {"status": "error", "error": err_msg},
                 False,
                 reminded_pending,
+                reminded_charts,
                 None,
                 "error",
                 err_msg,
@@ -641,7 +665,7 @@ class AnalystAgentRunner:
                     )
                 obs = res.model_dump(mode="json")
                 err = res.error if res.status == "error" else ("truncated=True" if res.truncated else None)
-                return obs, False, reminded_pending, res.call_id, res.status, err
+                return obs, False, reminded_pending, reminded_charts, res.call_id, res.status, err
 
             if name == "calc":
                 raw_expressions = args.get("expressions")
@@ -664,7 +688,7 @@ class AnalystAgentRunner:
                         "hãy truyền `inputs=[call_id]` khớp đúng số từ ToolLedger."
                     )
                 err = res.error if res.status == "error" else None
-                return obs, False, reminded_pending, res.call_id, res.status, err
+                return obs, False, reminded_pending, reminded_charts, res.call_id, res.status, err
 
             if name == "plot_chart":
                 raw_top_n = args.get("top_n")
@@ -719,7 +743,7 @@ class AnalystAgentRunner:
                         )
                 obs = res.model_dump(mode="json")
                 err = res.error if res.status == "error" else None
-                return obs, False, reminded_pending, res.call_id, res.status, err
+                return obs, False, reminded_pending, reminded_charts, res.call_id, res.status, err
 
             if name == "finish_investigation":
                 summary_findings = str(args.get("summary_findings") or "").strip()
@@ -747,7 +771,9 @@ class AnalystAgentRunner:
                                     anomaly_id=aid,
                                     category="ad_hoc",
                                     summary=notes or aid,
-                                    status=st_val,  # type: ignore[assignment]
+                                    status=st_val  # type: ignore[assignment]
+                                    if st_val in {"verified", "dismissed"}
+                                    else "verified",
                                     evidence_call_ids=ev_ids,
                                     notes=notes,
                                 )
@@ -787,20 +813,79 @@ class AnalystAgentRunner:
                     if a.status == "pending" and a.category in _CRITICAL_ANOMALY_CATEGORIES
                 ]
                 if pending_critical and not reminded_pending and state.turn_count < state.max_turns - 1:
+                    charts_note = (
+                        f" Lưu ý bạn cũng mới có {len(state.charts_created)}/{state.min_charts} biểu đồ bắt buộc — "
+                        "hãy kết hợp chạy `query_data` + `plot_chart` trước khi chốt."
+                        if len(state.charts_created) < state.min_charts
+                        else ""
+                    )
                     return (
                         {
                             "status": "pending_anomalies",
                             "pending_anomaly_ids": pending_critical,
                             "message": (
                                 f"Vẫn còn bất thường trọng yếu chưa xử lý: {pending_critical}. "
-                                "Hãy kiểm tra thêm hoặc đánh dấu rõ `verified`/`dismissed` kèm lý do rồi gọi `finish_investigation` lại."
+                                "Hãy kiểm tra thêm bằng `query_data` hoặc đánh dấu rõ `verified`/`dismissed` kèm bằng chứng rồi gọi `finish_investigation` lại."
+                                f"{charts_note}"
                             ),
                         },
                         False,
                         True,
+                        reminded_charts,
                         None,
                         "needs_confirmation",
                         f"pending_critical={pending_critical}",
+                    )
+
+                # Remind once (independently of reminded_pending) if fewer than min_charts charts have been created
+                if (
+                    len(state.charts_created) < state.min_charts
+                    and not reminded_charts
+                    and state.turn_count < state.max_turns - 1
+                ):
+                    missing_count = state.min_charts - len(state.charts_created)
+                    critical_tasks = [
+                        a
+                        for a in state.anomalies_queue
+                        if a.category in _CRITICAL_ANOMALY_CATEGORIES
+                    ]
+                    has_query_ok = any(
+                        t.phase == "investigate"
+                        and t.tool_name == "query_data"
+                        and t.status == "ok"
+                        for t in state.traces
+                    )
+                    unqueried_mass_dismiss = (
+                        bool(critical_tasks)
+                        and all(a.status == "dismissed" for a in critical_tasks)
+                        and not has_query_ok
+                    )
+                    dismiss_warning = (
+                        " Đồng thời bạn đang đánh dấu `dismissed` toàn bộ bất thường trọng yếu khi chưa chạy `query_data` kiểm tra chuỗi ngày — "
+                        "hãy truy vấn `box_daily` bằng `query_data` để kiểm chứng trước."
+                        if unqueried_mass_dismiss
+                        else ""
+                    )
+                    return (
+                        {
+                            "status": "needs_more_charts",
+                            "charts_created_count": len(state.charts_created),
+                            "min_charts": state.min_charts,
+                            "missing_charts_count": missing_count,
+                            "unqueried_mass_dismiss": unqueried_mass_dismiss,
+                            "message": (
+                                f"Hiện mới tạo {len(state.charts_created)}/{state.min_charts} biểu đồ bắt buộc.{dismiss_warning} "
+                                f"Hãy gọi `query_data` + `plot_chart` (hoặc `plot_chart(sql=...)` trực tiếp) để tạo thêm ít nhất {missing_count} biểu đồ takeaway "
+                                "(lưu ý quy tắc XOR: chỉ truyền `source_call_id` từ `query_data` HOẶC `sql`, KHÔNG truyền `source_call_id` của `build_weekly_snapshot` "
+                                "và KHÔNG truyền đồng thời cả hai), sau đó gọi `finish_investigation` lại."
+                            ),
+                        },
+                        False,
+                        reminded_pending,
+                        True,
+                        None,
+                        "needs_confirmation",
+                        f"charts_created={len(state.charts_created)} < min_charts={state.min_charts}",
                     )
 
                 state.investigation_summary = summary_findings or "Hoàn tất điều tra Pha 2."
@@ -808,6 +893,7 @@ class AnalystAgentRunner:
                     {"status": "ok", "message": "Đã chốt kết quả điều tra Pha 2."},
                     True,
                     reminded_pending,
+                    reminded_charts,
                     None,
                     "ok",
                     None,
@@ -817,6 +903,7 @@ class AnalystAgentRunner:
                 {"status": "error", "error": f"Tool không được hỗ trợ trong Pha 2: '{name}'."},
                 False,
                 reminded_pending,
+                reminded_charts,
                 None,
                 "error",
                 f"Unsupported tool: {name}",
@@ -827,6 +914,7 @@ class AnalystAgentRunner:
                 {"status": "error", "error": safe_err},
                 False,
                 reminded_pending,
+                reminded_charts,
                 None,
                 "error",
                 safe_err,
@@ -845,6 +933,7 @@ class AnalystAgentRunner:
         max_turns: int = 8,
         max_revisions: int = 2,
         token_budget: int = 120_000,
+        min_charts: int = 0,
         ingest_dir: Optional[Union[Path, str]] = None,
         export_docx: bool = True,
         session_id: Optional[str] = None,
@@ -894,6 +983,7 @@ class AnalystAgentRunner:
                 b_to=b_to,
                 phase="prepare",
                 max_turns=max(1, int(max_turns)),
+                min_charts=max(0, int(min_charts)),
                 max_revisions=max(0, int(max_revisions)),
                 token_budget=max(1000, int(token_budget)),
             )
@@ -993,6 +1083,7 @@ class AnalystAgentRunner:
             )
             inv_messages: list[dict[str, Any]] = [{"role": "user", "content": inv_user}]
             reminded_pending = False
+            reminded_charts = False
 
             while (
                 state.turn_count < state.max_turns
@@ -1044,14 +1135,50 @@ class AnalystAgentRunner:
                             if pending_critical
                             else ""
                         )
+                        charts_note = (
+                            f" Hiện cũng mới tạo {len(state.charts_created)}/{state.min_charts} biểu đồ bắt buộc."
+                            if len(state.charts_created) < state.min_charts
+                            else ""
+                        )
                         inv_messages.append(
                             {
                                 "role": "user",
                                 "content": (
-                                    f"Pha 2 điều tra chưa được chốt rõ ràng vì {err_sum}.{pending_note} "
+                                    f"Pha 2 điều tra chưa được chốt rõ ràng vì {err_sum}.{pending_note}{charts_note} "
                                     "Hãy gọi công cụ (`query_data`, `calc`, `plot_chart`) để kiểm chứng "
                                     "hoặc gọi `finish_investigation` kèm trạng thái xử lý (`verified`/`dismissed`) "
                                     "để hoàn tất Pha 2."
+                                ),
+                            }
+                        )
+                        continue
+
+                    if (
+                        len(state.charts_created) < state.min_charts
+                        and not reminded_charts
+                        and state.turn_count < state.max_turns - 1
+                    ):
+                        reminded_charts = True
+                        missing_count = state.min_charts - len(state.charts_created)
+                        err_sum = f"charts_created={len(state.charts_created)} < min_charts={state.min_charts}"
+                        state.traces.append(
+                            AgentTurnTrace(
+                                phase="investigate",
+                                turn_index=state.turn_count,
+                                tool_name=None,
+                                status="needs_confirmation",
+                                error_summary=err_sum,
+                                tokens=turn_tokens,
+                                duration_ms=round(turn_ms, 2),
+                            )
+                        )
+                        inv_messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"Pha 2 chưa đủ biểu đồ bắt buộc (hiện có {len(state.charts_created)}/{state.min_charts}). "
+                                    f"Hãy gọi `query_data` + `plot_chart` (hoặc `plot_chart(sql=...)` trực tiếp) để tạo thêm ít nhất {missing_count} biểu đồ takeaway "
+                                    "(chỉ truyền `source_call_id` từ `query_data` HOẶC `sql`, không truyền cả hai), rồi gọi `finish_investigation`."
                                 ),
                             }
                         )
@@ -1074,7 +1201,7 @@ class AnalystAgentRunner:
                 finished_phase2 = False
                 for idx, tc in enumerate(resp.tool_calls):
                     t_tool = time.perf_counter()
-                    obs, done_flag, reminded_pending, ledger_cid, st_val, err_sum = (
+                    obs, done_flag, reminded_pending, reminded_charts, ledger_cid, st_val, err_sum = (
                         self._execute_investigation_tool(
                             tc,
                             state,
@@ -1083,6 +1210,7 @@ class AnalystAgentRunner:
                             clean_run_id,
                             out_base,
                             reminded_pending,
+                            reminded_charts,
                         )
                     )
                     tool_ms = (time.perf_counter() - t_tool) * 1000.0
@@ -1416,6 +1544,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-turns", type=int, default=8, help="Số lượt điều tra tối đa Pha 2 (mặc định: 8).")
     parser.add_argument("--max-revisions", type=int, default=2, help="Số vòng tự sửa tối đa Pha 3 (mặc định: 2).")
     parser.add_argument("--token-budget", type=int, default=120_000, help="Ngân sách token tối đa.")
+    parser.add_argument(
+        "--min-charts",
+        type=int,
+        default=2,
+        help="Số biểu đồ tối thiểu cần tạo ở Pha 2 trước khi chốt điều tra (mặc định CLI: 2; đặt 0 để tắt).",
+    )
     parser.add_argument("--ingest-dir", default=None, help="Thư mục dữ liệu thô trong data/ để nạp trước khi chạy.")
     parser.add_argument("--no-docx", action="store_true", help="Chỉ xuất memo.md, không render memo.docx.")
     parser.add_argument(
@@ -1447,6 +1581,7 @@ def main(
             max_turns=args.max_turns,
             max_revisions=args.max_revisions,
             token_budget=args.token_budget,
+            min_charts=args.min_charts,
             ingest_dir=args.ingest_dir,
             export_docx=not bool(args.no_docx),
             exclude_same_period=not bool(args.include_same_period),

@@ -75,6 +75,7 @@ class InvestigationState(BaseModel):
     investigation_summary: Optional[str] = None
     turn_count: int = 0
     max_turns: int = 8
+    min_charts: int = 0
     revision_count: int = 0
     max_revisions: int = 2
     token_usage: dict[str, int] = Field(

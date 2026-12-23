@@ -658,6 +658,7 @@ def _evaluate_single_scenario(
     site_config_path: Path,
     out_dir: Path,
     llm_client: BaseLLMClient,
+    min_charts: int = 0,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     site_cfg = load_site_config(site_config_path)
@@ -688,6 +689,7 @@ def _evaluate_single_scenario(
         b_to=W2_TO,
         run_id=f"eval_{scenario_id}",
         out_dir=out_dir,
+        min_charts=min_charts,
         export_docx=True,
     )
     wall_time_sec = round(time.perf_counter() - t0, 3)
@@ -797,6 +799,7 @@ def run_eval_suite(
             GOLDEN_STORE_ROOT,
             THANHNIEN_YAML,
             live_client if live_llm else _build_scenario1_mock(),
+            2 if live_llm else 0,
         ),
         (
             "partial_day_and_missing_date",
@@ -805,6 +808,7 @@ def run_eval_suite(
             s2_store,
             THANHNIEN_YAML,
             live_client if live_llm else _build_scenario2_mock(),
+            1 if live_llm else 0,
         ),
         (
             "new_site_unknown_ui",
@@ -813,11 +817,12 @@ def run_eval_suite(
             s3_store,
             s3_cfg,
             live_client if live_llm else _build_scenario3_mock(),
+            1 if live_llm else 0,
         ),
     ]
 
     results: list[dict[str, Any]] = []
-    for sc_id, tag, sid, s_root, s_cfg, client in scenarios_spec:
+    for sc_id, tag, sid, s_root, s_cfg, client, sc_min_charts in scenarios_spec:
         assert client is not None
         results.append(
             _evaluate_single_scenario(
@@ -828,6 +833,7 @@ def run_eval_suite(
                 site_config_path=s_cfg,
                 out_dir=eval_out_dir,
                 llm_client=client,
+                min_charts=sc_min_charts,
             )
         )
 
