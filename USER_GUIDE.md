@@ -4,20 +4,20 @@
 > **Kiến trúc hiện tại (Hybrid Cấp 3 + Cấp 4):** Vận hành song song 2 chế độ trên cùng 1 lõi kiểm toán:
 > 1. **Chế độ Interactive Ad-hoc (MCP Server `report-agent`):** **12 tools, 1 resource và 1 prompt**, cô lập phiên đa người dùng (`session_id` + TTL 2 giờ) cho cả `stdio` lẫn `streamable-http`.
 > 2. **Chế độ Headless / Cron / Scheduled CLI (`report-agent-run`):** Bounded Analyst Agent tự chạy 4 pha (`Prepare → Investigate → Synthesize/Verify → Publish`) không cần IDE/MCP Host.
-> **Nguyên tắc an toàn số liệu (`Zero LLM Math` & Hard Gate):** 100% phép tính KPI, phân rã biến động, truy vấn DuckDB chỉ đọc (`sql_guard`), vẽ biểu đồ PNG và kiểm định (`ToolLedger`, `verify_numbers` + `verify_table_rows`, `lint_executive`, `causal_judge`) đều chạy bằng lõi Python. `save_memo` chặn cứng không xuất `memo.docx` nếu còn số sai hoặc lỗi lint (trừ khi truyền `force_export=True`, gắn cờ `UNVERIFIED_DRAFT`).  
+> **Nguyên tắc an toàn số liệu (`Zero LLM Math` & Hard Gate):** 100% phép tính KPI, phân rã biến động, truy vấn DuckDB chỉ đọc (`sql_guard`), vẽ biểu đồ PNG và kiểm định (`ToolLedger`, `verify_numbers` + `verify_table_rows` + `verify_scorecard_rows`, `lint_executive` 8 quy tắc, `causal_judge`) đều chạy bằng lõi Python và dùng chung cổng chặn cứng [memo/publish.py](src/report_agent/memo/publish.py). `save_memo` chặn cứng không xuất `memo.docx` nếu còn số sai hoặc lỗi lint (trừ khi truyền `force_export=True`, gắn cờ `UNVERIFIED_DRAFT`).  
 > **Hệ thống đa đầu báo:** Hỗ trợ nhiều site qua `knowledge/sites/<site_id>.yaml` (tên server chuẩn `"report-agent"`, yêu cầu truyền rõ `site_id` hoặc đặt biến môi trường `REPORT_AGENT_DEFAULT_SITE` nếu cần mặc định). Xem tổng quan kỹ thuật & cấu trúc mã nguồn tại [`README.md`](README.md).
 
 ---
 
 ## 1. Chuẩn bị 1 lần duy nhất trên máy chạy project
 
-*(Không cần cấu hình `.env` hay `GEMINI_API_KEY` — hệ thống chạy trực tiếp bằng LLM của AI Agent bạn đang dùng.)*
+*(Phân biệt API key theo chế độ: **Chế độ MCP Server** dùng trực tiếp LLM của AI Agent Host bạn đang chat nên không cần API key riêng; **Chế độ Headless CLI (`report-agent-run`) & Live Eval (`--live-llm`)** cần API key truyền qua biến môi trường PowerShell, không commit key vào repo.)*
 
-1. **Đồng bộ môi trường Python 3.11** (cài luôn `duckdb`, `mcp`, `matplotlib`, `python-docx`...):
+1. **Đồng bộ môi trường Python 3.11** (môi trường `.venv` quản lý bằng `uv` nên dùng `uv sync`, không cần `pip`):
    ```powershell
-   # Chế độ MCP chuẩn:
+   # Chế độ MCP chuẩn (nhẹ, không cần SDK LLM):
    uv sync
-   # Hoặc cài thêm optional [agent] nếu chạy Headless CLI (report-agent-run):
+   # Hoặc cài thêm optional [agent] nếu chạy Headless CLI (report-agent-run) / --live-llm:
    uv sync --extra agent
    ```
 2. **Nạp dữ liệu kỳ mới vào kho CSV `data/store/<site_id>/`:**
@@ -29,22 +29,27 @@
 
 ### Chạy tự động Headless / Cron (`report-agent-run`) & Chạy Eval Suite
 
-Nếu muốn lập lịch chạy tuần tự động không cần mở IDE/Chat:
+Nếu muốn chạy Agent tự chủ không cần mở IDE/Chat (hoặc lập lịch chạy tuần):
 ```powershell
-$env:REPORT_AGENT_PROVIDER = "openai"   # hoặc "gemini" | "anthropic"
-$env:REPORT_AGENT_MODEL    = "gpt-4o-mini"
-$env:REPORT_AGENT_API_KEY  = "<your-api-key>"
+# Chọn 1 provider — ví dụ Gemini (đặt key trực tiếp trong ngoặc kép "...", KHÔNG thêm $env: hay < >):
+$env:REPORT_AGENT_PROVIDER = "gemini"                 # hoặc "openai" | "anthropic"
+$env:REPORT_AGENT_MODEL    = "gemini-3.1-flash-lite"  # hoặc "gemini-2.5-flash" | "gpt-4o-mini" | "claude-sonnet-4-20250514"
+$env:REPORT_AGENT_API_KEY  = "AIzaSy..."              # hoặc $env:GEMINI_API_KEY nếu đã có sẵn trong Windows
 
 .\.venv\Scripts\python.exe -m report_agent.agent.runner `
-  --site thanhnien --a-from 2026-11-02 --a-to 2026-11-08 --b-from 2026-11-09 --b-to 2026-11-15
+  --site thanhnien --a-from 2026-11-02 --a-to 2026-11-08 --b-from 2026-11-09 --b-to 2026-11-15 `
+  --token-budget 250000
 ```
+* **Các cờ tùy chọn hữu ích:** `--run-id <tên_kỳ>`, `--out-dir out`, `--ingest-dir data/<thư_mục>`, `--max-turns 8`, `--max-revisions 2`, `--token-budget 250000` (mặc định `120000`; khuyến nghị `250000` khi chạy live nhiều lượt), `--no-docx`.
+* **Exit codes:** `0` = xuất bản `VERIFIED`, `2` = dừng an toàn ở `needs_human_review` (chỉ lưu `draft_vK.md`, không xuất `.docx`), `1` = lỗi cấu hình/dữ liệu/API. *(Adapter tự động retry tối đa 3 lần khi gặp lỗi tạm thời `429`/`503`/`529`.)*
+
 Kiểm định chất lượng hồi quy (Eval Suite 3 kịch bản chuẩn):
 ```powershell
-# Chạy offline trong CI/pytest:
+# Chạy offline trong CI/pytest (không tốn token):
 .\.venv\Scripts\python.exe -m pytest tests/evals/ -v
 
 # Chạy Eval với model thật (--live-llm) và xuất eval_report.json:
-.\.venv\Scripts\python.exe -m report_agent.evals.harness --live-llm --out out/eval_workspace/eval_report_live.json
+.\.venv\Scripts\python.exe -m report_agent.evals.harness --live-llm --out out/live_eval/eval_report.json
 ```
 
 ---
@@ -111,6 +116,7 @@ Hầu hết các AI Agent chạy trên máy Windows dùng chung khối cấu hì
 
 > [!WARNING]
 > * Luôn dùng đường dẫn **`/mcp`** (Streamable HTTP), **không dùng `/sse`** cũ.
+> * **Bắt buộc định danh phiên trên `streamable-http`:** Khi chạy qua HTTP đa người dùng, client phải gửi header `Mcp-Session-Id` (hoặc `X-Session-Id`) hoặc truyền rõ tham số `session_id` trong mỗi lời gọi tool. Nếu bỏ trống cả hai, server sẽ từ chối bằng `ValueError` (tuyệt đối không fallback về session `"default"` dùng chung).
 > * Nếu nối từ **Claude.ai Web** hoặc **ChatGPT Web** ngoài Internet vào máy nội bộ, bắt buộc đưa qua **HTTPS** (reverse proxy / Cloudflare Tunnel) và thêm lớp xác thực (Bearer Token / OAuth) trước khi mở cổng.
 
 ---
@@ -139,10 +145,10 @@ Hầu hết các AI Agent chạy trên máy Windows dùng chung khối cấu hì
 | Thành phần | Tên | Mô tả |
 | :--- | :--- | :--- |
 | **Resource** | `report://sites` | JSON danh sách site hỗ trợ và 5 kỳ memo gần nhất. |
-| **Prompt** | `weekly_analyst_memo` | Tự nạp `knowledge/analyst_playbook.md` + site context để Agent điều tra 6 bước, tính Opportunity Sizing bằng `calc`, vẽ 2–3 biểu đồ động và lưu `memo.md` / `memo.docx`. |
+| **Prompt** | `weekly_analyst_memo` | Tự nạp `knowledge/analyst_playbook.md` + bảng ánh xạ `box_id` sinh động từ YAML + site context để Agent ưu tiên gọi `build_weekly_snapshot` và `get_recent_memos`, đào sâu bất thường bằng `query_data`/`calc`, vẽ 3–4 biểu đồ động và lưu qua Hard Gate `save_memo`. |
 
 > [!IMPORTANT]
-> **Trạng thái phiên `ToolLedger`:** Mọi tool ghi số liệu và danh sách ảnh PNG vào sổ chung trong tiến trình MCP. Mỗi khi chuyển sang kỳ hoặc câu hỏi phân tích mới, hãy yêu cầu Agent gọi **`get_schema(site_id=..., reset_ledger=True)`** đầu tiên để tránh lẫn số liệu hoặc ảnh của phiên cũ.
+> **Cô lập phiên `ToolLedger` (`SessionManager`, TTL 2 giờ):** Mỗi `session_id` có một `ToolLedger`, danh sách ảnh PNG và bộ đếm `save_attempts` riêng biệt (ở chế độ `stdio` đơn người dùng mặc định là `"default"`). Mỗi khi chuyển sang kỳ hoặc câu hỏi phân tích mới trong cùng phiên chat, hãy yêu cầu Agent gọi **`get_schema(site_id=..., reset_ledger=True)`** đầu tiên để làm sạch sổ kiểm toán của phiên đó.
 
 ### Từ điển Việt hóa `box_id` (site `thanhnien`)
 
@@ -183,7 +189,7 @@ Khi viết memo và vẽ biểu đồ gửi lãnh đạo (**Executive Surface**)
 
 ### Kịch bản 3 — Phân rã nguyên nhân theo box & kiểm tra độ bền
 **Prompt mẫu:**
-> *"Gọi `decompose_change` cho cả `device='mob'` và `device='pc'` (so sánh `2026-11-09..2026-11-15` với `2026-11-02..2026-11-08`). Liệt kê top box tăng/giảm theo đóng góp điểm phần trăm (`pp`) và `click/ngày` làm tròn số nguyên, kèm đúng lời giải thích độ bền từ `robust_summary_vi`."*
+> *"Dùng MCP `report-agent` với `site_id='thanhnien'`, gọi `decompose_change` cho cả `device='mob'` và `device='pc'` (so sánh `2026-11-09..2026-11-15` với `2026-11-02..2026-11-08`). Liệt kê top box tăng/giảm theo đóng góp điểm phần trăm (`pp`) và `click/ngày` làm tròn số nguyên, kèm đúng lời giải thích độ bền từ `robust_summary_vi`."*
 
 * **Tool Agent gọi:** `decompose_change` (`mob`, `pc`).
 
@@ -191,7 +197,7 @@ Khi viết memo và vẽ biểu đồ gửi lãnh đạo (**Executive Surface**)
 
 ### Kịch bản 4 — Truy vấn SQL ad-hoc kiểm tra đột biến theo từng ngày
 **Prompt mẫu:**
-> *"Dùng `query_data` truy vấn chuỗi lượt click và lượt hiển thị theo từng ngày (`2026-11-02` → `2026-11-15`) trên cả PC và Mobile của `Dành cho bạn - top` và `Có thể bạn quan tâm`. Kiểm tra xem ngày `2026-11-12` có phải đột biến đồng thời trên cả hai thiết bị hay không, rồi dùng `calc` tính mức tăng % so với Thứ 5 tuần trước (`2026-11-05`)."*
+> *"Dùng `query_data(site_id='thanhnien', ...)` truy vấn chuỗi lượt click và lượt hiển thị theo từng ngày (`2026-11-02` → `2026-11-15`) trên cả PC và Mobile của `Dành cho bạn - top` và `Có thể bạn quan tâm`. Kiểm tra xem ngày `2026-11-12` có phải đột biến đồng thời trên cả hai thiết bị hay không, rồi dùng `calc` tính mức tăng % so với Thứ 5 tuần trước (`2026-11-05`)."*
 
 * **Tool Agent gọi:** `query_data` → `calc`.
 
@@ -199,7 +205,7 @@ Khi viết memo và vẽ biểu đồ gửi lãnh đạo (**Executive Surface**)
 
 ### Kịch bản 5 — So sánh hiệu suất cặp box & tính Opportunity Sizing
 **Prompt mẫu:**
-> *"Gọi `compare_periods` với `group_by='box'` cho `device='pc'` và `device='mob'` kỳ `2026-11-02..2026-11-15`. So sánh cặp `Tin liên quan (BTV)` và `Tin liên quan (ALG)` về lượt hiển thị, `user_views` (ghi rõ đơn vị `user-box-days`), CTR và CTP. Dùng `calc` tính tỷ số CTR (`Ax`) và 2 kịch bản cơ hội tiềm năng (trần lý thuyết và bảo thủ 25%–50% khoảng cách) trên PC (cùng Tầng 2 đã xác minh)."*
+> *"Gọi `compare_periods(site_id='thanhnien', ...)` với `group_by='box'` cho `device='pc'` và `device='mob'` kỳ `2026-11-02..2026-11-15`. So sánh cặp `Tin liên quan (BTV)` và `Tin liên quan (ALG)` về lượt hiển thị, `user_views` (ghi rõ đơn vị `user-box-days`), CTR và CTP. Dùng `calc` (kèm `inputs=[call_id]`) tính tỷ số CTR (`Ax`) và 2 kịch bản cơ hội tiềm năng (trần lý thuyết và bảo thủ 25%–50% khoảng cách) trên PC (cùng Tầng 2 đã xác minh)."*
 
 * **Tool Agent gọi:** `compare_periods` (`box`) → `calc`.
 
@@ -207,7 +213,7 @@ Khi viết memo và vẽ biểu đồ gửi lãnh đạo (**Executive Surface**)
 
 ### Kịch bản 6 — Vẽ biểu đồ động Canva-ready & kiểm tra ảnh PNG
 **Prompt mẫu:**
-> *"Từ kết quả `decompose_change` Mobile vừa chạy (giữ nguyên `source_call_id`), gọi `plot_chart` với `chart_type='waterfall_contrib'`, `top_n=6`, tiêu đề takeaway bằng tiếng Việt tự nhiên có số khớp `ToolLedger` (không chèn mã `c-000X`, `box_id` thô hay tên tool/bảng). Sau đó mở file PNG trả về để kiểm tra chữ không chồng lấn rồi gửi tôi đường dẫn ảnh và `markdown_embed`."*
+> *"Từ kết quả `decompose_change` Mobile vừa chạy (giữ nguyên `source_call_id`), gọi `plot_chart(site_id='thanhnien', ...)` với `chart_type='waterfall_contrib'`, `top_n=6`, tiêu đề takeaway bằng tiếng Việt tự nhiên có số khớp `ToolLedger` (không chèn mã `c-000X`, `box_id` thô hay tên tool/bảng). Sau đó mở file PNG trả về để kiểm tra chữ không chồng lấn rồi gửi tôi đường dẫn ảnh và `markdown_embed`."*
 
 * **Ghi chú:** Hỗ trợ 5 khuôn `line_trend`, `waterfall_contrib`, `grouped_bar`, `horizontal_bar`, `stacked_bar`. Khi dùng `line_trend` kèm `split_date` và `highlight_x`, biểu đồ tự động gắn nhãn mốc nền cùng thứ tuần trước (`t-7`) bằng chữ xám trung tính.
 
@@ -217,12 +223,12 @@ Khi viết memo và vẽ biểu đồ gửi lãnh đạo (**Executive Surface**)
 *(Có thể chọn trực tiếp MCP Prompt `weekly_analyst_memo` trên UI Agent hoặc copy nguyên văn mẫu dưới đây.)*
 
 **Prompt mẫu:**
-> *"Hãy dùng prompt MCP `weekly_analyst_memo` (hoặc đọc `knowledge/analyst_playbook.md`) để viết **Weekly Analyst Memo** cho site `thanhnien`, kỳ `2026-11-02 → 2026-11-15` (so sánh Tuần 2 `2026-11-09..2026-11-15` với Tuần 1 `2026-11-02..2026-11-08`).*
+> *"Hãy dùng prompt MCP `weekly_analyst_memo(site_id='thanhnien', date_from='2026-11-02', date_to='2026-11-15')` (hoặc đọc `knowledge/analyst_playbook.md`) để viết **Weekly Analyst Memo** cho site `thanhnien`, so sánh Tuần 2 (`2026-11-09..2026-11-15`) với Tuần 1 (`2026-11-02..2026-11-08`).*
 >
 > *Yêu cầu bắt buộc:*
-> *1. Bắt đầu bằng `get_schema(site_id='thanhnien', reset_ledger=True)` và `get_site_context('thanhnien')`.*
-> *2. Điều tra đủ 6 bước bằng các tool MCP, tính Opportunity Sizing bằng `calc`, và vẽ 2–3 biểu đồ takeaway bằng `plot_chart` (mở xem ảnh PNG kiểm tra trước khi chốt).*
-> *3. Lưu bằng `save_memo(..., export_docx=True)` và tự sửa tối đa 2 vòng tới khi `verify_numbers.ok == true` (100%) và `style_warnings == []`.*
+> *1. Bắt đầu bằng `get_schema(site_id='thanhnien', reset_ledger=True)`, `get_site_context(site_id='thanhnien')`, `get_recent_memos(site_id='thanhnien')` và **`build_weekly_snapshot(site_id='thanhnien', a_from='2026-11-02', a_to='2026-11-08', b_from='2026-11-09', b_to='2026-11-15')`**.*
+> *2. Đào sâu các bất thường từ `anomalies_to_investigate` bằng `query_data` và batch `calc(expressions={...}, inputs=[...])`, sau đó vẽ 3–4 biểu đồ takeaway bằng `plot_chart(site_id='thanhnien', ...)` (mở xem ảnh PNG kiểm tra trước khi chốt).*
+> *3. Lưu bằng `save_memo(site_id='thanhnien', markdown=..., export_docx=True)` và tự sửa tối đa 2 vòng theo `revision_hint` tới khi `status == 'ok'` (`VERIFIED`, `verify_numbers.ok == true` 100%, `semantic_mismatches == []` và `style_warnings == []`).*
 > *4. Trả lại link `memo.md`, `memo.docx`, các biểu đồ PNG và tóm tắt Headline."*
 
 * **Đầu ra:** Lưu tại `out/thanhnien_memo_20261102_20261115/` (hoặc `run_id` / `out_dir` bạn chỉ định).
@@ -245,12 +251,12 @@ Khi viết memo và vẽ biểu đồ gửi lãnh đạo (**Executive Surface**)
 
 ## 5. 6 Nguyên tắc Vàng để Prompt luôn chạy mượt
 
-1. **Gọi đúng tên MCP server:** Mở đầu bằng *"Dùng MCP `report-agent`..."* để Agent không nhầm sang tool đọc file hay terminal khác.
-2. **Khóa chặt `Zero LLM Math`:** Luôn yêu cầu *"Mọi số phái sinh phải tính qua `calc` và nằm trong `ToolLedger`, không tính nhẩm"* để tránh sai công thức trọng số hoặc làm tròn.
+1. **Gọi đúng tên MCP server và truyền rõ `site_id`:** Mở đầu bằng *"Dùng MCP `report-agent` với `site_id='thanhnien'`..."* để Agent không nhầm sang tool khác và không gặp lỗi thiếu `site_id` (trừ khi bạn đã cấu hình biến môi trường `REPORT_AGENT_DEFAULT_SITE`).
+2. **Khóa chặt `Zero LLM Math`:** Luôn yêu cầu *"Mọi số phái sinh phải tính qua `calc(inputs=[call_id])` và nằm trong `ToolLedger`, không tính nhẩm"* để tránh sai công thức trọng số hoặc bị chặn `constant_only`.
 3. **Luôn mở phiên sạch:** Bắt đầu mọi kỳ hoặc câu hỏi phân tích mới bằng `get_schema(site_id=..., reset_ledger=True)` để xóa sổ kiểm toán và danh sách ảnh của phiên trước.
-4. **Đảm bảo dữ liệu đã nạp vào `data/store/<site_id>/`:** Mọi tool đều đọc từ kho CSV chuẩn hóa; nếu mới tải file Excel về máy, nhớ chạy `ingest_to_csv(...)` (Mục 1) trước khi hỏi Agent.
+4. **Đảm bảo dữ liệu đã nạp vào `data/store/<site_id>/`:** Mọi tool đều đọc từ kho CSV chuẩn hóa; nếu mới tải file Excel về thư mục con trong `data/`, hãy gọi MCP tool `ingest_data(site_id=..., data_dir='data/...')` hoặc chạy `ingest_to_csv(...)` (Mục 1) trước khi phân tích.
 5. **Đóng `memo.docx` trước khi ghi đè cùng kỳ:** Hoặc yêu cầu lưu sang thư mục khác (`out_dir="out/v2"`) để tránh lỗi Windows khóa file khi đang mở Microsoft Word.
-6. **Chốt đủ 3 điều kiện chất lượng trước khi gửi lãnh đạo:** (i) Mở xem trực quan các file PNG do `plot_chart` tạo, (ii) `verify_numbers.ok == true` (`100.00%`), và (iii) `style_warnings == []` (sạch lỗi văn phong & rác kỹ thuật).
+6. **Chốt đủ 3 điều kiện chất lượng trước khi gửi lãnh đạo:** (i) Mở xem trực quan các file PNG do `plot_chart` tạo, (ii) `verify_numbers.ok == true` (`100.00%`, `semantic_mismatches == []`), và (iii) `style_warnings == []` (vượt qua Hard Gate, `publication_status == "VERIFIED"`).
 
 ---
 
@@ -259,8 +265,8 @@ Khi viết memo và vẽ biểu đồ gửi lãnh đạo (**Executive Surface**)
 | Lỗi / Hiện tượng | Nguyên nhân chính | Cách xử lý / Prompt khắc phục ngay |
 | :--- | :--- | :--- |
 | **Agent không thấy MCP `report-agent` hoặc thiếu tool (khác 12 tools)** | File JSON sai cú pháp (thiếu escape `\\`, dư dấu phẩy cuối), hoặc chưa khởi động lại Agent / mở cuộc trò chuyện mới sau khi sửa cấu hình. | Kiểm tra JSON theo [`mcp_config.example.json`](mcp_config.example.json), reload/khởi động lại Agent và kiểm tra mục `MCP Servers` hiện xanh đủ **12 tools**. |
-| **`get_schema` / `query_data` không thấy kỳ mới hoặc báo thiếu dữ liệu** | File export mới chưa được nạp vào kho CSV `data/store/<site_id>/`. | Chạy lệnh Python `ingest_to_csv(...)` (Mục 1), sau đó gọi lại `get_schema(site_id=..., reset_ledger=True)`. |
+| **Tool MCP báo `ValueError: Thiếu tham số bắt buộc site_id`** | Server đã bỏ hardcode mặc định `"thanhnien"` để hỗ trợ đa đầu báo. | Truyền rõ `site_id='thanhnien'` (hoặc mã site từ `list_sites`), hoặc thêm `"REPORT_AGENT_DEFAULT_SITE": "thanhnien"` vào `env` trong cấu hình MCP. |
+| **`get_schema` / `query_data` không thấy kỳ mới hoặc báo thiếu dữ liệu** | File export mới chưa được nạp vào kho CSV `data/store/<site_id>/`. | Gọi MCP tool `ingest_data(site_id=..., data_dir='data/...')` hoặc chạy Python `ingest_to_csv(...)` (Mục 1), sau đó gọi lại `get_schema(site_id=..., reset_ledger=True)`. |
 | **`query_data` báo SQL bị từ chối bởi `sql_guard`** | Câu SQL có nhiều lệnh (`;`), chứa lệnh ghi/hệ thống (`PRAGMA`, `COPY`, `ATTACH`, `DROP`, `read_csv`...), hoặc không bắt đầu bằng `SELECT` / `WITH`. | Viết lại thành đúng 1 câu truy vấn chỉ đọc `SELECT` hoặc `WITH ... SELECT` chỉ tham chiếu `box_daily` và `site_daily`. |
 | **`PermissionError` khi ghi `memo.docx`** | File `memo.docx` cũ đang mở trong Microsoft Word nên Windows khóa ghi đè. | Đóng file Word đang mở, hoặc yêu cầu Agent lưu sang `out_dir="out/v2"`. |
-| **`save_memo` trả `needs_revision=true` hoặc `plot_chart` báo lỗi tiêu đề / Zero LLM Math** | Còn con số trong memo hoặc tiêu đề biểu đồ chưa khớp `ToolLedger` (do tính nhẩm), hoặc `title` quá ngắn (`< 12` ký tự / `< 3` từ), hoặc chứa mã nội bộ (`c-000X`, tên tool/bảng). | Nhắc Agent gọi `calc` cho từng token lệch trong `verify_numbers.unmatched`, viết lại tiêu đề biểu đồ tự nhiên sạch mã nội bộ, rồi gọi `save_memo` lại (tối đa 2 vòng). |
-| **`save_memo` trả `needs_style_polish=true` (`style_warnings` không rỗng)** | `lint_executive` phát hiện 1 trong 6 lỗi bề mặt gửi lãnh đạo: còn mã `c-000X`, còn `box_id` thô tiếng Anh, cú pháp/cờ kỹ thuật (`= true/false`, `insufficient_history`, `contrib_pp`...), số lượng lớn còn phần thập phân (`.00`/`.57`), nhãn độ bền mơ hồ (`Bền (0/7)`), hoặc lặp `>= 3` số `%` trong mục Câu hỏi. | Nhắc Agent đọc từng mục trong `style_warnings`, sửa lại đúng chuẩn tiếng Việt ở `knowledge/analyst_playbook.md` (dùng `robust_summary_vi`, làm tròn số nguyên cho số lượng `>= 10`, bỏ `%` lặp ở mục Câu hỏi), rồi gọi `save_memo` lại tới khi `style_warnings == []`. |
+| **`save_memo` trả `status="needs_revision"` / `"needs_human_review"` (chỉ lưu `draft_vK.md`, chưa xuất `.docx`)** | **Hard Gate** chặn vì còn số chưa khớp `ToolLedger` (`unmatched`), lệch ngữ nghĩa bảng Scorecard/Phụ lục (`semantic_mismatches`), hoặc vi phạm **1 trong 8 quy tắc** của `lint_executive`: mã `c-000X`, `box_id` thô, cú pháp/cờ kỹ thuật, số thập phân nặng trên số lượng lớn, nhãn độ bền mơ hồ, lặp `>= 3` số `%` ở mục Câu hỏi, thiếu cột `CTP (%)` cạnh `CTP WoW`, hoặc nhồi `>= 8` token số vào 1 bullet. | Nhắc Agent đọc `revision_hint`, `verify_numbers` và `style_warnings`: gọi `calc(inputs=[...])` cho số phái sinh hợp lệ, sửa sạch lỗi ngữ nghĩa bảng & 8 quy tắc lint rồi gọi `save_memo` lại (tối đa 2 vòng). Chỉ dùng `force_export=True` khi thực sự cần xuất bản nháp (`UNVERIFIED_DRAFT`). |

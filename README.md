@@ -10,7 +10,7 @@ Hệ thống phân tích dữ liệu đa đầu báo (config-driven qua `knowled
 3. **Biểu đồ động PNG (`charts/*.png`, 200 DPI)** — 5 khuôn khai báo (`line_trend`, `waterfall_contrib`, `grouped_bar`, `horizontal_bar`, `stacked_bar`), kiểm tra Zero LLM Math trên tiêu đề/chú thích, legend động, nhãn nền `t-7`, tự Việt hóa `box_id` thô.
 4. **Thư mục kiểm toán (`audit/`):**
    * `tool_ledger.json` — sổ kiểm toán nén gọn toàn bộ lệnh tool và số liệu gốc của phiên (`ToolLedger`, `< 400 KB`).
-   * `memo_numbers_check.json` — kết quả `verify_numbers` (100% số khớp `ToolLedger`, chặn `calc` hằng số giả `constant_only`, whitelist ngưỡng tĩnh `site_cfg.thresholds`, và kiểm tra ngữ nghĩa bảng `verify_table_rows`).
+   * `memo_numbers_check.json` — kết quả `verify_numbers` (100% số khớp `ToolLedger`, chặn `calc` hằng số giả `constant_only`, whitelist ngưỡng tĩnh `site_cfg.thresholds`, kiểm tra ngữ nghĩa bảng Phụ lục `verify_table_rows` và Scorecard 2×7 `verify_scorecard_rows`).
    * `memo_style_check.json` — kết quả `lint_executive` kiểm tra 8 quy tắc vệ sinh bề mặt gửi lãnh đạo.
    * `publication_status.json` — trạng thái xuất bản (`VERIFIED` hoặc `UNVERIFIED_DRAFT` khi ép xuất bằng `force_export=True`).
    * `run_summary.json` — bộ nhớ xuyên kỳ (Headline, Top Findings, P0/P1/P2 Action Plan, Câu hỏi mở) phục vụ `get_recent_memos`.
@@ -43,18 +43,22 @@ uv sync --extra agent
 ### Nạp dữ liệu kỳ mới vào `data/store/<site_id>/`
 * Kho dữ liệu `data/store/<site_id>/` gồm 2 file chuẩn hóa: `box_daily.csv` và `site_daily.csv`.
 * Bộ dữ liệu mẫu **golden** của `thanhnien` (`2026-11-02` → `2026-11-15`) đã được nạp sẵn tại `data/store/thanhnien/`.
-* Khi có file export Metabase kỳ mới (`.xlsx` hoặc `.csv`, đặt tên chứa `website` và `box_rec`/`box` trong thư mục con của `data/`), có thể nạp trực tiếp qua MCP tool **`ingest_data(site_id=..., data_dir="data/...")`**, truyền `--ingest-dir data/...` cho `report-agent-run`, hoặc chạy Python:
+* Khi có file export Metabase kỳ mới (`.xlsx` hoặc `.csv`, đặt tên chứa `website` và `box_rec`/`box` trong thư mục con của `data/`), có thể nạp trực tiếp qua MCP tool **`ingest_data(site_id=..., data_dir="data/...")`**, truyền `--ingest-dir data/...` cho `report-agent-run`, hoặc chạy Python (`store/ingest.py` tự kiểm tra `site_id` và khóa đường dẫn trong `data/` ở cả tầng lõi lẫn tầng MCP):
   ```powershell
   .\.venv\Scripts\python.exe -c "from report_agent.store import ingest_to_csv; print(ingest_to_csv('thanhnien', data_dir='data/golden'))"
   ```
 
-### Nguyên tắc Zero LLM Math & Executive Polish
-* **Không cần API key trong repo:** Toàn bộ suy luận do LLM của AI Agent đang kết nối đảm nhiệm; 100% phép tính số học, truy vấn SQL, phân rã biến động, vẽ biểu đồ và kiểm định đều chạy bằng lõi Python / DuckDB.
+### Nguyên tắc Zero LLM Math, Hard Gate & Quản lý API Key
+* **Không lưu API key trong repo:**
+  * Ở **chế độ MCP Server (`report-agent-mcp`)**, toàn bộ suy luận do LLM của AI Agent Host đang kết nối đảm nhiệm — không cần cấu hình API key riêng.
+  * Ở **chế độ Headless CLI (`report-agent-run`) & Live Eval (`--live-llm`)**, API key được truyền qua biến môi trường (`REPORT_AGENT_API_KEY` hoặc fallback `GEMINI_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`) và luôn được che kín (`redact_secrets`) khỏi log/trace.
+  * 100% phép tính số học, truy vấn SQL, phân rã biến động, vẽ biểu đồ và kiểm định đều chạy bằng lõi Python / DuckDB.
 * **An toàn truy vấn (`sql_guard`):** `query_data` chỉ chấp nhận duy nhất 1 câu `SELECT` / `WITH ... SELECT` trên hai bảng in-memory `box_daily` và `site_daily` (giới hạn mặc định 500 dòng).
 * **Không tính nhẩm (`ToolLedger` + `calc`):** Mọi số liệu gốc và số phái sinh (bao gồm Opportunity Sizing, tỷ số `Ax`, phần trăm thay đổi) phải đi qua tool và được ghi vào `ToolLedger`.
-* **Hai lớp kiểm định tự động trước khi xuất bản:**
-  * `verify_numbers`: quét toàn bộ token số trong `memo.md` đối chiếu `ToolLedger`, mục tiêu **`ok == true` (100.00%)**.
-  * `lint_executive`: chặn rác kỹ thuật (`c-000X`, `box_id` thô tiếng Anh, cờ lập trình, số lẻ nặng trên số lượng lớn, nhãn độ bền mơ hồ, lặp chuỗi `%` trong mục Câu hỏi), mục tiêu **`style_warnings == []`**.
+* **Hard Gate xuất bản dùng chung (`memo/publish.py`):** Cả `save_memo` (MCP) lẫn `AnalystAgentRunner` (CLI) đi qua cùng 1 cổng chặn cứng trước khi xuất `memo.md` / `memo.docx`:
+  * `verify_numbers`: quét toàn bộ token số trong bản nháp đối chiếu `ToolLedger`, kèm `verify_table_rows` (Phụ lục 11 cột) và `verify_scorecard_rows` (Scorecard 2×7) — bắt buộc **`ok == true` (100.00%, 0 semantic mismatches)**.
+  * `lint_executive`: kiểm tra **8 quy tắc** vệ sinh bề mặt gửi lãnh đạo (`raw_call_id`, `raw_box_id`, `code_syntax_jargon`, `heavy_decimals_on_counts`, `ambiguous_robust_label`, `repeated_pct_in_questions`, `missing_ctp_abs_column`, `dense_numbers_in_bullet`) — bắt buộc **`style_warnings == []`**.
+  * Nếu chưa đạt (và `force_export=False`), hệ thống chỉ lưu `audit/draft_vK.md` và trả `needs_revision` / `needs_human_review`, **không xuất `memo.docx`**.
   * `render_memo_docx(..., strip_audit_refs=True)`: lớp bảo hiểm thứ hai tự động lược bỏ `(c-000X)` khi xuất `memo.docx`.
 
 ---
@@ -73,16 +77,18 @@ uv sync
 
 **3. Chạy Headless Bounded Agent (CLI / Cron — không cần IDE/MCP Host):**
 ```powershell
-$env:REPORT_AGENT_PROVIDER = "openai"   # hoặc "gemini" | "anthropic"
-$env:REPORT_AGENT_MODEL    = "gpt-4o-mini"
+# Ví dụ với Gemini (hoặc "openai" + "gpt-4o-mini", hoặc "anthropic" + "claude-sonnet-4-20250514"):
+$env:REPORT_AGENT_PROVIDER = "gemini"
+$env:REPORT_AGENT_MODEL    = "gemini-3.1-flash-lite"   # hoặc "gemini-2.5-flash"
 $env:REPORT_AGENT_API_KEY  = "<your-api-key>"
 
 .\.venv\Scripts\python.exe -m report_agent.agent.runner `
-  --site thanhnien --a-from 2026-11-02 --a-to 2026-11-08 --b-from 2026-11-09 --b-to 2026-11-15
-# Hoặc dùng console script sau khi uv sync:
-.\.venv\Scripts\report-agent-run.exe --site thanhnien --a-from 2026-11-02 --a-to 2026-11-08 --b-from 2026-11-09 --b-to 2026-11-15
+  --site thanhnien --a-from 2026-11-02 --a-to 2026-11-08 --b-from 2026-11-09 --b-to 2026-11-15 `
+  --token-budget 250000
+# Hoặc dùng console script sau khi uv sync --extra agent:
+.\.venv\Scripts\report-agent-run.exe --site thanhnien --a-from 2026-11-02 --a-to 2026-11-08 --b-from 2026-11-09 --b-to 2026-11-15 --token-budget 250000
 ```
-*(Exit code: `0` = xuất bản `VERIFIED`, `2` = dừng an toàn ở `needs_human_review` và không xuất `.docx`, `1` = lỗi cấu hình/dữ liệu.)*
+*(Các cờ tùy chọn: `--run-id`, `--out-dir`, `--ingest-dir data/...`, `--max-turns` [mặc định 8], `--max-revisions` [mặc định 2], `--token-budget` [mặc định 120000; khuyến nghị 250000 khi chạy live nhiều lượt], `--no-docx`. Adapter LLM tự động retry có backoff tối đa 3 lần khi gặp lỗi tạm thời `429`/`503`/`529`. Exit code: `0` = xuất bản `VERIFIED`, `2` = dừng an toàn ở `needs_human_review` và không xuất `.docx`, `1` = lỗi cấu hình/dữ liệu/API.)*
 
 **4. Khởi chạy Interactive MCP Server (`stdio` & `streamable-http` đa phiên an toàn):**
 ```powershell
@@ -94,6 +100,7 @@ $env:REPORT_AGENT_API_KEY  = "<your-api-key>"
 # Chế độ Streamable HTTP dùng chung nội bộ (cô lập hoàn toàn theo session_id + TTL 2 giờ):
 .\.venv\Scripts\python.exe -m report_agent.mcp_server --transport streamable-http --host 127.0.0.1 --port 8000
 ```
+*(Lưu ý: ở chế độ `streamable-http`, client **bắt buộc** truyền tham số `session_id` hoặc header `Mcp-Session-Id` — server không fallback về session `"default"` dùng chung để tránh rò rỉ trạng thái giữa các người dùng.)*
 
 **5. Sinh khung cấu hình YAML cho đầu báo mới:**
 ```powershell
@@ -179,10 +186,10 @@ Xem mẫu chuẩn tại [`mcp_config.example.json`](mcp_config.example.json), sa
 | **Prompt** | `weekly_analyst_memo` | Nạp `knowledge/analyst_playbook.md` + bảng ánh xạ `box_id` sinh động từ YAML + site context. |
 
 ### 4 câu lệnh chat mẫu trong AI Agent
-1. **Kiểm tra phạm vi & lịch sử memo:** *"Gọi `list_sites`, `get_schema(site_id='thanhnien', reset_ledger=True)` và `get_site_context('thanhnien')` để kiểm tra vùng phủ ngày và trạng thái giao diện PC/Mobile."*
-2. **So sánh tổng thể & phân rã biến động:** *"So sánh Tuần 2 (`2026-11-09..2026-11-15`) với Tuần 1 (`2026-11-02..2026-11-08`) bằng `compare_periods` (`site`, `device`) và `decompose_change` trên cả Mobile lẫn PC."*
-3. **Truy vấn SQL & vẽ biểu đồ động:** *"Dùng `query_data` kiểm tra chuỗi click theo ngày của box `Dành cho bạn - top` từ `2026-11-02` đến `2026-11-15`, sau đó vẽ biểu đồ `line_trend` đánh dấu ngày `2026-11-12` (chia tuần tại `2026-11-09`) bằng `plot_chart`."*
-4. **Viết trọn bộ Weekly Analyst Memo:** *"Dùng prompt MCP `weekly_analyst_memo` viết Weekly Analyst Memo cho site `thanhnien` kỳ `2026-11-02 → 2026-11-15`, vẽ 2–3 biểu đồ takeaway, lưu bằng `save_memo(..., export_docx=True)` và tự sửa tới khi `verify_numbers.ok == true` và `style_warnings == []`."*
+1. **Kiểm tra phạm vi & lịch sử memo:** *"Gọi `list_sites`, `get_schema(site_id='thanhnien', reset_ledger=True)` và `get_site_context(site_id='thanhnien')` để kiểm tra vùng phủ ngày và trạng thái giao diện PC/Mobile."*
+2. **So sánh tổng thể & phân rã biến động:** *"Với `site_id='thanhnien'`, gọi `compare_periods` (`site`, `device`) và `decompose_change` trên cả Mobile lẫn PC so sánh Tuần 2 (`2026-11-09..2026-11-15`) với Tuần 1 (`2026-11-02..2026-11-08`)."*
+3. **Truy vấn SQL & vẽ biểu đồ động:** *"Dùng `query_data(site_id='thanhnien', ...)` kiểm tra chuỗi click theo ngày của box `Dành cho bạn - top` từ `2026-11-02` đến `2026-11-15`, sau đó vẽ biểu đồ `line_trend` đánh dấu ngày `2026-11-12` (chia tuần tại `2026-11-09`) bằng `plot_chart(site_id='thanhnien', ...)`."*
+4. **Viết trọn bộ Weekly Analyst Memo:** *"Dùng prompt MCP `weekly_analyst_memo(site_id='thanhnien', date_from='2026-11-02', date_to='2026-11-15')`: gọi `get_schema(site_id='thanhnien', reset_ledger=True)`, `get_site_context`, `get_recent_memos` và **`build_weekly_snapshot`** trước, sau đó đào sâu bất thường bằng `query_data`/`calc`, vẽ 3–4 biểu đồ takeaway bằng `plot_chart`, lưu bằng `save_memo(site_id='thanhnien', ..., export_docx=True)` và tự sửa tối đa 2 vòng tới khi `status == 'ok'` (`VERIFIED`)."*
 
 ---
 
@@ -192,7 +199,7 @@ Xem mẫu chuẩn tại [`mcp_config.example.json`](mcp_config.example.json), sa
 c:\agent-for-analysis-local/
 ├── .vscode/mcp.json                  # Cấu hình MCP Server cho VS Code (Copilot Agent Mode)
 ├── mcp_config.example.json           # Mẫu cấu hình MCP Server (Stdio & Streamable HTTP)
-├── pyproject.toml                    # Cấu hình Python 3.11, dependencies & script report-agent-mcp
+├── pyproject.toml                    # Cấu hình Python 3.11, dependencies & scripts report-agent-mcp, report-agent-run
 ├── README.md                         # Tổng quan kỹ thuật dự án
 ├── USER_GUIDE.md                     # Hướng dẫn gắn MCP đa nền tảng & 8 kịch bản prompt mẫu
 ├── data/
@@ -212,11 +219,11 @@ c:\agent-for-analysis-local/
 ├── scripts/
 │   └── scaffold_site_yaml.py         # CLI sinh khung knowledge/sites/<site_id>.yaml từ file raw
 ├── src/report_agent/
-│   ├── agent/                        # llm_client.py, state.py, runner.py (Bounded Level-4 Runtime & CLI)
+│   ├── agent/                        # llm_client.py (3 adapters + retry 429/503), state.py, runner.py (Bounded Level-4 Runtime & CLI)
 │   ├── analytics/                    # metrics_core.py (active KPI math) + engine.py (legacy compatibility)
 │   ├── data/                         # base.py, local_provider.py (đọc Excel/CSV, phân loại box)
-│   ├── evals/                        # causal_judge.py (5 luật nhân quả) + harness.py (3 kịch bản Eval)
-│   ├── memo/                         # verify_numbers.py (+ verify_table_rows), lint_executive.py, run_summary.py
+│   ├── evals/                        # causal_judge.py (5 luật nhân quả + paraphrase tiếng Việt) + harness.py (3 kịch bản Eval)
+│   ├── memo/                         # publish.py (Single Source of Truth Hard Gate), verify_numbers.py (+ verify_table_rows & verify_scorecard_rows), lint_executive.py (8 luật), run_summary.py
 │   ├── render/                       # memo_docx.py (xuất memo.docx A4 dọc/ngang, footer đa site)
 │   ├── store/                        # schema.py, ingest.py, repository.py (CSV store)
 │   ├── toolkit/                      # envelope.py, sql_guard.py, query.py, compare.py, calc.py, snapshot.py, context.py, charts.py
@@ -247,4 +254,5 @@ c:\agent-for-analysis-local/
 - [x] **Phase 2 — Xương sống Cấp 3 & Data Lifecycle:** `build_weekly_snapshot` (1 `call_id`), batch `calc()`, cắt spam `caveats` & nén `tool_ledger.json` (< 400 KB), tách `analytics/metrics_core.py`, expose `ingest_data` an toàn trong `data/`, bộ nhớ xuyên kỳ `run_summary.json` + `get_recent_memos`.
 - [x] **Phase 3 — Bounded Agent Runtime Cấp 4:** `agent/llm_client.py` (OpenAI/Gemini/Anthropic/Mock lazy-import + secret redaction), `agent/state.py`, `agent/runner.py` 4 pha + CLI `report-agent-run`.
 - [x] **Phase 4 — Eval Harness & Production Readiness:** `evals/causal_judge.py` (5 luật nhân quả/kỷ luật nghiệp vụ), `evals/harness.py` (3 kịch bản Golden + Synthetic + New Site unknown UI), CI Gate `tests/evals/test_agent_eval_suite.py` & xuất `eval_report.json`.
+- [x] **Phase 5 — True Agent Gap Fixes (Bước 1–5) & Live API Verification:** Vá wire-protocol multi-tool + tự retry `429/503` cho cả 3 LLM adapters (`llm_client.py`), bọc lỗi runtime + nối Cross-week Memory & tool-free finalization cho Pha 3 (`runner.py`), khóa cô lập session `streamable-http` & phòng thủ path traversal 2 lớp (`store/ingest.py`), hợp nhất Hard Gate dùng chung `memo/publish.py` + `verify_scorecard_rows`, gỡ hardcode `thanhnien` trong MCP (`FastMCP("report-agent")` + `REPORT_AGENT_DEFAULT_SITE`), gia cố `causal_judge.py` (+ test paraphrase) và nghiệm thu **`3/3` kịch bản `--live-llm` PASS 100%**.
 - [ ] **Mở khóa Sơ đồ UI Mobile:** Bổ sung tài liệu vị trí các box rec trên Mobile Detail Page để cập nhật `ui_layout.mob.status` trong `knowledge/sites/thanhnien.yaml` từ `unknown` sang `verified`.
