@@ -139,6 +139,7 @@ def evaluate_and_publish_memo(
     force_export: bool = False,
     root_dir: Optional[Union[Path, str]] = None,
     period: Optional[Mapping[str, Any]] = None,
+    require_executive_structure: bool = False,
 ) -> dict[str, Any]:
     """Single source of truth for Hard Gate verification and memo publication.
 
@@ -167,6 +168,7 @@ def evaluate_and_publish_memo(
         markdown,
         site_cfg=site_cfg,
         output_path=style_check_path,
+        require_executive_structure=require_executive_structure,
     )
     check_report = verify_numbers(
         markdown,

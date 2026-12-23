@@ -32,7 +32,14 @@ _CODE_SYNTAX_RE = re.compile(
     r"|\bexposure_matched\b"
     r"|\b(?:box|site)_missing_dates\b"
     r"|\bis_partial_day\b"
-    r"|\bmissing_dates\b)",
+    r"|\bmissing_dates\b"
+    r"|\bsingle_day_spike\b"
+    r"|\brobust_fail\b"
+    r"|\bplatform_divergence\b"
+    r"|\bstructural_gap\b"
+    r"|\balg_self_critique\b"
+    r"|\bneeds_human_review\b"
+    r"|\bneeds_revision\b)",
     re.IGNORECASE,
 )
 
@@ -54,6 +61,13 @@ _ROBUST_EXPLANATION_RE = re.compile(
 )
 
 _HEADING_RE = re.compile(r"^(#{1,4})\s+(.+)$")
+_HEADLINE_HEADING_RE = re.compile(r"^headline\b", re.IGNORECASE)
+_FINDING_HEADING_RE = re.compile(r"\bphát\s+hiện\b", re.IGNORECASE)
+_ACTION_HEADING_RE = re.compile(r"(?:bảng\s+giao\s+việc|action\s+plan)", re.IGNORECASE)
+_APPENDIX_HEADING_RE = re.compile(r"\bphụ\s+lục\b", re.IGNORECASE)
+_ACTION_PRIORITY_COL_RE = re.compile(r"(?:ưu\s+tiên|\bpriority\b|mức\s+độ)", re.IGNORECASE)
+_ACTION_OWNER_COL_RE = re.compile(r"(?:đầu\s+mối|bộ\s+phận|\bowner\b|phụ\s+trách)", re.IGNORECASE)
+_USER_BOX_DAYS_RE = re.compile(r"\buser-box-days\b", re.IGNORECASE)
 _QUESTION_HEADING_RE = re.compile(r"câu\s+hỏi", re.IGNORECASE)
 _PCT_TOKEN_RE = re.compile(r"[+-]?\d+(?:[.,]\d+)?%")
 
@@ -134,6 +148,7 @@ def lint_executive(
     *,
     site_cfg: Optional[SiteConfig] = None,
     output_path: Optional[Union[Path, str]] = None,
+    require_executive_structure: bool = False,
 ) -> dict[str, Any]:
     """Scan boss-facing memo Markdown for technical jargon, raw IDs, and readability issues.
 
@@ -146,6 +161,7 @@ def lint_executive(
       6. repeated_pct_in_questions
       7. missing_ctp_abs_column
       8. dense_numbers_in_bullet
+      9. missing_executive_sections (only when `require_executive_structure=True`)
     """
     warnings: list[dict[str, Any]] = []
     box_specs = _build_box_id_specs(site_cfg)
@@ -165,6 +181,23 @@ def lint_executive(
     question_line = 0
     question_heading = ""
     question_pct_tokens: list[str] = []
+
+    # Track Executive structural completeness for Rule 9
+    has_headline_heading = False
+    has_finding_heading = False
+    has_action_heading = False
+    has_action_table = False
+    in_action_section = False
+    action_level = 0
+    action_heading_line = 1
+    action_heading_text = ""
+    has_question_heading = False
+    has_appendix_heading = False
+    has_user_box_days_in_appendix = False
+    in_appendix_section = False
+    appendix_level = 0
+    appendix_heading_line = 1
+    appendix_heading_text = ""
 
     def _flush_question_section() -> None:
         nonlocal in_question_section, question_level, question_line, question_heading, question_pct_tokens
@@ -209,6 +242,11 @@ def lint_executive(
         if is_table_header:
             in_table = True
             header_cells = _parse_table_cells(stripped)
+            if in_action_section:
+                has_priority_col = any(_ACTION_PRIORITY_COL_RE.search(c) for c in header_cells)
+                has_owner_col = any(_ACTION_OWNER_COL_RE.search(c) for c in header_cells)
+                if has_priority_col and has_owner_col:
+                    has_action_table = True
             ctp_wow_cols = [c for c in header_cells if _CTP_WOW_COL_RE.search(c)]
             if ctp_wow_cols:
                 has_ctp_abs = any(
@@ -231,13 +269,42 @@ def lint_executive(
         elif in_table and ("|" not in stripped or not stripped):
             in_table = False
 
-        # Track question section boundaries on headings
+        # Track section boundaries on headings
         h_match = _HEADING_RE.match(stripped)
         if h_match:
             level = len(h_match.group(1))
             heading_text = h_match.group(2).strip()
+            clean_heading = _MD_INLINE_STRIP_RE.sub("", heading_text).strip()
             if in_question_section and level <= question_level:
                 _flush_question_section()
+            if in_action_section and level <= action_level:
+                in_action_section = False
+                action_level = 0
+            if in_appendix_section and level <= appendix_level:
+                in_appendix_section = False
+                appendix_level = 0
+
+            if level == 2 and _HEADLINE_HEADING_RE.match(clean_heading):
+                has_headline_heading = True
+            if level in (2, 3) and _FINDING_HEADING_RE.search(clean_heading):
+                has_finding_heading = True
+            if level in (2, 3) and _ACTION_HEADING_RE.search(clean_heading):
+                if not has_action_heading:
+                    has_action_heading = True
+                    action_heading_line = line_no
+                    action_heading_text = stripped
+                in_action_section = True
+                action_level = level
+            if level in (2, 3) and _QUESTION_HEADING_RE.search(clean_heading):
+                has_question_heading = True
+            if level <= 2 and _APPENDIX_HEADING_RE.search(clean_heading):
+                if not has_appendix_heading:
+                    has_appendix_heading = True
+                    appendix_heading_line = line_no
+                    appendix_heading_text = stripped
+                in_appendix_section = True
+                appendix_level = level
+
             if not in_question_section and _QUESTION_HEADING_RE.search(heading_text):
                 in_question_section = True
                 question_level = level
@@ -250,6 +317,8 @@ def lint_executive(
 
         if in_question_section and not h_match:
             question_pct_tokens.extend(_PCT_TOKEN_RE.findall(masked))
+        if in_appendix_section and not h_match and _USER_BOX_DAYS_RE.search(masked):
+            has_user_box_days_in_appendix = True
 
         # 1. raw_call_id
         for m in _RAW_CALL_ID_RE.finditer(masked):
@@ -372,6 +441,94 @@ def lint_executive(
                     )
 
     _flush_question_section()
+
+    # 9. missing_executive_sections (opt-in structural Hard Gate for full Executive Memos)
+    if require_executive_structure:
+        if not has_headline_heading:
+            warnings.append(
+                {
+                    "rule": "missing_executive_sections",
+                    "line": 1,
+                    "match": "## Headline",
+                    "message": (
+                        "Thiếu mục '## Headline' (heading cấp 2 bắt buộc để render Callout Box #F4F7FA trong memo.docx)."
+                    ),
+                    "context": "",
+                }
+            )
+        if not has_finding_heading:
+            warnings.append(
+                {
+                    "rule": "missing_executive_sections",
+                    "line": 1,
+                    "match": "### Phát hiện",
+                    "message": (
+                        "Thiếu tiêu đề Phát hiện (cần ít nhất 1 heading '## Phát hiện' hoặc '### Phát hiện ...')."
+                    ),
+                    "context": "",
+                }
+            )
+        if not has_action_heading:
+            warnings.append(
+                {
+                    "rule": "missing_executive_sections",
+                    "line": 1,
+                    "match": "## Bảng giao việc tuần",
+                    "message": (
+                        "Thiếu mục '## Bảng giao việc tuần' (hoặc '## Action Plan') kèm bảng Markdown có cột 'Ưu tiên' và 'Bộ phận đầu mối'."
+                    ),
+                    "context": "",
+                }
+            )
+        elif not has_action_table:
+            warnings.append(
+                {
+                    "rule": "missing_executive_sections",
+                    "line": action_heading_line,
+                    "match": "Bảng giao việc (thiếu bảng Ưu tiên / Đầu mối)",
+                    "message": (
+                        "Mục Bảng giao việc thiếu bảng Markdown hợp lệ có đủ cột 'Ưu tiên' và 'Đầu mối' / 'Bộ phận đầu mối'."
+                    ),
+                    "context": action_heading_text[:160],
+                }
+            )
+        if not has_question_heading:
+            warnings.append(
+                {
+                    "rule": "missing_executive_sections",
+                    "line": 1,
+                    "match": "## Câu hỏi cần người trả lời",
+                    "message": (
+                        "Thiếu mục '## Câu hỏi cần người trả lời' (hoặc '## Câu hỏi')."
+                    ),
+                    "context": "",
+                }
+            )
+        if not has_appendix_heading:
+            warnings.append(
+                {
+                    "rule": "missing_executive_sections",
+                    "line": 1,
+                    "match": "## Phụ lục",
+                    "message": (
+                        "Thiếu mục '## Phụ lục' kèm dòng chú thích 'user-box-days' (giải thích đơn vị tiếp cận cấp box)."
+                    ),
+                    "context": "",
+                }
+            )
+        elif not has_user_box_days_in_appendix:
+            warnings.append(
+                {
+                    "rule": "missing_executive_sections",
+                    "line": appendix_heading_line,
+                    "match": "user-box-days",
+                    "message": (
+                        "Mục '## Phụ lục' thiếu dòng chú thích bắt buộc 'user-box-days' "
+                        "(vd: 'User View/Click cấp box là user-box-days, không phải người dùng độc nhất.')."
+                    ),
+                    "context": appendix_heading_text[:160],
+                }
+            )
 
     summary_by_rule: dict[str, int] = {}
     for item in warnings:

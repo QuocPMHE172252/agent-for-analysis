@@ -36,8 +36,16 @@ def _all_anomalies_from_messages(messages: list[dict]) -> list[str]:
     return []
 
 
-def _make_clean_memo_template(chart_embeds: list[str], keep_reading_pct: str = "61.38%") -> str:
+def _make_clean_memo_template(
+    chart_embeds: list[str],
+    keep_reading_pct: str | None = "61.38%",
+) -> str:
     embeds_block = "\n\n".join(chart_embeds)
+    finding_detail = (
+        f"Dành cho bạn - top giữ mạch đọc đạt {keep_reading_pct}."
+        if keep_reading_pct is not None
+        else "Dành cho bạn - top ghi nhận chênh lệch rõ giữa PC và Mobile."
+    )
     return (
         "# Weekly Analyst Memo — Báo Thanh Niên\n\n"
         "## Headline\n"
@@ -47,7 +55,7 @@ def _make_clean_memo_template(chart_embeds: list[str], keep_reading_pct: str = "
         "{{BASELINE_SCORECARD_TABLE}}\n\n"
         "### Phát hiện 1: Mobile giảm 5.60% trên cả nhóm thuật toán lẫn biên tập\n"
         "- `[SỐ LIỆU]` Cả nhóm thuật toán và biên tập tay trên Mobile đều giảm cùng chiều; "
-        f"Dành cho bạn - top giữ mạch đọc đạt {keep_reading_pct}.\n"
+        f"{finding_detail}\n"
         "- `[GIẢ THUYẾT]` **Giả thuyết:** Biến động chịu tác động chung từ lưu lượng nền. "
         "**Kiểm chứng:** Đối chiếu lịch biên tập và log theo giờ.\n\n"
         f"{embeds_block}\n\n"
@@ -398,14 +406,7 @@ def test_phase3_self_repair_sql_and_plot_zero_math(tmp_path: Path):
             _turn5_retry_plot_and_finish,
             # Synthesis turn
             LLMResponse(
-                content=(
-                    "# Weekly Analyst Memo — Báo Thanh Niên\n\n"
-                    "## Headline\n"
-                    "- `[SỐ LIỆU]` Mobile giảm 5.60% và PC tăng 3.77%.\n\n"
-                    "{{BASELINE_SCORECARD_TABLE}}\n\n"
-                    "## Phụ lục\n\n"
-                    "{{APPENDIX_TABLES}}\n"
-                ),
+                content=_make_clean_memo_template([], keep_reading_pct=None),
                 prompt_tokens=300,
                 completion_tokens=150,
             ),
@@ -445,14 +446,7 @@ def test_phase3_hard_gate_revision_recovery(tmp_path: Path):
         assert any(u["token"] == "88.88%" for u in feedback["unmatched_numbers"])
         assert any(w["rule"] == "raw_box_id" for w in feedback["style_warnings"])
         return LLMResponse(
-            content=(
-                "# Weekly Analyst Memo — Báo Thanh Niên\n\n"
-                "## Headline\n"
-                "- `[SỐ LIỆU]` Mobile giảm 5.60% trong khi PC tăng 3.77%.\n\n"
-                "{{BASELINE_SCORECARD_TABLE}}\n\n"
-                "## Phụ lục\n\n"
-                "{{APPENDIX_TABLES}}\n"
-            ),
+            content=_make_clean_memo_template([], keep_reading_pct=None),
             prompt_tokens=400,
             completion_tokens=200,
         )
@@ -669,13 +663,7 @@ def test_phase3_pending_anomaly_reminder_and_max_turns_cap(tmp_path: Path):
                 ],
             ),
             _after_reminder,
-            LLMResponse(
-                content=(
-                    "# Weekly Analyst Memo\n\n## Headline\n"
-                    "- `[SỐ LIỆU]` Mobile giảm 5.60% và PC tăng 3.77%.\n\n"
-                    "{{BASELINE_SCORECARD_TABLE}}\n\n## Phụ lục\n\n{{APPENDIX_TABLES}}\n"
-                )
-            ),
+            LLMResponse(content=_make_clean_memo_template([], keep_reading_pct=None)),
         ]
     )
     runner = AnalystAgentRunner(mock_remind, store_root=GOLDEN_STORE_ROOT)
@@ -710,13 +698,7 @@ def test_phase3_pending_anomaly_reminder_and_max_turns_cap(tmp_path: Path):
             loop_query,
             loop_query,
             # Directly moves to Phase 3 after max_turns=2
-            LLMResponse(
-                content=(
-                    "# Weekly Analyst Memo\n\n## Headline\n"
-                    "- `[SỐ LIỆU]` Mobile giảm 5.60% và PC tăng 3.77%.\n\n"
-                    "{{BASELINE_SCORECARD_TABLE}}\n\n## Phụ lục\n\n{{APPENDIX_TABLES}}\n"
-                )
-            ),
+            LLMResponse(content=_make_clean_memo_template([], keep_reading_pct=None)),
         ]
     )
     runner_cap = AnalystAgentRunner(mock_cap, store_root=GOLDEN_STORE_ROOT)
@@ -904,14 +886,7 @@ def test_bad_tool_arg_type_does_not_crash_runner(tmp_path: Path):
         assert obs["status"] == "error"
         assert "expressions" in obs["error"]
         return LLMResponse(
-            content=(
-                "# Weekly Analyst Memo — Báo Thanh Niên\n\n"
-                "## Headline\n"
-                "- `[SỐ LIỆU]` Mobile giảm 5.60% và PC tăng 3.77%.\n\n"
-                "{{BASELINE_SCORECARD_TABLE}}\n\n"
-                "## Phụ lục\n\n"
-                "{{APPENDIX_TABLES}}\n"
-            ),
+            content=_make_clean_memo_template([], keep_reading_pct=None),
             prompt_tokens=250,
             completion_tokens=150,
         )
@@ -1020,14 +995,7 @@ def test_phase2_empty_text_triggers_reminder(tmp_path: Path):
             _phase2_turn2_after_reminder,
             # Phase 3: synthesize clean memo
             LLMResponse(
-                content=(
-                    "# Weekly Analyst Memo — Báo Thanh Niên\n\n"
-                    "## Headline\n"
-                    "- `[SỐ LIỆU]` Mobile giảm 5.60% và PC tăng 3.77%.\n\n"
-                    "{{BASELINE_SCORECARD_TABLE}}\n\n"
-                    "## Phụ lục\n\n"
-                    "{{APPENDIX_TABLES}}\n"
-                ),
+                content=_make_clean_memo_template([], keep_reading_pct=None),
                 prompt_tokens=250,
                 completion_tokens=150,
             ),
@@ -1961,6 +1929,120 @@ def test_step3_reminded_charts_independent_from_reminded_pending_and_cli_default
     )
     assert rc == 0
     assert cli_seen == ["needs_more_charts"]
+
+
+# ---------------------------------------------------------------------------
+# 9. Step 4 (P1): Hard Gate Blocks Missing Executive Structure & New Jargon
+# ---------------------------------------------------------------------------
+
+
+def test_step4_hard_gate_blocks_missing_structure_and_jargon_then_repairs(tmp_path: Path):
+    """Phase 3 Hard Gate blocks draft missing ## Headline / sections or leaking single_day_spike / robust_fail, then publishes VERIFIED on v2."""
+    captured_feedback: dict[str, object] = {}
+
+    def _p2_finish(messages, tools, system_prompt):
+        all_aids = _all_anomalies_from_messages(messages)
+        return LLMResponse(
+            content="Chốt điều tra.",
+            tool_calls=[
+                ToolCallRequest(
+                    id="tc_fin",
+                    name="finish_investigation",
+                    arguments={
+                        "summary_findings": "Mobile giảm 5.60%, PC tăng 3.77%.",
+                        "resolved_anomalies": [
+                            {"anomaly_id": aid, "status": "verified", "evidence_call_ids": ["c-0001"]}
+                            for aid in all_aids
+                        ],
+                    },
+                )
+            ],
+            prompt_tokens=180,
+            completion_tokens=60,
+        )
+
+    def _p3_revision_v2(messages, tools, system_prompt):
+        fb = json.loads(messages[-1]["content"])
+        captured_feedback.update(fb)
+        assert fb["status"] == "needs_revision"
+        warnings = fb["style_warnings"]
+        rules_hit = {w["rule"] for w in warnings}
+        assert "code_syntax_jargon" in rules_hit
+        assert "missing_executive_sections" in rules_hit
+
+        jargon_matches = {w["match"] for w in warnings if w["rule"] == "code_syntax_jargon"}
+        assert {"single_day_spike", "robust_fail"}.issubset(jargon_matches)
+
+        missing_matches = {w["match"] for w in warnings if w["rule"] == "missing_executive_sections"}
+        assert {
+            "## Headline",
+            "### Phát hiện",
+            "## Bảng giao việc tuần",
+            "## Câu hỏi cần người trả lời",
+            "## Phụ lục",
+        }.issubset(missing_matches)
+
+        return LLMResponse(
+            content=_make_clean_memo_template([], keep_reading_pct=None),
+            prompt_tokens=300,
+            completion_tokens=220,
+        )
+
+    # Draft 1: valid numbers from ToolLedger, but missing Executive headings AND leaks single_day_spike + robust_fail
+    incomplete_jargon_draft = (
+        "# Weekly Analyst Memo — Báo Thanh Niên\n\n"
+        "- Mobile giảm 5.60%, PC tăng 3.77%.\n"
+        "- Xuất hiện single_day_spike và trạng thái robust_fail ở Dành cho bạn - top.\n"
+    )
+
+    runner = AnalystAgentRunner(
+        MockLLMClient(
+            [
+                _p2_finish,
+                LLMResponse(content=incomplete_jargon_draft, prompt_tokens=220, completion_tokens=80),
+                _p3_revision_v2,
+            ]
+        ),
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    outcome = runner.run(
+        site_id="thanhnien",
+        a_from=W1_FROM,
+        a_to=W1_TO,
+        b_from=W2_FROM,
+        b_to=W2_TO,
+        run_id="step4_hard_gate_structure_and_jargon",
+        out_dir=tmp_path,
+        export_docx=True,
+    )
+
+    assert outcome.status == "published", outcome
+    assert outcome.exit_code == 0
+    assert outcome.state is not None
+    assert outcome.state.revision_count == 1
+    assert len(outcome.draft_paths) == 1
+    assert Path(outcome.draft_paths[0]).name == "draft_v1.md"
+    assert Path(outcome.draft_paths[0]).exists()
+
+    run_dir = tmp_path / "step4_hard_gate_structure_and_jargon"
+    pub_status = json.loads((run_dir / "audit" / "publication_status.json").read_text(encoding="utf-8"))
+    assert pub_status["status"] == "VERIFIED"
+    assert pub_status["gate_passed"] is True
+    assert pub_status["style_ok"] is True
+    assert pub_status["numbers_ok"] is True
+
+    final_style = json.loads((run_dir / "audit" / "memo_style_check.json").read_text(encoding="utf-8"))
+    assert final_style["ok"] is True
+    assert final_style["warning_count"] == 0
+
+    assert outcome.memo_md_path and Path(outcome.memo_md_path).exists()
+    assert outcome.memo_docx_path and Path(outcome.memo_docx_path).exists()
+    memo_text = Path(outcome.memo_md_path).read_text(encoding="utf-8")
+    assert "single_day_spike" not in memo_text
+    assert "robust_fail" not in memo_text
+    assert "## Headline" in memo_text
+    assert "user-box-days" in memo_text
+
 
 
 

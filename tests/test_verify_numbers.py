@@ -366,7 +366,17 @@ def test_hard_gate_parity_between_mcp_save_memo_and_agent_runner(tmp_path: Path)
         "## Headline\n"
         "- Box foryou2 tăng ảo 88.88% trong kỳ (c-0001).\n\n"
         "## Mốc neo tổng quan 60 giây\n\n"
-        f"{swapped_scorecard}\n"
+        f"{swapped_scorecard}\n\n"
+        "### Phát hiện 1: Tóm tắt biến động chính\n"
+        "- Cần đối chiếu số liệu chi tiết trước khi xuất bản.\n\n"
+        "## Bảng giao việc tuần\n\n"
+        "| Ưu tiên | Hạng mục việc cụ thể | Bộ phận đầu mối | Tên cá nhân | Hạn chốt đề xuất | Tiêu chí xong |\n"
+        "| :---: | :--- | :--- | :---: | :---: | :--- |\n"
+        "| P0 | Đối chiếu dữ liệu báo cáo | BI / Tracking | `___` | Thứ Ba | Hoàn tất kiểm tra |\n\n"
+        "## Câu hỏi cần người trả lời\n"
+        "- `[CẦN XÁC NHẬN]` Có thay đổi cấu hình nào trong tuần không?\n\n"
+        "## Phụ lục\n"
+        "User View/Click cấp box là user-box-days, không phải người dùng độc nhất.\n"
     )
 
     mcp_out = tmp_path / "mcp_out"

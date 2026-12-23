@@ -938,6 +938,7 @@ class AnalystAgentRunner:
         export_docx: bool = True,
         session_id: Optional[str] = None,
         exclude_same_period: bool = False,
+        require_executive_structure: bool = True,
     ) -> RunOutcome:
         """Execute full 4-phase bounded agent pipeline and return RunOutcome."""
         clean_site = ""
@@ -1419,6 +1420,7 @@ class AnalystAgentRunner:
                         force_export=False,
                         root_dir=self.root_dir,
                         period=current_period,
+                        require_executive_structure=require_executive_structure,
                     )
                 ver_ms = (time.perf_counter() - t_ver) * 1000.0
 
@@ -1484,7 +1486,8 @@ class AnalystAgentRunner:
                         "revision_hint": pub_res["revision_hint"],
                         "instruction": (
                             "Bản nháp bị chặn bởi Hard Gate (chưa xuất memo.docx). "
-                            "Hãy sửa triệt để toàn bộ số sai/sai ngữ nghĩa bảng và cảnh báo lint trên. "
+                            "Hãy sửa triệt để toàn bộ số sai/sai ngữ nghĩa bảng và cảnh báo lint trên "
+                            "(bao gồm bổ sung đầy đủ các mục cấu trúc Executive bị thiếu và loại bỏ mọi token kỹ thuật nếu có). "
                             "Có thể gọi `calc(inputs=[...])` nếu thiếu phép tính phái sinh hợp lệ (CẤM gọi `calc` hằng số giả `constant_only`). "
                             "Trả về toàn văn Markdown đã sửa."
                         ),

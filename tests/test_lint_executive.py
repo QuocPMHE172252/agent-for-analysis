@@ -159,3 +159,133 @@ def test_lint_executive_dense_numbers_in_bullet():
     rep_good = lint_executive(good_md, site_cfg=SITE_CFG)
     assert rep_good["ok"] is True, rep_good["warnings"]
     assert rep_good["warnings"] == []
+
+
+def test_lint_executive_catches_phase2_and_gate_jargon_tokens():
+    dirty_md = (
+        "# Weekly Analyst Memo\n\n"
+        "## Headline\n"
+        "- Xuất hiện bất thường single_day_spike và cờ robust_fail trên Mobile.\n"
+        "- Ghi nhận platform_divergence, structural_gap và alg_self_critique trong kỳ.\n"
+        "- Trạng thái nội bộ needs_revision chuyển sang needs_human_review.\n\n"
+        "```text\n"
+        "single_day_spike robust_fail platform_divergence\n"
+        "```\n"
+    )
+    rep = lint_executive(dirty_md, site_cfg=SITE_CFG)
+    assert rep["ok"] is False
+    assert set(rep["summary_by_rule"].keys()) == {"code_syntax_jargon"}
+    matched_tokens = {w["match"] for w in rep["warnings"]}
+    assert matched_tokens == {
+        "single_day_spike",
+        "robust_fail",
+        "platform_divergence",
+        "structural_gap",
+        "alg_self_critique",
+        "needs_revision",
+        "needs_human_review",
+    }
+    assert rep["warning_count"] == 7
+
+
+def test_lint_executive_require_executive_structure_rule9():
+    # 1. Short memo missing Executive sections: passes by default (backward compatible), fails when enabled
+    short_md = (
+        "# Weekly Analyst Memo\n\n"
+        "- Mobile giảm 5.60% trong khi PC tăng 3.77%.\n"
+    )
+    rep_default = lint_executive(short_md, site_cfg=SITE_CFG)
+    assert rep_default["ok"] is True, rep_default["warnings"]
+
+    rep_strict = lint_executive(
+        short_md, site_cfg=SITE_CFG, require_executive_structure=True
+    )
+    assert rep_strict["ok"] is False
+    assert set(rep_strict["summary_by_rule"].keys()) == {"missing_executive_sections"}
+    missing_matches = {w["match"] for w in rep_strict["warnings"]}
+    assert missing_matches == {
+        "## Headline",
+        "### Phát hiện",
+        "## Bảng giao việc tuần",
+        "## Câu hỏi cần người trả lời",
+        "## Phụ lục",
+    }
+
+    # 2. Has headings, but:
+    #    - Headline is level-3 (cannot render DOCX Callout Box #F4F7FA)
+    #    - Action section has bullets instead of Markdown table with Priority/Owner columns
+    #    - Appendix exists but misses `user-box-days` (and misplaced user-box-days in body does not count)
+    partial_md = (
+        "# Weekly Analyst Memo\n\n"
+        "### Headline\n"
+        "- `[SỐ LIỆU]` Mobile giảm 5.60%, user-box-days nằm sai chỗ ở thân bài.\n\n"
+        "### Phát hiện 1: Phân kỳ nền tảng\n"
+        "- Mobile giảm 5.60%, PC tăng 3.77%.\n\n"
+        "## Bảng giao việc tuần\n"
+        "- P0: Kiểm tra log theo giờ (không có bảng Markdown).\n\n"
+        "## Câu hỏi\n"
+        "- `[CẦN XÁC NHẬN]` Có sự kiện đặc biệt trong tuần không?\n\n"
+        "## Phụ lục\n"
+        "pp = điểm phần trăm.\n"
+    )
+    rep_partial = lint_executive(
+        partial_md, site_cfg=SITE_CFG, require_executive_structure=True
+    )
+    assert rep_partial["ok"] is False
+    assert set(rep_partial["summary_by_rule"].keys()) == {"missing_executive_sections"}
+    partial_matches = {w["match"] for w in rep_partial["warnings"]}
+    assert partial_matches == {
+        "## Headline",
+        "Bảng giao việc (thiếu bảng Ưu tiên / Đầu mối)",
+        "user-box-days",
+    }
+
+    # 3. Only ### Phụ lục A (without ## Phụ lục) must still be flagged as missing ## Phụ lục
+    sub_appendix_only_md = (
+        "# Weekly Analyst Memo\n\n"
+        "## Headline\n"
+        "- `[SỐ LIỆU]` Mobile giảm 5.60%.\n\n"
+        "## Phát hiện chính\n"
+        "- Mobile giảm 5.60%.\n\n"
+        "## Action Plan\n"
+        "| Priority | Task | Owner | Deadline |\n"
+        "| --- | --- | --- | --- |\n"
+        "| P0 | Check logs | BI | Tue |\n\n"
+        "## Câu hỏi cần người trả lời\n"
+        "- `[CẦN XÁC NHẬN]` Có thay đổi cấu hình nào không?\n\n"
+        "### Phụ lục A — Mobile Web\n"
+        "User View/Click cấp box là user-box-days.\n"
+    )
+    rep_sub = lint_executive(
+        sub_appendix_only_md, site_cfg=SITE_CFG, require_executive_structure=True
+    )
+    assert rep_sub["ok"] is False
+    assert [w["match"] for w in rep_sub["warnings"]] == ["## Phụ lục"]
+
+    # 4. Complete Executive Memo passes cleanly with 0 warnings
+    complete_md = (
+        "# Weekly Analyst Memo — Báo Thanh Niên\n\n"
+        "## Headline\n"
+        "- `[SỐ LIỆU]` Tổng click Mobile giảm 5.60% trong khi PC tăng 3.77%.\n"
+        "- `[ƯU TIÊN HÀNH ĐỘNG]` Xuất log click/view theo giờ ngày Thứ 5 trong sáng Thứ Ba.\n\n"
+        "## Phát hiện chính\n\n"
+        "### Phát hiện 1: Phân kỳ nền tảng\n"
+        "- `[SỐ LIỆU]` Mobile giảm 5.60%, PC tăng 3.77%.\n\n"
+        "## Bảng giao việc tuần\n\n"
+        "| Ưu tiên | Hạng mục việc cụ thể | Bộ phận đầu mối | Tên cá nhân | Hạn chốt đề xuất | Tiêu chí xong |\n"
+        "| :---: | :--- | :--- | :---: | :---: | :--- |\n"
+        "| P0 | Xuất log click/view theo giờ ngày Thứ 5 | BI / Tracking | `___` | Thứ Ba | Có bảng đối chiếu theo giờ |\n\n"
+        "## Câu hỏi cần người trả lời\n"
+        "- `[CẦN XÁC NHẬN]` Có sự kiện tin nóng nào trong ngày Thứ 5 không?\n\n"
+        "## Phụ lục\n"
+        "pp = điểm phần trăm; User View/Click cấp box là user-box-days, không phải người dùng độc nhất.\n\n"
+        "### Phụ lục A — Mobile Web\n"
+        "| Box | Click/ngày |\n"
+        "| --- | ---: |\n"
+        "| Đọc thêm (Stream) | 3,000 |\n"
+    )
+    rep_complete = lint_executive(
+        complete_md, site_cfg=SITE_CFG, require_executive_structure=True
+    )
+    assert rep_complete["ok"] is True, rep_complete["warnings"]
+    assert rep_complete["warnings"] == []
