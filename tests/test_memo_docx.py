@@ -317,7 +317,10 @@ def test_mcp_save_memo_and_weekly_analyst_memo_prompt(tmp_path: Path):
 
     # 3. Path traversal blocked
     assert mcp_server.save_memo(markdown=ok_md, site_id="../evil", out_dir=str(tmp_path))["status"] == "error"
-    assert mcp_server.save_memo(markdown=ok_md, run_id="../evil", out_dir=str(tmp_path))["status"] == "error"
+    assert (
+        mcp_server.save_memo(markdown=ok_md, site_id="thanhnien", run_id="../evil", out_dir=str(tmp_path))["status"]
+        == "error"
+    )
 
     # 4. Prompt loads both playbook and site context
     prompt_txt = mcp_server.weekly_analyst_memo(

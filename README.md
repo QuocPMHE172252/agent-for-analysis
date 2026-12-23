@@ -138,15 +138,15 @@ Kiến trúc multi-site tách riêng toàn bộ logic phân tích khỏi tên bo
 
 ---
 
-## 5. MCP Server (`thanhnien-report-agent`)
+## 5. MCP Server (`report-agent`)
 
 ### Cài đặt nhanh vào Antigravity (`mcp_config.json`)
-Xem mẫu chuẩn tại [`mcp_config.example.json`](mcp_config.example.json), sau đó thêm khối `"thanhnien-report-agent"` vào `C:\Users\<tên_user>\.gemini\config\mcp_config.json` (đổi đường dẫn nếu repo không đặt tại `C:\agent-for-analysis-local`):
+Xem mẫu chuẩn tại [`mcp_config.example.json`](mcp_config.example.json), sau đó thêm khối `"report-agent"` vào `C:\Users\<tên_user>\.gemini\config\mcp_config.json` (đổi đường dẫn nếu repo không đặt tại `C:\agent-for-analysis-local`):
 
 ```json
 {
   "mcpServers": {
-    "thanhnien-report-agent": {
+    "report-agent": {
       "command": "C:\\agent-for-analysis-local\\.venv\\Scripts\\python.exe",
       "args": ["-m", "report_agent.mcp_server"],
       "env": {
@@ -156,6 +156,8 @@ Xem mẫu chuẩn tại [`mcp_config.example.json`](mcp_config.example.json), sa
   }
 }
 ```
+
+> **Lưu ý đa đầu báo (`site_id`):** Các MCP tool không hardcode mặc định `"thanhnien"`; luôn truyền rõ `site_id` (xem qua `list_sites`), hoặc cấu hình biến môi trường `REPORT_AGENT_DEFAULT_SITE` nếu muốn đặt site mặc định có kiểm soát.
 
 ### 12 MCP Tools, 1 Resource & 1 Prompt
 

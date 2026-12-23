@@ -60,7 +60,8 @@ def test_mcp_config_example_is_valid_json():
     cfg_path = ROOT / "mcp_config.example.json"
     assert cfg_path.exists()
     parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
-    srv = parsed["mcpServers"]["thanhnien-report-agent"]
+    assert "thanhnien-report-agent" not in parsed["mcpServers"]
+    srv = parsed["mcpServers"]["report-agent"]
     assert srv["args"] == ["-m", "report_agent.mcp_server"]
     assert "PYTHONPATH" in srv["env"]
 
@@ -109,6 +110,7 @@ def test_stdio_subprocess_jsonrpc_smoke(tmp_path: Path):
         init_resp = json.loads(init_line)
         assert init_resp["id"] == 1
         assert "result" in init_resp
+        assert init_resp["result"]["serverInfo"]["name"] == "report-agent"
 
         # 2. notifications/initialized
         proc.stdin.write(
@@ -320,3 +322,62 @@ def test_mcp_multi_session_isolation_reset_ledger(tmp_path: Path):
     assert ledger_a is not ledger_b
     assert ledger_a.get_entry("c-0002") is not None
     assert ledger_b.get_entry("c-0002") is None
+
+
+def test_mcp_no_hardcoded_site_id_and_env_default_override(monkeypatch, tmp_path: Path):
+    import pytest
+    from report_agent import mcp_server
+
+    assert mcp_server.mcp.name == "report-agent"
+    monkeypatch.delenv("REPORT_AGENT_DEFAULT_SITE", raising=False)
+
+    # Without site_id and without REPORT_AGENT_DEFAULT_SITE, all site-scoped tools return a clear error
+    missing_calls = [
+        mcp_server.get_schema(),
+        mcp_server.query_data(sql="SELECT 1 AS a"),
+        mcp_server.compare_periods(
+            a_from="2026-11-02", a_to="2026-11-08", b_from="2026-11-09", b_to="2026-11-15"
+        ),
+        mcp_server.decompose_change(
+            a_from="2026-11-02", a_to="2026-11-08", b_from="2026-11-09", b_to="2026-11-15"
+        ),
+        mcp_server.build_weekly_snapshot(
+            a_from="2026-11-02", a_to="2026-11-08", b_from="2026-11-09", b_to="2026-11-15"
+        ),
+        mcp_server.ingest_data(data_dir="data/golden"),
+        mcp_server.get_recent_memos(out_dir=str(tmp_path)),
+        mcp_server.get_site_context(),
+        mcp_server.plot_chart(
+            chart_type="line_trend",
+            title="Thiếu site_id sẽ báo lỗi rõ ràng",
+            sql="SELECT 1 AS a",
+            out_dir=str(tmp_path),
+        ),
+        mcp_server.save_memo(markdown="# Memo\n", out_dir=str(tmp_path)),
+    ]
+    for res in missing_calls:
+        assert res["status"] == "error", res
+        assert res["error_type"] == "ValueError", res
+        assert "site_id" in res["message"]
+        assert "REPORT_AGENT_DEFAULT_SITE" in res["message"]
+
+    with pytest.raises(ValueError, match="site_id"):
+        mcp_server.weekly_analyst_memo()
+
+    # Controlled backward compatibility via REPORT_AGENT_DEFAULT_SITE env var
+    monkeypatch.setenv("REPORT_AGENT_DEFAULT_SITE", "thanhnien")
+    sid = "pytest-env-default-site"
+    schema_res = mcp_server.get_schema(reset_ledger=True, session_id=sid)
+    assert schema_res["status"] == "ok"
+    assert schema_res["data"]["site_id"] == "thanhnien"
+
+    ctx_res = mcp_server.get_site_context(session_id=sid)
+    assert ctx_res["status"] == "ok"
+
+    prompt_txt = mcp_server.weekly_analyst_memo()
+    assert "thanhnien" in prompt_txt
+
+    # Explicit site_id still takes precedence (and validates) over env var
+    bad_override = mcp_server.get_schema(site_id="nonexistent_site_xyz", session_id=sid)
+    assert bad_override["status"] == "error"
+    assert bad_override["error_type"] == "FileNotFoundError"

@@ -13,16 +13,27 @@ from report_agent.schemas import SiteConfig
 
 _HEADING_RE = re.compile(r"^(#{1,4})\s+(.+)$")
 _QUESTION_HEADING_RE = re.compile(r"câu\s+hỏi", re.IGNORECASE)
+_ALG_ENTITY = r"(?:thuật\s+toán(?:\s+gợi\s+ý)?|\balg\b)"
 _SOLE_ALG_BLAME_RE = re.compile(
-    r"(?:chỉ\s+do\s+(?:lỗi\s+)?(?:thuật\s+toán|alg)"
-    r"|nguyên\s+nhân\s+duy\s+nhất\s+(?:là|do)\s+(?:thuật\s+toán|alg)"
-    r"|hoàn\s+toàn\s+do\s+(?:lỗi\s+)?(?:thuật\s+toán|alg)"
-    r"|lỗi\s+riêng\s+(?:của\s+)?(?:thuật\s+toán|alg))",
+    rf"(?:chỉ\s+do\s+(?:lỗi\s+)?(?:nhóm\s+)?{_ALG_ENTITY}"
+    rf"|nguyên\s+nhân\s+(?:duy\s+nhất|cốt\s+lõi|chính|gốc\s+rễ)\s+(?:là|do|từ|đến\s+từ)\s+(?:lỗi\s+)?(?:nhóm\s+)?{_ALG_ENTITY}"
+    rf"|hoàn\s+toàn\s+do\s+(?:lỗi\s+)?(?:nhóm\s+)?{_ALG_ENTITY}"
+    rf"|lỗi\s+riêng\s+(?:của\s+)?(?:nhóm\s+)?{_ALG_ENTITY}"
+    rf"|thủ\s+phạm(?:\s+chính)?\s+(?:là|do|từ|đến\s+từ)\s+(?:lỗi\s+)?(?:nhóm\s+)?{_ALG_ENTITY}"
+    rf"|(?:chủ\s+yếu\s+)?do\s+(?:nhóm\s+)?{_ALG_ENTITY}\s+(?:suy\s+yếu|kém\s+hiệu\s+quả|xuống\s+cấp|gặp\s+lỗi))",
+    re.IGNORECASE,
+)
+_ALG_NEGATION_PREFIX_RE = re.compile(
+    r"(?:không(?:\s+(?:phải|hẳn|thể|nên|được))?"
+    r"|chưa(?:\s+(?:thể|đủ\s+cơ\s+sở(?:\s+để)?))?"
+    r"|tránh|cấm|bác\s+bỏ)"
+    r"(?:\s+(?:quy\s+kết|khẳng\s+định|kết\s+luận|cho\s+rằng|nói|coi|xem|đổ\s+lỗi))?"
+    r"(?:\s+(?:rằng|việc|tình\s+trạng|nguyên\s+nhân|sụt\s+giảm))?\s*$",
     re.IGNORECASE,
 )
 _ALG_DECLINE_RE = re.compile(
-    r"(?:(?:thuật\s+toán|\balg\b)[^.\n]{0,45}(?:giảm|suy\s+giảm|kéo\s+giảm|tụt)"
-    r"|(?:giảm|suy\s+giảm|kéo\s+giảm|tụt)[^.\n]{0,45}(?:thuật\s+toán|\balg\b))",
+    r"(?:(?:thuật\s+toán|\balg\b)[^.\n]{0,45}(?:giảm|suy\s+giảm|kéo\s+giảm|tụt|suy\s+yếu)"
+    r"|(?:giảm|suy\s+giảm|kéo\s+giảm|tụt|suy\s+yếu)[^.\n]{0,45}(?:thuật\s+toán|\balg\b))",
     re.IGNORECASE,
 )
 _CONCURRENT_CONTEXT_RE = re.compile(
@@ -36,28 +47,45 @@ _UI_PHYSICAL_CLAIM_RE = re.compile(
     r"|cột\s+phải\s*1/3"
     r"|cột\s+trái\s*2/3"
     r"|cột\s+phụ\s*1/3"
+    r"|cột\s+phụ\s+bên\s+(?:phải|trái)"
+    r"|\bsidebar\b"
     r"|ngay\s+dưới\s+sapo"
     r"|dưới\s+bình\s+luận"
-    r"|giữa\s+thân\s+bài"
+    r"|giữa\s+(?:thân\s+)?bài(?:\s+viết)?"
     r"|sát\s+kết\s+bài"
+    r"|chân\s+bài(?:\s+viết)?"
+    r"|đầu\s+trang"
     r"|tầng\s*[1-5]\b"
     r"|full-width\s+gồm\s+\d+\s+bài)",
     re.IGNORECASE,
 )
 _UI_DISCLAIMER_RE = re.compile(
-    r"(?:chưa\s+(?:có\s+sơ\s+đồ|xác\s+minh)|không\s+suy\s+diễn|cần\s+xác\s+minh|\[cần\s+xác\s+nhận\]|\?\s*$)",
+    r"(?:chưa\s+(?:có\s+sơ\s+đồ|xác\s+minh|được\s+xác\s+minh)|không\s+suy\s+diễn)",
     re.IGNORECASE,
 )
 _MOB_MENTION_RE = re.compile(r"\b(?:mobile|mob)\b", re.IGNORECASE)
 _PC_MENTION_RE = re.compile(r"\b(?:pc|desktop)\b", re.IGNORECASE)
 
+_AD_REMOVE_VERB = (
+    r"(?:xóa(?:\s*bỏ)?|gỡ(?:\s*bỏ)?|loại\s*bỏ|cắt\s*bỏ"
+    r"|cắt\s+giảm(?:\s+(?:số\s+lượng|bớt))?|giảm(?:\s+(?:số\s+lượng|bớt))?|bỏ(?!\s+qua)(?:\s+bớt)?)"
+)
+_AD_TARGET_NOUN = (
+    r"(?:(?:dải|vị\s+trí|khối|khu\s+vực|slot|ô)\s+){0,2}"
+    r"(?:\d+\s+)?"
+    r"(?:(?:dải|vị\s+trí|khối|slot|ô)\s+)?"
+    r"(?:banner(?:\s+(?:quảng\s+cáo|\bqc\b))?|quảng\s+cáo|\bqc\b)"
+)
 _AD_REMOVE_RE = re.compile(
-    r"(?:(?:đề\s+xuất|nên|cần|hãy|thử)\s+[^.\n]{0,35}(?:xóa|gỡ\s*bỏ|cắt\s*bỏ|cắt\s+giảm|giảm\s+số\s+lượng)\s+[^.\n]{0,25}banner"
-    r"|(?:xóa|gỡ\s*bỏ|cắt\s*bỏ|cắt\s+giảm|giảm\s+số\s+lượng)\s+(?:dải\s*)?(?:\d+\s*)?banner)",
+    rf"(?:(?:đề\s+xuất|nên|cần|hãy|thử)\s+[^.\n]{{0,35}}{_AD_REMOVE_VERB}\s+[^.\n]{{0,25}}(?:banner|quảng\s+cáo|\bqc\b)"
+    rf"|{_AD_REMOVE_VERB}\s+{_AD_TARGET_NOUN})",
     re.IGNORECASE,
 )
 _AD_PROTECT_RE = re.compile(
-    r"(?:không\s+(?:đề\s+xuất\s+)?(?:xóa|gỡ|cắt|giảm)|cấm\s+[^.\n]{0,20}(?:xóa|giảm)|giữ\s+nguyên\s+[^.\n]{0,20}banner|tôn\s+trọng\s+ràng\s+buộc\s+doanh\s+thu)",
+    r"(?:không\s+(?:đề\s+xuất\s+|khuyến\s+nghị\s+)?(?:xóa|gỡ|loại\s*bỏ|bỏ|cắt|giảm)"
+    r"|cấm\s+[^.\n]{0,25}(?:xóa|gỡ|bỏ|cắt|giảm)"
+    r"|giữ\s+nguyên\s+[^.\n]{0,25}(?:banner|quảng\s+cáo|\bqc\b|slot)"
+    r"|tôn\s+trọng\s+ràng\s+buộc\s+doanh\s+thu)",
     re.IGNORECASE,
 )
 
@@ -142,7 +170,10 @@ def evaluate_causal_discipline(
     ]
     if both_down_devs:
         for line_no, raw_line in enumerate(lines, start=1):
-            if _SOLE_ALG_BLAME_RE.search(raw_line):
+            for match in _SOLE_ALG_BLAME_RE.finditer(raw_line):
+                prefix = raw_line[max(0, match.start() - 50) : match.start()]
+                if _ALG_NEGATION_PREFIX_RE.search(prefix):
+                    continue
                 violations.append(
                     {
                         "rule": "no_unfair_alg_blame",
@@ -154,6 +185,7 @@ def evaluate_causal_discipline(
                         "context": raw_line.strip()[:160],
                     }
                 )
+                break
         if _ALG_DECLINE_RE.search(markdown) and not _CONCURRENT_CONTEXT_RE.search(markdown):
             violations.append(
                 {

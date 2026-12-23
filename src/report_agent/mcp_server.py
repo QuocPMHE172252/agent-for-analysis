@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import json
 import logging
+import os
 import re
 import sys
 import threading
@@ -64,8 +65,9 @@ _CURRENT_TRANSPORT: Literal["stdio", "streamable-http"] = "stdio"
 _DEFAULT_STORE_ROOT = ROOT_DIR / "data" / "store"
 _DEFAULT_LEDGER_DIR = ROOT_DIR / "out" / "mcp_sessions"
 _MAX_SAVE_ATTEMPTS = DEFAULT_MAX_SAVE_ATTEMPTS
+DEFAULT_SITE_ENV_VAR = "REPORT_AGENT_DEFAULT_SITE"
 
-mcp = FastMCP("thanhnien-report-agent")
+mcp = FastMCP("report-agent")
 
 
 def _sanitize_text(text: str) -> str:
@@ -96,6 +98,22 @@ def _resolve_safe_data_path(raw: str) -> Path:
     if not resolved.exists():
         raise FileNotFoundError(f"Không tìm thấy đường dẫn dữ liệu: '{raw}'.")
     return resolved
+
+
+def _resolve_site_id(site_id: Optional[str]) -> str:
+    """Resolve site_id from explicit argument or REPORT_AGENT_DEFAULT_SITE env var.
+
+    Raises ValueError if neither is supplied so no site is hardcoded in the MCP server.
+    """
+    if site_id is not None and str(site_id).strip():
+        return str(site_id).strip()
+    env_site = os.environ.get(DEFAULT_SITE_ENV_VAR, "").strip()
+    if env_site:
+        return env_site
+    raise ValueError(
+        "Thiếu tham số bắt buộc `site_id`. Hãy truyền rõ `site_id` "
+        f"(xem danh sách qua `list_sites`) hoặc cấu hình biến môi trường `{DEFAULT_SITE_ENV_VAR}`."
+    )
 
 
 def _validate_site_id(site_id: str) -> Path:
@@ -404,18 +422,22 @@ def save_session_ledger(
 def _call_toolkit_tool(
     fn: Callable[..., Any],
     *args: Any,
-    validate_site: Optional[str] = None,
+    site_id: Optional[str] = None,
+    require_site: bool = False,
     session_id: Optional[str] = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Run a toolkit function safely under stdout redirection and isolated session ToolLedger."""
 
     def _impl() -> dict[str, Any]:
-        if validate_site is not None:
-            _validate_site_id(validate_site)
+        call_args = args
+        if require_site:
+            clean_site = _resolve_site_id(site_id)
+            _validate_site_id(clean_site)
+            call_args = (clean_site, *args)
         session = _SESSION_MANAGER.get_or_create(_resolve_session_id(session_id))
         with session.lock:
-            res = fn(*args, ledger=session.ledger, **kwargs)
+            res = fn(*call_args, ledger=session.ledger, **kwargs)
         return res.model_dump(mode="json")
 
     try:
@@ -426,14 +448,15 @@ def _call_toolkit_tool(
 
 @mcp.tool()
 def get_schema(
-    site_id: str = "thanhnien",
+    site_id: Optional[str] = None,
     reset_ledger: bool = False,
     session_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Trả schema bảng box_daily/site_daily, mô tả cột, đơn vị, danh sách box_id, thiết bị, vùng phủ ngày và caveats."""
 
     def _impl() -> dict[str, Any]:
-        _validate_site_id(site_id)
+        clean_site = _resolve_site_id(site_id)
+        _validate_site_id(clean_site)
         resolved_sid = _resolve_session_id(session_id)
         session = (
             _SESSION_MANAGER.reset(resolved_sid)
@@ -442,7 +465,7 @@ def get_schema(
         )
         with session.lock:
             res = toolkit_get_schema(
-                site_id.strip(),
+                clean_site,
                 ledger=session.ledger,
                 store_root=_DEFAULT_STORE_ROOT,
             )
@@ -456,7 +479,7 @@ def get_schema(
 
 @mcp.tool()
 def query_data(
-    site_id: str = "thanhnien",
+    site_id: Optional[str] = None,
     sql: str = "",
     limit: int = 500,
     session_id: Optional[str] = None,
@@ -464,9 +487,9 @@ def query_data(
     """Chạy truy vấn SQL chỉ đọc (SELECT/WITH) qua DuckDB in-memory trên box_daily và site_daily (giới hạn 500 dòng, có sql_guard)."""
     return _call_toolkit_tool(
         toolkit_query_data,
-        site_id.strip(),
         sql,
-        validate_site=site_id,
+        site_id=site_id,
+        require_site=True,
         session_id=session_id,
         limit=limit,
         store_root=_DEFAULT_STORE_ROOT,
@@ -475,7 +498,7 @@ def query_data(
 
 @mcp.tool()
 def compare_periods(
-    site_id: str = "thanhnien",
+    site_id: Optional[str] = None,
     a_from: str = "",
     a_to: str = "",
     b_from: str = "",
@@ -489,12 +512,12 @@ def compare_periods(
     """So sánh 2 khoảng ngày bất kỳ trên kho dữ liệu (delta, %, pp, eligible_for_wow, robust cho cặp 7 ngày)."""
     return _call_toolkit_tool(
         toolkit_compare_periods,
-        site_id.strip(),
         a_from,
         a_to,
         b_from,
         b_to,
-        validate_site=site_id,
+        site_id=site_id,
+        require_site=True,
         session_id=session_id,
         metrics=metrics,
         group_by=group_by,
@@ -506,7 +529,7 @@ def compare_periods(
 
 @mcp.tool()
 def decompose_change(
-    site_id: str = "thanhnien",
+    site_id: Optional[str] = None,
     a_from: str = "",
     a_to: str = "",
     b_from: str = "",
@@ -517,12 +540,12 @@ def decompose_change(
     """Phân rã biến động tổng click Detail theo từng box (contrib_pp, click/ngày, leave_one_pair_out, direction_days_label, robust_summary_vi)."""
     return _call_toolkit_tool(
         toolkit_decompose_change,
-        site_id.strip(),
         a_from,
         a_to,
         b_from,
         b_to,
-        validate_site=site_id,
+        site_id=site_id,
+        require_site=True,
         session_id=session_id,
         device=device,
         store_root=_DEFAULT_STORE_ROOT,
@@ -548,7 +571,7 @@ def calc(
 
 @mcp.tool()
 def build_weekly_snapshot(
-    site_id: str = "thanhnien",
+    site_id: Optional[str] = None,
     a_from: str = "",
     a_to: str = "",
     b_from: str = "",
@@ -558,12 +581,12 @@ def build_weekly_snapshot(
     """Tính trọn bộ phần xác định Cấp 3 trong 1 call_id: Scorecard 2x7, Phụ lục 11 cột (Mob/PC + Tổng), phân rã mover và anomalies_to_investigate."""
     return _call_toolkit_tool(
         toolkit_build_weekly_snapshot,
-        site_id.strip(),
         a_from,
         a_to,
         b_from,
         b_to,
-        validate_site=site_id,
+        site_id=site_id,
+        require_site=True,
         session_id=session_id,
         store_root=_DEFAULT_STORE_ROOT,
     )
@@ -571,7 +594,7 @@ def build_weekly_snapshot(
 
 @mcp.tool()
 def ingest_data(
-    site_id: str = "thanhnien",
+    site_id: Optional[str] = None,
     data_dir: Optional[str] = None,
     web_files: Optional[list[str]] = None,
     box_files: Optional[list[str]] = None,
@@ -579,8 +602,8 @@ def ingest_data(
     """Nạp dữ liệu thô (Excel/CSV Metabase) vào kho data/store/<site_id>/*.csv (idempotent, chỉ cho phép đường dẫn trong data/)."""
 
     def _impl() -> dict[str, Any]:
-        _validate_site_id(site_id)
-        clean_site = site_id.strip()
+        clean_site = _resolve_site_id(site_id)
+        _validate_site_id(clean_site)
         safe_dir = _resolve_safe_data_path(data_dir) if data_dir is not None else None
         safe_web = [_resolve_safe_data_path(p) for p in web_files] if web_files is not None else None
         safe_box = [_resolve_safe_data_path(p) for p in box_files] if box_files is not None else None
@@ -605,7 +628,7 @@ def ingest_data(
 
 @mcp.tool()
 def get_recent_memos(
-    site_id: str = "thanhnien",
+    site_id: Optional[str] = None,
     limit: int = 2,
     out_dir: str = "out",
     session_id: Optional[str] = None,
@@ -613,12 +636,13 @@ def get_recent_memos(
     """Đọc tóm tắt tối đa `limit` kỳ memo đã xuất bản gần nhất của `site_id` (Headline, Top Findings, P0/P1/P2) để đối chiếu tiến độ xuyên kỳ."""
 
     def _impl() -> dict[str, Any]:
-        _validate_site_id(site_id)
+        clean_site = _resolve_site_id(site_id)
+        _validate_site_id(clean_site)
         resolved_out = _resolve_path(out_dir, "out")
         session = _SESSION_MANAGER.get_or_create(_resolve_session_id(session_id))
         with session.lock:
             res = toolkit_get_recent_memos(
-                site_id.strip(),
+                clean_site,
                 limit=limit,
                 out_dir=resolved_out,
                 ledger=session.ledger,
@@ -633,14 +657,14 @@ def get_recent_memos(
 
 @mcp.tool()
 def get_site_context(
-    site_id: str = "thanhnien",
+    site_id: Optional[str] = None,
     session_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Trả ngữ cảnh tĩnh của site (sơ đồ UI, trạng thái xác minh giao diện, vai trò box, ngưỡng tham khảo; không chứa số kỳ nào)."""
     return _call_toolkit_tool(
         toolkit_get_site_context,
-        site_id.strip(),
-        validate_site=site_id,
+        site_id=site_id,
+        require_site=True,
         session_id=session_id,
     )
 
@@ -655,7 +679,7 @@ def plot_chart(
         "stacked_bar",
     ],
     title: str,
-    site_id: str = "thanhnien",
+    site_id: Optional[str] = None,
     source_call_id: Optional[str] = None,
     sql: Optional[str] = None,
     x_field: Optional[str] = None,
@@ -674,8 +698,8 @@ def plot_chart(
     """Vẽ biểu đồ khai báo Canva-ready (200 DPI, Segoe UI), kiểm tra Zero LLM Math trên tiêu đề/chú thích và ghi plotted_data vào ToolLedger."""
 
     def _impl() -> dict[str, Any]:
-        _validate_site_id(site_id)
-        clean_site = site_id.strip()
+        clean_site = _resolve_site_id(site_id)
+        _validate_site_id(clean_site)
         resolved_run_id = _resolve_memo_run_id(clean_site, run_id)
         resolved_out = _resolve_path(out_dir, "out")
         session = _SESSION_MANAGER.get_or_create(_resolve_session_id(session_id))
@@ -719,7 +743,7 @@ def plot_chart(
 @mcp.tool()
 def save_memo(
     markdown: str,
-    site_id: str = "thanhnien",
+    site_id: Optional[str] = None,
     run_id: Optional[str] = None,
     export_docx: bool = True,
     out_dir: str = "out",
@@ -729,8 +753,8 @@ def save_memo(
     """Kiểm định Hard Gate (verify_numbers + lint_executive) trước khi xuất memo.md/memo.docx; lưu draft_vK.md nếu chưa đạt."""
 
     def _impl() -> dict[str, Any]:
-        _validate_site_id(site_id)
-        clean_site = site_id.strip()
+        clean_site = _resolve_site_id(site_id)
+        _validate_site_id(clean_site)
         if not markdown or not markdown.strip():
             raise ValueError("Nội dung markdown của memo rỗng.")
 
@@ -810,12 +834,13 @@ def _format_site_box_mapping(site_id: str) -> str:
 
 @mcp.prompt()
 def weekly_analyst_memo(
-    site_id: str = "thanhnien",
-    date_from: str = "2026-11-02",
-    date_to: str = "2026-11-15",
+    site_id: Optional[str] = None,
+    date_from: str = "",
+    date_to: str = "",
 ) -> str:
     """Nạp Analyst Playbook + site context để Agent tự điều tra bằng toolkit và lưu memo.md/memo.docx."""
-    clean_site = site_id.strip() or "thanhnien"
+    clean_site = _resolve_site_id(site_id)
+    _validate_site_id(clean_site)
     playbook_path = ROOT_DIR / "knowledge" / "analyst_playbook.md"
     playbook_text = (
         playbook_path.read_text(encoding="utf-8")
@@ -830,10 +855,15 @@ def weekly_analyst_memo(
 
     box_mapping_block = _format_site_box_mapping(clean_site)
     box_mapping_section = f"\n\n{box_mapping_block}\n" if box_mapping_block else ""
+    period_clause = (
+        f"trong khoảng ngày `{date_from.strip()}` → `{date_to.strip()}`"
+        if (date_from.strip() and date_to.strip())
+        else "(gọi `get_schema` để xác định vùng phủ ngày hiện có)"
+    )
 
     return (
         f"Bạn là Analyst Agent phụ trách viết **Weekly Analyst Memo** cho site `{clean_site}` "
-        f"trong khoảng ngày `{date_from}` → `{date_to}`.\n\n"
+        f"{period_clause}.\n\n"
         "Hãy thực hiện tuần tự bằng các MCP tools có sẵn: ưu tiên `get_schema(site_id=..., reset_ledger=True)` khi bắt đầu kỳ mới, "
         "`get_site_context`, `get_recent_memos` (đối chiếu đầu việc P0/P1 kỳ trước), và **`build_weekly_snapshot`** (tính trọn bộ Scorecard 2x7, Phụ lục 11 cột, phân rã mover và `anomalies_to_investigate` chỉ trong 1 lượt gọi); "
         "sau đó chỉ gọi thêm `query_data`, batch `calc(expressions={...}, inputs=[...])`, và `plot_chart` để đào sâu các bất thường (hoặc dùng `compare_periods`, `decompose_change` khi cần truy vấn khung ngày tùy biến) — "

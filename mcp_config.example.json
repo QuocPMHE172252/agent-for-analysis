@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "thanhnien-report-agent": {
+    "report-agent": {
       "command": "C:\\agent-for-analysis-local\\.venv\\Scripts\\python.exe",
       "args": [
         "-m",
@@ -11,9 +11,10 @@
       }
     }
   },
+  "_optional_env_note": "Tùy chọn: có thể thêm \"REPORT_AGENT_DEFAULT_SITE\": \"thanhnien\" trong env nếu muốn tương thích ngược khi bỏ trống site_id; mặc định bắt buộc truyền rõ site_id.",
   "_streamable_http_example": {
     "note": "Dùng cấu hình dưới đây thay cho khối command/args nếu chạy server nội bộ qua `--transport streamable-http --host 127.0.0.1 --port 8000` (Antigravity hỗ trợ Streamable HTTP endpoint /mcp, không dùng /sse).",
-    "thanhnien-report-agent-http": {
+    "report-agent-http": {
       "url": "http://127.0.0.1:8000/mcp"
     }
   }

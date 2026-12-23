@@ -2,10 +2,10 @@
 
 > **Dành cho:** Người dùng cuối (Analyst, Biên tập, Designer Canva, Quản lý) muốn điều tra số liệu và xuất **Weekly Analyst Memo** không cần mở PowerShell, và kỹ sư tích hợp dự án vào các AI Agent (**Antigravity, Claude Desktop, Cursor, VS Code, Gemini CLI, Claude Code, n8n, Open WebUI**).  
 > **Kiến trúc hiện tại (Hybrid Cấp 3 + Cấp 4):** Vận hành song song 2 chế độ trên cùng 1 lõi kiểm toán:
-> 1. **Chế độ Interactive Ad-hoc (MCP Server `thanhnien-report-agent`):** **12 tools, 1 resource và 1 prompt**, cô lập phiên đa người dùng (`session_id` + TTL 2 giờ) cho cả `stdio` lẫn `streamable-http`.
+> 1. **Chế độ Interactive Ad-hoc (MCP Server `report-agent`):** **12 tools, 1 resource và 1 prompt**, cô lập phiên đa người dùng (`session_id` + TTL 2 giờ) cho cả `stdio` lẫn `streamable-http`.
 > 2. **Chế độ Headless / Cron / Scheduled CLI (`report-agent-run`):** Bounded Analyst Agent tự chạy 4 pha (`Prepare → Investigate → Synthesize/Verify → Publish`) không cần IDE/MCP Host.
 > **Nguyên tắc an toàn số liệu (`Zero LLM Math` & Hard Gate):** 100% phép tính KPI, phân rã biến động, truy vấn DuckDB chỉ đọc (`sql_guard`), vẽ biểu đồ PNG và kiểm định (`ToolLedger`, `verify_numbers` + `verify_table_rows`, `lint_executive`, `causal_judge`) đều chạy bằng lõi Python. `save_memo` chặn cứng không xuất `memo.docx` nếu còn số sai hoặc lỗi lint (trừ khi truyền `force_export=True`, gắn cờ `UNVERIFIED_DRAFT`).  
-> **Hệ thống đa đầu báo:** Hỗ trợ nhiều site qua `knowledge/sites/<site_id>.yaml` (mặc định cấu hình sẵn `thanhnien`; giữ tên server `"thanhnien-report-agent"` để ổn định kết nối). Xem tổng quan kỹ thuật & cấu trúc mã nguồn tại [`README.md`](README.md).
+> **Hệ thống đa đầu báo:** Hỗ trợ nhiều site qua `knowledge/sites/<site_id>.yaml` (tên server chuẩn `"report-agent"`, yêu cầu truyền rõ `site_id` hoặc đặt biến môi trường `REPORT_AGENT_DEFAULT_SITE` nếu cần mặc định). Xem tổng quan kỹ thuật & cấu trúc mã nguồn tại [`README.md`](README.md).
 
 ---
 
@@ -58,7 +58,7 @@ Hầu hết các AI Agent chạy trên máy Windows dùng chung khối cấu hì
 ```json
 {
   "mcpServers": {
-    "thanhnien-report-agent": {
+    "report-agent": {
       "command": "C:\\agent-for-analysis-local\\.venv\\Scripts\\python.exe",
       "args": [
         "-m",
@@ -84,7 +84,7 @@ Hầu hết các AI Agent chạy trên máy Windows dùng chung khối cấu hì
 | **Windsurf** | `%USERPROFILE%\.codeium\windsurf\mcp_config.json` | Dán trực tiếp khối `"mcpServers"`. |
 | **Gemini CLI** | `%USERPROFILE%\.gemini\settings.json` | Thêm khóa `"mcpServers"` vào JSON cài đặt. |
 | **VS Code (Copilot Agent Mode)** | `.vscode\mcp.json` | **Lưu ý:** đổi khóa gốc `"mcpServers"` thành `"servers"`. |
-| **Claude Code** | Chạy 1 lệnh trong terminal:<br>`claude mcp add -e PYTHONPATH=C:\agent-for-analysis-local\src thanhnien-report-agent -- C:\agent-for-analysis-local\.venv\Scripts\python.exe -m report_agent.mcp_server` | Không cần sửa file JSON bằng tay. |
+| **Claude Code** | Chạy 1 lệnh trong terminal:<br>`claude mcp add -e PYTHONPATH=C:\agent-for-analysis-local\src report-agent -- C:\agent-for-analysis-local\.venv\Scripts\python.exe -m report_agent.mcp_server` | Không cần sửa file JSON bằng tay. |
 
 *(Sau khi chạy `uv sync`, bạn cũng có thể dùng trực tiếp `.venv\Scripts\report-agent-mcp.exe` thay cho `python.exe -m report_agent.mcp_server`.)*
 
@@ -167,7 +167,7 @@ Khi viết memo và vẽ biểu đồ gửi lãnh đạo (**Executive Surface**)
 
 ### Kịch bản 1 — Kiểm tra danh sách site, vùng phủ dữ liệu & 5 kỳ memo gần nhất
 **Prompt mẫu:**
-> *"Dùng MCP `thanhnien-report-agent`, gọi `list_sites` để xem các site đang hỗ trợ và 5 kỳ memo gần nhất (kèm trạng thái kiểm định số liệu & văn phong). Sau đó gọi `get_schema(site_id='thanhnien', reset_ledger=True)` và `get_site_context('thanhnien')` để cho biết kho dữ liệu đang phủ những ngày nào và giao diện PC/Mobile cái nào đã xác minh."*
+> *"Dùng MCP `report-agent`, gọi `list_sites` để xem các site đang hỗ trợ và 5 kỳ memo gần nhất (kèm trạng thái kiểm định số liệu & văn phong). Sau đó gọi `get_schema(site_id='thanhnien', reset_ledger=True)` và `get_site_context('thanhnien')` để cho biết kho dữ liệu đang phủ những ngày nào và giao diện PC/Mobile cái nào đã xác minh."*
 
 * **Tool Agent gọi:** `list_sites` → `get_schema` → `get_site_context`.
 
@@ -175,7 +175,7 @@ Khi viết memo và vẽ biểu đồ gửi lãnh đạo (**Executive Surface**)
 
 ### Kịch bản 2 — So sánh bức tranh tổng (Traffic nền vs Hiệu quả Detail)
 **Prompt mẫu:**
-> *"Dùng MCP `thanhnien-report-agent`, gọi `get_schema(site_id='thanhnien', reset_ledger=True)` rồi gọi `compare_periods` so sánh Tuần 2 (`2026-11-09..2026-11-15`) với Tuần 1 (`2026-11-02..2026-11-08`) theo `group_by='site'` và `group_by='device'`. Tách bạch rõ click thay đổi do traffic nền, do lượt hiển thị box hay do CTR nội tại (tính tỷ số bằng `calc`, không tính nhẩm)."*
+> *"Dùng MCP `report-agent`, gọi `get_schema(site_id='thanhnien', reset_ledger=True)` rồi gọi `compare_periods` so sánh Tuần 2 (`2026-11-09..2026-11-15`) với Tuần 1 (`2026-11-02..2026-11-08`) theo `group_by='site'` và `group_by='device'`. Tách bạch rõ click thay đổi do traffic nền, do lượt hiển thị box hay do CTR nội tại (tính tỷ số bằng `calc`, không tính nhẩm)."*
 
 * **Tool Agent gọi:** `get_schema` → `compare_periods` (`site`, `device`) → `calc`.
 
@@ -245,7 +245,7 @@ Khi viết memo và vẽ biểu đồ gửi lãnh đạo (**Executive Surface**)
 
 ## 5. 6 Nguyên tắc Vàng để Prompt luôn chạy mượt
 
-1. **Gọi đúng tên MCP server:** Mở đầu bằng *"Dùng MCP `thanhnien-report-agent`..."* để Agent không nhầm sang tool đọc file hay terminal khác.
+1. **Gọi đúng tên MCP server:** Mở đầu bằng *"Dùng MCP `report-agent`..."* để Agent không nhầm sang tool đọc file hay terminal khác.
 2. **Khóa chặt `Zero LLM Math`:** Luôn yêu cầu *"Mọi số phái sinh phải tính qua `calc` và nằm trong `ToolLedger`, không tính nhẩm"* để tránh sai công thức trọng số hoặc làm tròn.
 3. **Luôn mở phiên sạch:** Bắt đầu mọi kỳ hoặc câu hỏi phân tích mới bằng `get_schema(site_id=..., reset_ledger=True)` để xóa sổ kiểm toán và danh sách ảnh của phiên trước.
 4. **Đảm bảo dữ liệu đã nạp vào `data/store/<site_id>/`:** Mọi tool đều đọc từ kho CSV chuẩn hóa; nếu mới tải file Excel về máy, nhớ chạy `ingest_to_csv(...)` (Mục 1) trước khi hỏi Agent.
@@ -258,7 +258,7 @@ Khi viết memo và vẽ biểu đồ gửi lãnh đạo (**Executive Surface**)
 
 | Lỗi / Hiện tượng | Nguyên nhân chính | Cách xử lý / Prompt khắc phục ngay |
 | :--- | :--- | :--- |
-| **Agent không thấy MCP `thanhnien-report-agent` hoặc thiếu tool (khác 9 tools)** | File JSON sai cú pháp (thiếu escape `\\`, dư dấu phẩy cuối), hoặc chưa khởi động lại Agent / mở cuộc trò chuyện mới sau khi sửa cấu hình. | Kiểm tra JSON theo [`mcp_config.example.json`](mcp_config.example.json), reload/khởi động lại Agent và kiểm tra mục `MCP Servers` hiện xanh đủ **9 tools**. |
+| **Agent không thấy MCP `report-agent` hoặc thiếu tool (khác 12 tools)** | File JSON sai cú pháp (thiếu escape `\\`, dư dấu phẩy cuối), hoặc chưa khởi động lại Agent / mở cuộc trò chuyện mới sau khi sửa cấu hình. | Kiểm tra JSON theo [`mcp_config.example.json`](mcp_config.example.json), reload/khởi động lại Agent và kiểm tra mục `MCP Servers` hiện xanh đủ **12 tools**. |
 | **`get_schema` / `query_data` không thấy kỳ mới hoặc báo thiếu dữ liệu** | File export mới chưa được nạp vào kho CSV `data/store/<site_id>/`. | Chạy lệnh Python `ingest_to_csv(...)` (Mục 1), sau đó gọi lại `get_schema(site_id=..., reset_ledger=True)`. |
 | **`query_data` báo SQL bị từ chối bởi `sql_guard`** | Câu SQL có nhiều lệnh (`;`), chứa lệnh ghi/hệ thống (`PRAGMA`, `COPY`, `ATTACH`, `DROP`, `read_csv`...), hoặc không bắt đầu bằng `SELECT` / `WITH`. | Viết lại thành đúng 1 câu truy vấn chỉ đọc `SELECT` hoặc `WITH ... SELECT` chỉ tham chiếu `box_daily` và `site_daily`. |
 | **`PermissionError` khi ghi `memo.docx`** | File `memo.docx` cũ đang mở trong Microsoft Word nên Windows khóa ghi đè. | Đóng file Word đang mở, hoặc yêu cầu Agent lưu sang `out_dir="out/v2"`. |
