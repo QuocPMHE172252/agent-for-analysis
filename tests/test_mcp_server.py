@@ -143,7 +143,7 @@ def test_stdio_subprocess_jsonrpc_smoke(tmp_path: Path):
             props = tool.get("inputSchema", {}).get("properties", {})
             assert "ctx" not in props, f"Internal Context parameter leaked into tool {tool['name']}"
             if tool["name"] == "plot_chart":
-                assert len(props) == 16
+                assert len(props) == 17
 
         # 4. prompts/list must expose weekly_analyst_memo
         proc.stdin.write(
@@ -233,9 +233,29 @@ def test_mcp_plot_chart_reset_ledger_security_and_e2e_memo_embed(tmp_path: Path)
     src_chart_path = Path(chart_res["data"]["chart_path"])
     assert src_chart_path.exists()
 
-    memo_md = (
+    # Dirty memo with raw call_id is blocked by Hard Gate (draft_v1.md only, no memo.docx)
+    dirty_memo_md = (
         "# Weekly Analyst Memo\n\n"
         f"Mobile giảm 1,606 click/ngày (-5.60%) trong kỳ ({dec_res['call_id']}).\n\n"
+        f"{embed}\n"
+    )
+    blocked_res = mcp_server.save_memo(
+        markdown=dirty_memo_md,
+        site_id="thanhnien",
+        run_id="custom_e2e_memo",
+        export_docx=True,
+        out_dir=str(tmp_path),
+    )
+    assert blocked_res["status"] == "needs_revision"
+    assert blocked_res["memo_md_path"] is None
+    assert blocked_res["memo_docx_path"] is None
+    assert Path(blocked_res["draft_md_path"]).exists()
+    assert not (tmp_path / "custom_e2e_memo" / "memo.docx").exists()
+
+    # Clean memo passes Hard Gate and exports memo.md + memo.docx
+    memo_md = (
+        "# Weekly Analyst Memo\n\n"
+        "Mobile giảm 1,606 click/ngày (-5.60%) trong kỳ.\n\n"
         f"{embed}\n"
     )
     save_res = mcp_server.save_memo(
@@ -246,6 +266,7 @@ def test_mcp_plot_chart_reset_ledger_security_and_e2e_memo_embed(tmp_path: Path)
         out_dir=str(tmp_path),
     )
     assert save_res["status"] == "ok"
+    assert save_res["export_quality_flag"] == "VERIFIED"
     assert save_res["verify_numbers"]["ok"] is True
 
     # PNG auto-copied into custom_e2e_memo/charts/
@@ -264,3 +285,35 @@ def test_mcp_plot_chart_reset_ledger_security_and_e2e_memo_embed(tmp_path: Path)
     prompt_txt = mcp_server.weekly_analyst_memo(site_id="thanhnien")
     assert "reset_ledger=True" in prompt_txt
     assert "plot_chart" in prompt_txt
+
+
+def test_mcp_multi_session_isolation_reset_ledger(tmp_path: Path):
+    from report_agent import mcp_server
+
+    # Client A initializes its session, runs decompose_change, and creates a chart
+    res_a0 = mcp_server.get_schema(site_id="thanhnien", reset_ledger=True, session_id="client-a")
+    assert res_a0["status"] == "ok"
+    assert res_a0["call_id"] == "c-0001"
+    dec_a = mcp_server.decompose_change(
+        site_id="thanhnien",
+        a_from="2026-11-02",
+        a_to="2026-11-08",
+        b_from="2026-11-09",
+        b_to="2026-11-15",
+        device="mob",
+        session_id="client-a",
+    )
+    assert dec_a["status"] == "ok"
+    assert dec_a["call_id"] == "c-0002"
+
+    # Client B resets ONLY client-b
+    res_b0 = mcp_server.get_schema(site_id="thanhnien", reset_ledger=True, session_id="client-b")
+    assert res_b0["status"] == "ok"
+    assert res_b0["call_id"] == "c-0001"
+
+    # Client A's ledger must remain completely intact (still has c-0001 and c-0002)
+    ledger_a = mcp_server.get_session_ledger(session_id="client-a")
+    ledger_b = mcp_server.get_session_ledger(session_id="client-b")
+    assert ledger_a is not ledger_b
+    assert ledger_a.get_entry("c-0002") is not None
+    assert ledger_b.get_entry("c-0002") is None

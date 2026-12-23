@@ -24,6 +24,7 @@ from report_agent.toolkit import (
 from report_agent.toolkit.charts import (
     _compute_line_ref_indices,
     _format_value,
+    _render_grouped_bar,
     _render_line_trend,
     _render_waterfall_contrib,
     _replace_raw_box_ids,
@@ -1224,3 +1225,297 @@ def test_plot_chart_localizes_raw_box_ids_before_verify_numbers(tmp_path: Path):
 
     site_cfg = load_site_config(ROOT / "knowledge" / "sites" / "thanhnien.yaml")
     assert _replace_raw_box_ids("Dòng sự kiện (dongsukien)", site_cfg) == "Dòng sự kiện"
+
+
+# ---------------------------------------------------------------------------
+# 15. WS4 Regression tests: line_trend ylim & label collision, waterfall ylabel/footnote, grouped_bar diverging & threshold
+# ---------------------------------------------------------------------------
+
+
+def test_line_trend_shared_axis_global_ylim_and_close_highlight_labels_and_footnote(tmp_path: Path):
+    """Regression test: multi-series line_trend (auto_facet=False) must use global min/max ylim,
+    separate colliding labels at the same highlight_x (6,268 vs 6,169), and explain amber highlight band."""
+    palette = load_chart_palette()
+    ledger = ToolLedger(session_id="ws4-line-regression")
+    q_cid = ledger.next_call_id()
+
+    dates = [f"2026-11-{d:02d}" for d in range(2, 16)]
+    # Series 1: peak 9,429 on 2026-11-12, dip < 3,500 (3,120 on 2026-11-08)
+    s1_vals = [4100, 4050, 4200, 5146, 3980, 3450, 3120, 4300, 4420, 4510, 9429, 4600, 4250, 4180]
+    # Series 2: close to Series 3 on highlight 2026-11-12 (6,268) and dip < 3,500 (3,280)
+    s2_vals = [5200, 5100, 5300, 5400, 5050, 4900, 3280, 5150, 5220, 5310, 6268, 5180, 5020, 4980]
+    # Series 3 (last series): peak 6,650 on 2026-11-05, value 6,169 on 2026-11-12 (within 10% span of 6,268)
+    s3_vals = [5600, 5750, 5900, 6650, 5820, 5500, 5350, 5700, 5800, 5920, 6169, 5760, 5540, 5410]
+
+    rows: list[dict[str, object]] = []
+    for dt, v1, v2, v3 in zip(dates, s1_vals, s2_vals, s3_vals):
+        rows.append({"date": dt, "box_id": "foryou1", "clicks": float(v1)})
+        rows.append({"date": dt, "box_id": "foryou2", "clicks": float(v2)})
+        rows.append({"date": dt, "box_id": "related_btv", "clicks": float(v3)})
+
+    ledger.record(
+        ToolResult(
+            status="ok",
+            call_id=q_cid,
+            tool="query_data",
+            params={},
+            data={"columns": ["date", "box_id", "clicks"], "rows": rows},
+            row_count=len(rows),
+        )
+    )
+
+    res = plot_chart(
+        chart_type="line_trend",
+        site_id="thanhnien",
+        source_call_id=q_cid,
+        x_field="date",
+        y_fields=["clicks"],
+        series_field="box_id",
+        split_date="2026-11-09",
+        highlight_x=["2026-11-12"],
+        title="Biến động ngày của ba box lớn trên Mobile với đỉnh 9,429 ngày 12/11",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert res.status == "ok", res.error
+    _assert_valid_png(res.data["chart_path"])
+    assert res.data["layout"] == "1x1"
+
+    # Footnote must auto-explain the dark amber highlight band when split_date is present
+    fn_low = str(res.data["footnote"]).lower()
+    assert "dải vàng đậm" in fn_low
+    assert "vùng vàng nhạt" in fn_low
+
+    req = PlotChartRequest(
+        chart_type="line_trend",
+        site_id="thanhnien",
+        source_call_id=q_cid,
+        x_field="date",
+        y_fields=["clicks"],
+        series_field="box_id",
+        split_date="2026-11-09",
+        highlight_x=["2026-11-12"],
+        title=res.data["title"],
+    )
+    fig, _, layout_str, _ = _render_line_trend(
+        res.data["plotted_data"],
+        req,
+        res.data["title"],
+        res.data["subtitle"],
+        res.data["footnote"],
+        palette,
+    )
+    assert layout_str == "1x1"
+    ax = fig.axes[0]
+    min_all = min(s1_vals + s2_vals + s3_vals)
+    y_lo, y_hi = ax.get_ylim()
+    assert y_hi > 9429.0
+    assert y_lo < min_all
+
+    # Two close highlight labels (6,268 vs 6,169) must NOT share the same offset position
+    from matplotlib.text import Annotation
+
+    ann_by_text = {
+        t.get_text(): t for t in ax.texts if isinstance(t, Annotation)
+    }
+    assert "6,268" in ann_by_text
+    assert "6,169" in ann_by_text
+    ann_hi = ann_by_text["6,268"]
+    ann_lo = ann_by_text["6,169"]
+    assert ann_hi.xyann != ann_lo.xyann
+    assert ann_hi.xyann[1] > 0
+    assert ann_lo.xyann[1] < 0
+
+
+def test_waterfall_contrib_has_ylabel_and_folded_box_names_in_footnote(tmp_path: Path):
+    """Regression test: waterfall_contrib must set non-empty ylabel and list folded box names when top_n is used."""
+    palette = load_chart_palette()
+    ledger = ToolLedger(session_id="ws4-wf-ylabel")
+    dec = decompose_change(
+        "thanhnien",
+        W1_FROM,
+        W1_TO,
+        W2_FROM,
+        W2_TO,
+        device="mob",
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert dec.status == "ok"
+
+    res = plot_chart(
+        chart_type="waterfall_contrib",
+        site_id="thanhnien",
+        source_call_id=dec.call_id,
+        y_fields=["click_per_day_delta"],
+        top_n=6,
+        title="Phân rã biến động click mỗi ngày trên Mobile với nhóm còn lại",
+        out_dir=str(tmp_path),
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert res.status == "ok", res.error
+    _assert_valid_png(res.data["chart_path"])
+
+    fn = str(res.data["footnote"])
+    assert "Nhóm còn lại gộp 4 box:" in fn
+    # Verify folded box names appear explicitly in footnote (none raw English IDs)
+    assert any(name in fn for name in ("Dòng sự kiện", "Cross-device", "Có thể bạn quan tâm", "Cụm boxcate"))
+    # Verify negative numbers in parentheses are preserved in chart titles
+    assert "(-5.60%)" in plot_chart(
+        chart_type="waterfall_contrib",
+        site_id="thanhnien",
+        source_call_id=dec.call_id,
+        y_fields=["click_per_day_delta"],
+        top_n=6,
+        title="Mobile giảm 1,606 click/ngày (-5.60%) trên toàn bộ box chính",
+        out_dir=str(tmp_path / "neg_paren"),
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    ).data["title"]
+
+    req = PlotChartRequest(
+        chart_type="waterfall_contrib",
+        site_id="thanhnien",
+        source_call_id=dec.call_id,
+        y_fields=["click_per_day_delta"],
+        top_n=6,
+        title=res.data["title"],
+    )
+    fig, _, _, _ = _render_waterfall_contrib(
+        res.data["plotted_data"],
+        req,
+        res.data["title"],
+        res.data["subtitle"],
+        res.data["footnote"],
+        palette,
+    )
+    ax = fig.axes[0]
+    assert ax.get_ylabel().strip() != ""
+
+
+def test_grouped_bar_supports_negative_values_and_ctr_threshold_line(tmp_path: Path):
+    """Regression test: grouped_bar must handle negative values (ylim[0] < 0) and draw 2.0% reference line for ctr_pct."""
+    from report_agent.data.local_provider import load_site_config
+
+    palette = load_chart_palette()
+    site_cfg = load_site_config(ROOT / "knowledge" / "sites" / "thanhnien.yaml")
+    ledger = ToolLedger(session_id="ws4-gbar-regression")
+
+    # 1) Diverging grouped_bar with negative values (PC vs Mobile Click WoW %)
+    q_div = ledger.next_call_id()
+    div_rows = [
+        {"box_id": "foryou2", "device": "mob", "click_wow_pct": -14.88},
+        {"box_id": "foryou2", "device": "pc", "click_wow_pct": 11.42},
+        {"box_id": "related_btv", "device": "mob", "click_wow_pct": -8.30},
+        {"box_id": "related_btv", "device": "pc", "click_wow_pct": 4.50},
+        {"box_id": "stream", "device": "mob", "click_wow_pct": -1.20},
+        {"box_id": "stream", "device": "pc", "click_wow_pct": 3.10},
+    ]
+    ledger.record(
+        ToolResult(
+            status="ok",
+            call_id=q_div,
+            tool="query_data",
+            params={},
+            data={"columns": ["box_id", "device", "click_wow_pct"], "rows": div_rows},
+            row_count=len(div_rows),
+        )
+    )
+    r_div = plot_chart(
+        chart_type="grouped_bar",
+        site_id="thanhnien",
+        source_call_id=q_div,
+        x_field="box_id",
+        y_fields=["click_wow_pct"],
+        series_field="device",
+        value_format="pct",
+        title="Biến động Click WoW lệch pha giữa Mobile và PC ở các box chính",
+        out_dir=str(tmp_path / "div"),
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert r_div.status == "ok", r_div.error
+    _assert_valid_png(r_div.data["chart_path"])
+
+    req_div = PlotChartRequest(
+        chart_type="grouped_bar",
+        site_id="thanhnien",
+        source_call_id=q_div,
+        x_field="box_id",
+        y_fields=["click_wow_pct"],
+        series_field="device",
+        value_format="pct",
+        title=r_div.data["title"],
+    )
+    fig_div, _, _, _ = _render_grouped_bar(
+        r_div.data["plotted_data"],
+        req_div,
+        r_div.data["title"],
+        r_div.data["subtitle"],
+        r_div.data["footnote"],
+        palette,
+        site_cfg=site_cfg,
+    )
+    ax_div = fig_div.axes[0]
+    assert ax_div.get_ylim()[0] < 0.0
+    assert ax_div.get_ylim()[1] > 11.42
+    # Negative bar labels placed below the bar (va="top")
+    neg_labels = [t for t in ax_div.texts if t.get_text().startswith("-")]
+    assert neg_labels
+    assert all(t.get_va() == "top" for t in neg_labels)
+
+    # 2) grouped_bar with ctr_pct draws the 2.0% threshold dashed line & label
+    cmp_res = compare_periods(
+        "thanhnien",
+        W1_FROM,
+        W1_TO,
+        W2_FROM,
+        W2_TO,
+        group_by="box",
+        device="pc",
+        box_ids=["related_btv", "related_alg"],
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert cmp_res.status == "ok"
+    r_ctr = plot_chart(
+        chart_type="grouped_bar",
+        site_id="thanhnien",
+        source_call_id=cmp_res.call_id,
+        y_fields=["clicks_per_day", "ctr_pct"],
+        title="So sánh hiệu quả hai box Tin liên quan trên PC theo tuần",
+        out_dir=str(tmp_path / "ctr"),
+        ledger=ledger,
+        store_root=GOLDEN_STORE_ROOT,
+    )
+    assert r_ctr.status == "ok", r_ctr.error
+    _assert_valid_png(r_ctr.data["chart_path"])
+
+    req_ctr = PlotChartRequest(
+        chart_type="grouped_bar",
+        site_id="thanhnien",
+        source_call_id=cmp_res.call_id,
+        y_fields=["clicks_per_day", "ctr_pct"],
+        title=r_ctr.data["title"],
+    )
+    fig_ctr, _, _, _ = _render_grouped_bar(
+        r_ctr.data["plotted_data"],
+        req_ctr,
+        r_ctr.data["title"],
+        r_ctr.data["subtitle"],
+        r_ctr.data["footnote"],
+        palette,
+        site_cfg=site_cfg,
+    )
+    ctr_ax = fig_ctr.axes[1]
+    has_2pct_line = any(
+        line.get_linestyle() == "--"
+        and len(line.get_ydata()) >= 2
+        and all(float(y) == pytest.approx(2.0, abs=1e-6) for y in line.get_ydata())
+        for line in ctr_ax.lines
+    )
+    assert has_2pct_line
+    assert any("2.0%" in t.get_text() for t in ctr_ax.texts)
+

@@ -176,15 +176,20 @@ def test_render_memo_docx_strip_audit_refs_and_save_memo_style_lint(tmp_path: Pa
     assert len(doc_clean.inline_shapes) == 1
     assert any(p.style.name == "List Bullet 2" for p in doc_clean.paragraphs)
 
-    # Verify save_memo writes audit/memo_style_check.json, returns style_warnings/needs_style_polish,
-    # and exports memo.docx with strip_audit_refs=True
+    # Verify save_memo Hard Gate: dirty memo blocked when force_export=False (draft_v1.md only),
+    # allowed with UNVERIFIED_DRAFT flag when force_export=True (strip_audit_refs=True on .docx),
+    # and clean memo passes with VERIFIED flag.
     mcp_server.reset_session_ledger(session_id="pytest-style-lint-session")
-    r_calc = mcp_server.calc(expression="43501")
-    assert r_calc["status"] == "ok"
+    q_seed = mcp_server.query_data(
+        site_id="thanhnien",
+        sql="SELECT 43501 AS clicks_per_day",
+        session_id="pytest-style-lint-session",
+    )
+    assert q_seed["status"] == "ok"
 
     dirty_memo = (
         "# Weekly Memo\n"
-        f"- Dữ liệu đạt 43,501 click/ngày ({r_calc['call_id']}), box foryou2.\n"
+        f"- Dữ liệu đạt 43,501 click/ngày ({q_seed['call_id']}), box foryou2.\n"
     )
     res_dirty = mcp_server.save_memo(
         markdown=dirty_memo,
@@ -192,8 +197,15 @@ def test_render_memo_docx_strip_audit_refs_and_save_memo_style_lint(tmp_path: Pa
         run_id="memo_style_dirty",
         export_docx=True,
         out_dir=str(tmp_path),
+        session_id="pytest-style-lint-session",
     )
-    assert res_dirty["status"] == "ok"
+    assert res_dirty["status"] == "needs_revision"
+    assert res_dirty["attempt"] == 1
+    assert res_dirty["memo_md_path"] is None
+    assert res_dirty["memo_docx_path"] is None
+    assert Path(res_dirty["draft_md_path"]).name == "draft_v1.md"
+    assert Path(res_dirty["draft_md_path"]).exists()
+    assert not (tmp_path / "memo_style_dirty" / "memo.docx").exists()
     assert res_dirty["verify_numbers"]["ok"] is True
     assert res_dirty["needs_revision"] is False
     assert res_dirty["needs_style_polish"] is True
@@ -202,8 +214,23 @@ def test_render_memo_docx_strip_audit_refs_and_save_memo_style_lint(tmp_path: Pa
     assert style_path.exists()
     style_json = json.loads(style_path.read_text(encoding="utf-8"))
     assert style_json["ok"] is False
-    dirty_doc_text = "\n".join(p.text for p in Document(res_dirty["memo_docx_path"]).paragraphs)
-    assert r_calc["call_id"] not in dirty_doc_text
+
+    # Force export still allows testing strip_audit_refs=True on .docx, marked UNVERIFIED_DRAFT
+    res_forced = mcp_server.save_memo(
+        markdown=dirty_memo,
+        site_id="thanhnien",
+        run_id="memo_style_dirty",
+        export_docx=True,
+        out_dir=str(tmp_path),
+        force_export=True,
+        session_id="pytest-style-lint-session",
+    )
+    assert res_forced["status"] == "ok"
+    assert res_forced["export_quality_flag"] == "UNVERIFIED_DRAFT"
+    pub_forced = json.loads(Path(res_forced["publication_status_path"]).read_text(encoding="utf-8"))
+    assert pub_forced["status"] == "UNVERIFIED_DRAFT"
+    dirty_doc_text = "\n".join(p.text for p in Document(res_forced["memo_docx_path"]).paragraphs)
+    assert q_seed["call_id"] not in dirty_doc_text
 
     clean_memo = (
         "# Weekly Memo\n"
@@ -215,24 +242,39 @@ def test_render_memo_docx_strip_audit_refs_and_save_memo_style_lint(tmp_path: Pa
         run_id="memo_style_clean",
         export_docx=True,
         out_dir=str(tmp_path),
+        session_id="pytest-style-lint-session",
     )
     assert res_clean["status"] == "ok"
+    assert res_clean["export_quality_flag"] == "VERIFIED"
     assert res_clean["needs_style_polish"] is False
     assert res_clean["style_warnings"] == []
     assert json.loads(Path(res_clean["memo_style_check_path"]).read_text(encoding="utf-8"))["ok"] is True
+    pub_clean = json.loads(Path(res_clean["publication_status_path"]).read_text(encoding="utf-8"))
+    assert pub_clean["status"] == "VERIFIED"
 
 
 def test_mcp_save_memo_and_weekly_analyst_memo_prompt(tmp_path: Path):
     mcp_server.reset_session_ledger(session_id="pytest-memo-session")
 
-    # Seed ledger with a real calc result
-    r_calc = mcp_server.calc(expression="round((27099.57 - 28705.71) / 7, 2)")
+    # Seed ledger with a real query result and a data-backed derived calc result
+    q_seed = mcp_server.query_data(
+        site_id="thanhnien",
+        sql="SELECT 27099.57 AS clicks_w2, 28705.71 AS clicks_w1",
+        session_id="pytest-memo-session",
+    )
+    assert q_seed["status"] == "ok"
+    r_calc = mcp_server.calc(
+        expression="round((27099.57 - 28705.71) / 7, 2)",
+        inputs=[q_seed["call_id"]],
+        session_id="pytest-memo-session",
+    )
     assert r_calc["status"] == "ok"
+    assert r_calc["data"]["origin"] == "derived_from_ledger"
 
-    # 1. Memo with matching number -> ok, needs_revision=False, all artifacts created
+    # 1. Clean memo with matching number -> ok, needs_revision=False, all artifacts created
     ok_md = (
         "# Weekly Memo\n"
-        f"- Click Mobile thay đổi -229.45 click/ngày ({r_calc['call_id']}).\n"
+        "- Click Mobile thay đổi -229.45 click/ngày.\n"
     )
     res_ok = mcp_server.save_memo(
         markdown=ok_md,
@@ -240,8 +282,10 @@ def test_mcp_save_memo_and_weekly_analyst_memo_prompt(tmp_path: Path):
         run_id="thanhnien_memo_test_ok",
         export_docx=True,
         out_dir=str(tmp_path),
+        session_id="pytest-memo-session",
     )
     assert res_ok["status"] == "ok"
+    assert res_ok["export_quality_flag"] == "VERIFIED"
     assert res_ok["needs_revision"] is False
     assert res_ok["verify_numbers"]["ok"] is True
     assert Path(res_ok["memo_md_path"]).exists()
@@ -253,17 +297,21 @@ def test_mcp_save_memo_and_weekly_analyst_memo_prompt(tmp_path: Path):
     chk = json.loads(Path(res_ok["memo_numbers_check_path"]).read_text(encoding="utf-8"))
     assert chk["ok"] is True
 
-    # 2. Memo with fabricated number -> needs_revision=True with unmatched list
+    # 2. Memo with fabricated number -> Hard Gate rejects with status="needs_revision" and draft_v1.md
     bad_md = "# Weekly Memo\n- Click tăng ảo 77.77%.\n"
     res_bad = mcp_server.save_memo(
         markdown=bad_md,
         site_id="thanhnien",
         run_id="thanhnien_memo_test_bad",
-        export_docx=False,
+        export_docx=True,
         out_dir=str(tmp_path),
+        session_id="pytest-memo-session",
     )
-    assert res_bad["status"] == "ok"
+    assert res_bad["status"] == "needs_revision"
+    assert res_bad["memo_md_path"] is None
     assert res_bad["memo_docx_path"] is None
+    assert Path(res_bad["draft_md_path"]).exists()
+    assert not (tmp_path / "thanhnien_memo_test_bad" / "memo.docx").exists()
     assert res_bad["needs_revision"] is True
     assert [u["token"] for u in res_bad["verify_numbers"]["unmatched"]] == ["77.77%"]
 
@@ -520,3 +568,84 @@ def test_compact_robust_label_lint_and_prompt_sync():
     assert "Làn P1/P2" in style_txt
     for forbidden in ("2026-11-02", "2026-11-15", "02/11", "15/11", "-14.88", "-5.60", "+3.77"):
         assert forbidden not in style_txt
+
+
+def test_memo_docx_v4_header_footer_callout_footnote_total_row_and_11col_fixed(tmp_path: Path):
+    """WS4 regression test: Header/Footer PAGE & NUMPAGES on Portrait+Landscape,
+    8.5pt #555555 footnotes, #F4F7FA Headline Callout, bold Total row, and fixed 11-col Appendix."""
+    from docx.enum.section import WD_ORIENT
+    from docx.oxml.ns import qn
+    from docx.shared import Pt, RGBColor
+
+    memo_md = (
+        "# Weekly Analyst Memo — Báo Thanh Niên\n\n"
+        "## Headline\n"
+        "- `[SỐ LIỆU]` Tổng click Mobile giảm 5.60% (-1,606 click/ngày).\n"
+        "- `[ƯU TIÊN HÀNH ĐỘNG]` Xuất log theo giờ ngày Thứ 5 trong sáng Thứ Ba.\n\n"
+        "## Bối cảnh nhanh\n"
+        "Nội dung thân bài ngắn gọn trên khổ dọc.\n\n"
+        "## Phụ lục\n\n"
+        "| Box | View/ngày | Tỷ trọng View (%) | Click/ngày | Click WoW | CTR (%) | CTP (%) | CTP WoW | Exit View (%) | Đóng góp (pp) | Độ bền |\n"
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |\n"
+        "| Dành cho bạn - bot | 250,000 | 18.50% | 5,000 | -14.88% | 2.00% | 6.50% | +4.09% | 14.20% | -2.93pp | Bền (giảm 6/7) |\n"
+        "| Tin liên quan (ALG) | 120,000 | 8.90% | 1,200 | -3.20% | 1.00% | 4.50% | -1.10% | 22.00% | -0.45pp | Chưa bền — do T5 (*1) |\n"
+        "| Tổng toàn Detail | 1,350,000 | 100.00% | 27,100 | -5.60% | 2.01% | 11.20% | -1.80% | 18.40% | -5.60pp | Toàn bộ box Detail |\n\n"
+        "(*1) Dành cho bạn - top đảo chiều khi bỏ ngày Thứ 5.\n"
+    )
+    out_docx = render_memo_docx(memo_md, tmp_path / "memo_v4.docx", base_dir=tmp_path)
+    doc = Document(str(out_docx))
+
+    # 1. Header & Footer with PAGE / NUMPAGES on BOTH Section 0 (Portrait) and Section 1 (Landscape)
+    assert len(doc.sections) == 2
+    assert doc.sections[0].orientation == WD_ORIENT.PORTRAIT
+    assert doc.sections[1].orientation == WD_ORIENT.LANDSCAPE
+    assert doc.sections[1].header.is_linked_to_previous is False
+    assert doc.sections[1].footer.is_linked_to_previous is False
+
+    for sec in (doc.sections[0], doc.sections[1]):
+        header_text = "\n".join(p.text for p in sec.header.paragraphs)
+        assert "Weekly Analyst Memo" in header_text
+        footer_xml = sec.footer._element.xml
+        assert "Trang " in footer_xml
+        fld_instrs = [
+            el.get(qn("w:instr")).strip()
+            for el in sec.footer._element.xpath(".//w:fldSimple")
+            if el.get(qn("w:instr"))
+        ]
+        assert "PAGE" in fld_instrs
+        assert "NUMPAGES" in fld_instrs
+
+    # 2. Headline Callout Box shading #F4F7FA
+    callout_tbl = doc.tables[0]
+    assert len(callout_tbl.columns) == 1
+    callout_shd = callout_tbl.rows[0].cells[0]._tc.xpath(".//w:shd")
+    assert callout_shd
+    assert callout_shd[0].get(qn("w:fill")) == "F4F7FA"
+    callout_text = "\n".join(p.text for p in callout_tbl.rows[0].cells[0].paragraphs)
+    assert "Tổng click Mobile giảm 5.60%" in callout_text
+
+    # 3. 11-column Appendix table on Landscape with fixed layout & bold Total row
+    app_tbl = doc.tables[1]
+    assert len(app_tbl.columns) == 11
+    assert app_tbl.autofit is False
+    tbl_layout = app_tbl._tbl.tblPr.find(qn("w:tblLayout"))
+    assert tbl_layout is not None
+    assert tbl_layout.get(qn("w:type")) == "fixed"
+
+    total_row = app_tbl.rows[-1]
+    assert total_row.cells[0].text == "Tổng toàn Detail"
+    for cell in total_row.cells:
+        non_empty_runs = [r for r in cell.paragraphs[0].runs if r.text.strip()]
+        assert non_empty_runs
+        assert all(r.bold is True for r in non_empty_runs)
+        shd = cell._tc.xpath(".//w:shd")
+        assert shd and shd[0].get(qn("w:fill")) == "EBF1F6"
+
+    # 4. Footnote (*1) rendered at 8.5pt in #555555
+    fn_para = next(p for p in doc.paragraphs if p.text.startswith("(*1)"))
+    fn_runs = [r for r in fn_para.runs if r.text.strip()]
+    assert fn_runs
+    for r in fn_runs:
+        assert r.font.size == Pt(8.5)
+        assert r.font.color.rgb == RGBColor(0x55, 0x55, 0x55)
+

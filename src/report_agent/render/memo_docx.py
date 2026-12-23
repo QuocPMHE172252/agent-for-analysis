@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Optional, Union
+from typing import Optional, Sequence, Union
 
 from docx import Document
 from docx.enum.section import WD_ORIENT, WD_SECTION
@@ -51,7 +51,7 @@ _COLOR_HEADER_FOOTER = RGBColor(0x6C, 0x75, 0x7D)
 _CALLOUT_BG_HEX = "F4F7FA"
 _CALLOUT_BORDER_HEX = "0F3D6E"
 _TOTAL_ROW_BG_HEX = "EBF1F6"
-_FOOTER_LEFT_TEXT = "Báo cáo nội bộ · Báo Thanh Niên"
+_DEFAULT_FOOTER_LEFT_TEXT = "Báo cáo phân tích nội bộ · Weekly Analyst Memo"
 _MAX_IMAGE_WIDTH_IN = 6.2
 _MAX_IMAGE_HEIGHT_IN = 6.8
 _PROTECT_SPAN_RE = re.compile(r"\]\([^)]+\)|https?://\S+")
@@ -198,7 +198,24 @@ def _append_xml_field(
     paragraph._p.append(fld)
 
 
-def _configure_header_footer(section, doc_title: str) -> None:
+def _resolve_footer_left_text(
+    *,
+    site_display_name: Optional[str] = None,
+    footer_left_text: Optional[str] = None,
+) -> str:
+    if footer_left_text is not None and footer_left_text.strip():
+        return footer_left_text.strip()
+    if site_display_name is not None and site_display_name.strip():
+        return f"Báo cáo nội bộ · {site_display_name.strip()}"
+    return _DEFAULT_FOOTER_LEFT_TEXT
+
+
+def _configure_header_footer(
+    section,
+    doc_title: str,
+    *,
+    footer_left_text: str = _DEFAULT_FOOTER_LEFT_TEXT,
+) -> None:
     """Configure running header (right-aligned title) and footer (left label + right PAGE/NUMPAGES)."""
     section.header_distance = Inches(0.35)
     section.footer_distance = Inches(0.35)
@@ -252,7 +269,7 @@ def _configure_header_footer(section, doc_title: str) -> None:
             "</w:pBdr>"
         )
     )
-    f_left = fp.add_run(f"{_FOOTER_LEFT_TEXT}\tTrang ")
+    f_left = fp.add_run(f"{footer_left_text}\tTrang ")
     _apply_font(f_left, size_pt=8.0, bold=False)
     f_left.font.color.rgb = _COLOR_HEADER_FOOTER
     _append_xml_field(fp, "PAGE", size_pt=8.0, color_hex="6C757D")
@@ -262,7 +279,12 @@ def _configure_header_footer(section, doc_title: str) -> None:
     _append_xml_field(fp, "NUMPAGES", size_pt=8.0, color_hex="6C757D")
 
 
-def _ensure_landscape_section(doc: Document, *, doc_title: str = "Weekly Analyst Memo") -> None:
+def _ensure_landscape_section(
+    doc: Document,
+    *,
+    doc_title: str = "Weekly Analyst Memo",
+    footer_left_text: str = _DEFAULT_FOOTER_LEFT_TEXT,
+) -> None:
     """Switch active document section to A4 Landscape (0.60in L/R, 0.55in T/B margins)."""
     current = doc.sections[-1]
     if current.orientation == WD_ORIENT.LANDSCAPE:
@@ -278,7 +300,7 @@ def _ensure_landscape_section(doc: Document, *, doc_title: str = "Weekly Analyst
     sec.right_margin = Inches(0.60)
     sec.top_margin = Inches(0.55)
     sec.bottom_margin = Inches(0.55)
-    _configure_header_footer(sec, doc_title)
+    _configure_header_footer(sec, doc_title, footer_left_text=footer_left_text)
 
 
 def _add_horizontal_rule(doc: Document) -> None:
@@ -478,10 +500,19 @@ def _is_total_row(row_vals: list[str]) -> bool:
     return "tổng" in first or first.startswith("tong ") or first == "tong"
 
 
-def _is_retention_proxy_row(row_vals: list[str]) -> bool:
+def _is_retention_proxy_row(
+    row_vals: list[str],
+    retention_labels: Optional[Sequence[str]] = None,
+) -> bool:
     if not row_vals:
         return False
     first = _normalize_header_label(row_vals[0])
+    if retention_labels:
+        for lbl in retention_labels:
+            norm = _normalize_header_label(lbl)
+            if norm and norm in first:
+                return True
+        return False
     return "dành cho bạn - top" in first or "danh cho ban - top" in first or "foryou1" in first
 
 
@@ -734,7 +765,12 @@ def _split_table_row(line: str) -> list[str]:
     return [cell.strip() for cell in stripped.split("|")]
 
 
-def _configure_document_styles(doc: Document, *, doc_title: str = "Weekly Analyst Memo") -> None:
+def _configure_document_styles(
+    doc: Document,
+    *,
+    doc_title: str = "Weekly Analyst Memo",
+    footer_left_text: str = _DEFAULT_FOOTER_LEFT_TEXT,
+) -> None:
     sec = doc.sections[0]
     sec.orientation = WD_ORIENT.PORTRAIT
     sec.page_width = Inches(8.27)
@@ -743,7 +779,7 @@ def _configure_document_styles(doc: Document, *, doc_title: str = "Weekly Analys
     sec.bottom_margin = Inches(0.75)
     sec.left_margin = Inches(0.75)
     sec.right_margin = Inches(0.75)
-    _configure_header_footer(sec, doc_title)
+    _configure_header_footer(sec, doc_title, footer_left_text=footer_left_text)
 
     style_specs = {
         "Normal": (10.0, False, RGBColor(0x22, 0x22, 0x22)),
@@ -783,13 +819,24 @@ def render_memo_docx(
     base_dir: Optional[Union[Path, str]] = None,
     root_dir: Optional[Union[Path, str]] = None,
     strip_audit_refs: bool = False,
+    site_display_name: Optional[str] = None,
+    footer_left_text: Optional[str] = None,
+    retention_box_labels: Optional[Sequence[str]] = None,
 ) -> Path:
     """Render minimal Canva-friendly Markdown memo into an A4 Segoe UI Word document."""
     rendered_md = _strip_audit_refs_markdown(markdown) if strip_audit_refs else markdown
     doc_title = _extract_doc_title(rendered_md)
+    resolved_footer_left = _resolve_footer_left_text(
+        site_display_name=site_display_name,
+        footer_left_text=footer_left_text,
+    )
 
     doc = Document()
-    _configure_document_styles(doc, doc_title=doc_title)
+    _configure_document_styles(
+        doc,
+        doc_title=doc_title,
+        footer_left_text=resolved_footer_left,
+    )
 
     base = Path(base_dir) if base_dir is not None else Path.cwd()
     dst = Path(output_path)
@@ -820,7 +867,11 @@ def render_memo_docx(
             level = len(h_match.group(1))
             text = h_match.group(2).strip()
             if level <= 2 and _APPENDIX_HEADING_RE.search(text):
-                _ensure_landscape_section(doc, doc_title=doc_title)
+                _ensure_landscape_section(
+                    doc,
+                    doc_title=doc_title,
+                    footer_left_text=resolved_footer_left,
+                )
             style_name = f"Heading {level}"
             use_style = style_name if style_name in doc.styles else "Normal"
             p = doc.add_paragraph(style=use_style)
@@ -914,7 +965,11 @@ def render_memo_docx(
 
             col_count = len(header_cells)
             if col_count >= 8:
-                _ensure_landscape_section(doc, doc_title=doc_title)
+                _ensure_landscape_section(
+                    doc,
+                    doc_title=doc_title,
+                    footer_left_text=resolved_footer_left,
+                )
             active_sec = doc.sections[-1]
             usable_width_in = (
                 active_sec.page_width.inches
@@ -944,7 +999,7 @@ def render_memo_docx(
 
             for r_idx, row_vals in enumerate(body_rows, start=1):
                 is_total = _is_total_row(row_vals)
-                is_retention = _is_retention_proxy_row(row_vals)
+                is_retention = _is_retention_proxy_row(row_vals, retention_box_labels)
                 for c_idx in range(col_count):
                     val = row_vals[c_idx] if c_idx < len(row_vals) else ""
                     cell = tbl.rows[r_idx].cells[c_idx]

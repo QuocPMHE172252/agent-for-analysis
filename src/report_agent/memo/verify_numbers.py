@@ -1,4 +1,4 @@
-"""Verify every numeric token in a memo against the session ToolLedger."""
+"""Verify every numeric token and KPI table row in a memo against the session ToolLedger."""
 
 from __future__ import annotations
 
@@ -7,18 +7,25 @@ import re
 from pathlib import Path
 from typing import Any, Optional, Union
 
+from report_agent.schemas import SiteConfig
 from report_agent.toolkit.envelope import ToolLedger
 
 
 class MemoVerificationError(ValueError):
-    """Raised in strict mode when one or more memo numbers are missing from ToolLedger."""
+    """Raised in strict mode when memo numbers fail verification against ToolLedger."""
 
     def __init__(self, report: dict[str, Any]) -> None:
         self.report = report
-        tokens = [item["token"] for item in report.get("unmatched", [])[:10]]
-        super().__init__(
-            f"Phát hiện {len(report.get('unmatched', []))} con số không khớp ToolLedger: {tokens}"
-        )
+        unmatched = report.get("unmatched", [])
+        semantic = report.get("semantic_mismatches", [])
+        parts: list[str] = []
+        if unmatched:
+            tokens = [item["token"] for item in unmatched[:10]]
+            parts.append(f"{len(unmatched)} con số không khớp ToolLedger: {tokens}")
+        if semantic:
+            parts.append(f"{len(semantic)} lỗi sai ngữ nghĩa bảng KPI")
+        detail = "; ".join(parts) if parts else "lỗi xác minh số liệu"
+        super().__init__(f"Phát hiện {detail}")
 
 
 # Patterns masked out (replaced with spaces of equal length to preserve alignment)
@@ -99,11 +106,83 @@ def _parse_numeric_token(token: str) -> tuple[float, float, bool, bool]:
     return val, half_ulp_tol, is_unsigned, is_percent
 
 
-def _matches_ledger(token: str, ledger: ToolLedger, raw_values: list[float]) -> bool:
-    if ledger.contains_token(token):
+def _build_threshold_variants(value: float) -> set[str]:
+    """Build exact/formatted display variants for a static threshold without rounding < 1 to 0."""
+    val = 0.0 if value == 0.0 else float(value)
+    abs_val = abs(val)
+    variants: set[str] = set()
+
+    if val.is_integer():
+        ival = int(val)
+        a_ival = abs(ival)
+        for s in (str(ival), f"{ival:,}", str(a_ival), f"{a_ival:,}"):
+            variants.add(s)
+            variants.add(f"{s}%")
+            variants.add(f"{s}pp")
+        if ival > 0:
+            variants.add(f"+{ival}")
+            variants.add(f"+{ival:,}")
+            variants.add(f"+{ival}%")
+            variants.add(f"+{ival}pp")
+
+    for decimals in (1, 2):
+        # For non-integer thresholds, skip 1-decimal if it loses precision (e.g., 0.25 -> 0.2)
+        if not val.is_integer() and decimals == 1 and abs(round(val, 1) - val) > 1e-9:
+            continue
+        s_val = f"{val:.{decimals}f}"
+        s_abs = f"{abs_val:.{decimals}f}"
+        for base in (s_val, s_val.replace(".", ","), s_abs, s_abs.replace(".", ",")):
+            variants.add(base)
+            variants.add(f"{base}%")
+            variants.add(f"{base}pp")
+        if val > 0:
+            for base in (s_val, s_val.replace(".", ",")):
+                variants.add(f"+{base}%")
+                variants.add(f"+{base}pp")
+
+    return variants
+
+
+def _extract_threshold_whitelist(site_cfg: Optional[SiteConfig]) -> set[str]:
+    """Extract allowed static threshold tokens from site_cfg.thresholds."""
+    if site_cfg is None:
+        return set()
+    th = site_cfg.thresholds
+    values: list[float] = [
+        float(th.ctr_good),
+        float(th.ctp_good),
+        float(th.near_threshold_margin_pct),
+        float(th.min_clicks_for_depth),
+        float(th.exposure_matched_max_diff_pct),
+        float(th.baseline_flat_threshold_pct),
+        float(th.growth_ratio_min_abs_pv_wow_pct),
+        float(th.mover_min_abs_contrib_pp),
+        float(th.waste_view_min_share_pct),
+        float(th.waste_view_max_efficiency),
+        float(th.material_wow_pct),
+    ]
+    for vol in th.min_volume_for_wow.values():
+        values.append(float(vol.min_click_per_day))
+        values.append(float(vol.min_click_w1))
+        values.append(float(vol.caution_click_per_day))
+
+    tokens: set[str] = set()
+    for val in values:
+        tokens.update(_build_threshold_variants(val))
+    return tokens
+
+
+def _matches_ledger_or_whitelist(
+    token: str,
+    valid_tokens: set[str],
+    raw_values: list[float],
+    threshold_whitelist: set[str],
+) -> bool:
+    clean = token.strip()
+    if clean in threshold_whitelist or clean in valid_tokens:
         return True
 
-    value, tol, is_unsigned, is_percent = _parse_numeric_token(token)
+    value, tol, is_unsigned, is_percent = _parse_numeric_token(clean)
     for raw in raw_values:
         if abs(value - raw) <= tol:
             return True
@@ -118,24 +197,450 @@ def _matches_ledger(token: str, ledger: ToolLedger, raw_values: list[float]) -> 
     return False
 
 
+_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$")
+_HEADING_RE = re.compile(r"^\s*#{1,4}\s+(.+)$")
+_BOLD_TITLE_RE = re.compile(r"^\s*\*\*([^*]+)\*\*\s*$")
+_MD_STRIP_RE = re.compile(r"[*_`~]+")
+_FOOTNOTE_MARKER_RE = re.compile(r"\(\*\d+\)")
+_MOB_WORD_RE = re.compile(r"\b(?:mobile|mob)\b", re.IGNORECASE)
+_PC_WORD_RE = re.compile(r"\b(?:pc|desktop)\b", re.IGNORECASE)
+_TRAILING_PAREN_RE = re.compile(r"\s*\([^)]*\)\s*$")
+_TOTAL_ROW_RE = re.compile(
+    r"^(?:tổng|total|toàn\s+bộ|nhóm\s+còn\s+lại|khác|cross-device)\b",
+    re.IGNORECASE,
+)
+
+
+def _norm_label(text: str) -> str:
+    cleaned = _FOOTNOTE_MARKER_RE.sub("", text)
+    cleaned = _MD_STRIP_RE.sub("", cleaned)
+    cleaned = cleaned.replace("–", "-").replace("—", "-")
+    return re.sub(r"\s+", " ", cleaned).strip().lower()
+
+
+def _split_md_table_row(line: str) -> list[str]:
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    return [cell.strip() for cell in s.split("|")]
+
+
+def _detect_device_hint(text: str) -> Optional[str]:
+    """Return 'mob', 'pc', or None when text is neutral or mentions both devices."""
+    has_mob = bool(_MOB_WORD_RE.search(text))
+    has_pc = bool(_PC_WORD_RE.search(text))
+    if has_mob and not has_pc:
+        return "mob"
+    if has_pc and not has_mob:
+        return "pc"
+    return None
+
+
+def _classify_kpi_column(header_cell: str) -> Optional[str]:
+    """Map a Markdown KPI table column header to a canonical metric key."""
+    h = _norm_label(header_cell)
+    if not h:
+        return None
+    if "tỷ trọng view" in h or "ty trong view" in h or "view share" in h:
+        return "view_share_pct"
+    if "exit view" in h or "exit_view" in h:
+        return "exit_view_pct"
+    if "user view" in h or "lượt tiếp cận" in h or "luot tiep can" in h:
+        return "user_views_per_day"
+    if ("view/ngày" in h or "view/ngay" in h) and "user" not in h and "exit" not in h:
+        return "views_per_day"
+    if ("click/ngày" in h or "click/ngay" in h) and "delta" not in h and "wow" not in h and "chênh" not in h:
+        return "clicks_per_day"
+    if ("click" in h and "wow" in h) or h in {"wow", "wow (%)", "click wow (%)"}:
+        return "click_wow_pct"
+    if "ctp" in h and ("wow" in h or "delta" in h):
+        return "ctp_wow_pct"
+    if "ctp" in h and "pp" not in h and "delta" not in h and "wow" not in h:
+        return "ctp_pct"
+    if "ctr" in h and "pp" not in h and "delta" not in h and "wow" not in h:
+        return "ctr_pct"
+    if "đóng góp" in h or "dong gop" in h or "contrib" in h:
+        return "contrib_pp"
+    if "depth" in h or "độ sâu" in h or "do sau" in h:
+        return "click_depth"
+    return None
+
+
+def _add_expected_value(
+    bucket: dict[tuple[str, str, str], list[float]],
+    device: str,
+    box_id: str,
+    metric: str,
+    raw_val: Any,
+) -> None:
+    if raw_val is None or isinstance(raw_val, bool):
+        return
+    if not isinstance(raw_val, (int, float)):
+        return
+    fval = float(raw_val)
+    key = (device, box_id, metric)
+    lst = bucket.setdefault(key, [])
+    if not any(abs(existing - fval) <= 1e-9 for existing in lst):
+        lst.append(fval)
+
+
+def _register_box_alias(
+    alias_map: dict[str, Optional[str]],
+    raw_label: Optional[str],
+    box_id: str,
+) -> None:
+    if not raw_label:
+        return
+    norm = _norm_label(raw_label)
+    if not norm:
+        return
+    if norm not in alias_map:
+        alias_map[norm] = box_id
+    elif alias_map[norm] != box_id:
+        alias_map[norm] = None  # ambiguous alias
+
+
+def _ingest_box_row(
+    expected: dict[tuple[str, str, str], list[float]],
+    alias_map: dict[str, Optional[str]],
+    dev: str,
+    row: dict[str, Any],
+) -> None:
+    bid = str(row.get("box_id") or "").strip()
+    if not bid or not dev:
+        return
+    dname = str(row.get("display_name") or "").strip()
+    _register_box_alias(alias_map, bid, bid)
+    if dname:
+        _register_box_alias(alias_map, dname, bid)
+        stripped = _TRAILING_PAREN_RE.sub("", dname).strip()
+        if stripped and stripped != dname:
+            _register_box_alias(alias_map, stripped, bid)
+
+    _add_expected_value(expected, dev, bid, "view_share_pct", row.get("view_share_pct"))
+    _add_expected_value(expected, dev, bid, "click_wow_pct", row.get("click_wow_pct"))
+    _add_expected_value(expected, dev, bid, "ctr_pct", row.get("ctr_pct"))
+    _add_expected_value(expected, dev, bid, "ctr_pct", row.get("ctr_a_pct"))
+    _add_expected_value(expected, dev, bid, "ctr_pct", row.get("ctr_b_pct"))
+    _add_expected_value(expected, dev, bid, "ctp_pct", row.get("ctp_pct"))
+    _add_expected_value(expected, dev, bid, "ctp_wow_pct", row.get("ctp_wow_pct"))
+    _add_expected_value(expected, dev, bid, "contrib_pp", row.get("contrib_pp"))
+    _add_expected_value(expected, dev, bid, "exit_view_pct", row.get("exit_view_pct"))
+    _add_expected_value(expected, dev, bid, "views_per_day", row.get("views_per_day"))
+    _add_expected_value(expected, dev, bid, "clicks_per_day", row.get("clicks_per_day"))
+    _add_expected_value(expected, dev, bid, "clicks_per_day", row.get("click_per_day_a"))
+    _add_expected_value(expected, dev, bid, "clicks_per_day", row.get("click_per_day_b"))
+    cpd_a = row.get("click_per_day_a")
+    cpd_b = row.get("click_per_day_b")
+    if isinstance(cpd_a, (int, float)) and isinstance(cpd_b, (int, float)):
+        _add_expected_value(expected, dev, bid, "clicks_per_day", (float(cpd_a) + float(cpd_b)) / 2.0)
+
+    for sub_key in ("combined", "period_b", "period_a"):
+        sub = row.get(sub_key)
+        if not isinstance(sub, dict):
+            continue
+        _add_expected_value(expected, dev, bid, "views_per_day", sub.get("views_per_day"))
+        _add_expected_value(expected, dev, bid, "user_views_per_day", sub.get("user_views_per_day"))
+        _add_expected_value(expected, dev, bid, "clicks_per_day", sub.get("clicks_per_day"))
+        _add_expected_value(expected, dev, bid, "ctr_pct", sub.get("ctr_pct"))
+        _add_expected_value(expected, dev, bid, "ctp_pct", sub.get("ctp_pct"))
+        _add_expected_value(expected, dev, bid, "exit_view_pct", sub.get("exit_view_pct"))
+        _add_expected_value(expected, dev, bid, "click_depth", sub.get("click_depth"))
+
+    delta_pct = row.get("delta_pct")
+    if isinstance(delta_pct, dict):
+        _add_expected_value(expected, dev, bid, "click_wow_pct", delta_pct.get("clicks_per_day"))
+        _add_expected_value(expected, dev, bid, "ctp_wow_pct", delta_pct.get("ctp_pct"))
+
+
+def _build_structured_box_index(
+    ledger: ToolLedger,
+    site_cfg: Optional[SiteConfig],
+) -> tuple[dict[tuple[str, str, str], list[float]], dict[str, Optional[str]]]:
+    """Collect structured (device, box_id, metric) -> expected values from cached ledger tool payloads."""
+    expected: dict[tuple[str, str, str], list[float]] = {}
+    alias_map: dict[str, Optional[str]] = {}
+
+    if site_cfg is not None:
+        for box in site_cfg.registry.boxes:
+            _register_box_alias(alias_map, box.box_id, box.box_id)
+            _register_box_alias(alias_map, box.display_name, box.box_id)
+            if box.short_name:
+                _register_box_alias(alias_map, box.short_name, box.box_id)
+            stripped = _TRAILING_PAREN_RE.sub("", box.display_name).strip()
+            if stripped and stripped != box.display_name:
+                _register_box_alias(alias_map, stripped, box.box_id)
+
+    for entry in ledger.entries:
+        if entry.status != "ok":
+            continue
+        cached = ledger.get_data(entry.call_id)
+        if not isinstance(cached, dict):
+            continue
+
+        if entry.tool == "compare_periods" and cached.get("group_by") == "box":
+            for row in cached.get("rows") or []:
+                if isinstance(row, dict):
+                    dev = str(row.get("device") or "").strip().lower()
+                    _ingest_box_row(expected, alias_map, dev, row)
+        elif entry.tool == "decompose_change":
+            dev = str(cached.get("device") or "").strip().lower()
+            for mover in cached.get("movers") or []:
+                if isinstance(mover, dict):
+                    _ingest_box_row(expected, alias_map, dev, mover)
+        elif entry.tool == "build_weekly_snapshot":
+            app_tables = cached.get("appendix_tables")
+            if isinstance(app_tables, dict):
+                for dev_key in ("mob", "pc"):
+                    dev_rows = app_tables.get(f"rows_{dev_key}") or (
+                        app_tables.get(dev_key, {}).get("rows")
+                        if isinstance(app_tables.get(dev_key), dict)
+                        else None
+                    )
+                    if isinstance(dev_rows, list):
+                        for row in dev_rows:
+                            if isinstance(row, dict):
+                                _ingest_box_row(expected, alias_map, dev_key, row)
+            decomp = cached.get("decomposition")
+            if isinstance(decomp, dict):
+                for dev_key in ("mob", "pc"):
+                    dev_dec = decomp.get(dev_key)
+                    if isinstance(dev_dec, dict):
+                        for mover in dev_dec.get("movers") or []:
+                            if isinstance(mover, dict):
+                                _ingest_box_row(expected, alias_map, dev_key, mover)
+
+    return expected, alias_map
+
+
+def _resolve_box_id(cell_text: str, alias_map: dict[str, Optional[str]]) -> Optional[str]:
+    norm = _norm_label(cell_text)
+    if not norm or _TOTAL_ROW_RE.match(norm):
+        return None
+    if norm in alias_map:
+        return alias_map[norm]
+    stripped = _TRAILING_PAREN_RE.sub("", norm).strip()
+    if stripped and stripped in alias_map:
+        return alias_map[stripped]
+    return None
+
+
+def _token_matches_expected(token: str, expected_values: list[float]) -> bool:
+    value, tol, is_unsigned, is_percent = _parse_numeric_token(token)
+    for exp in expected_values:
+        if abs(value - exp) <= tol:
+            return True
+        if is_unsigned and abs(value - abs(exp)) <= tol:
+            return True
+        if is_percent and abs(exp) <= 1.0:
+            scaled = exp * 100.0
+            if abs(value - scaled) <= tol:
+                return True
+            if is_unsigned and abs(value - abs(scaled)) <= tol:
+                return True
+    return False
+
+
+def verify_table_rows(
+    markdown: str,
+    ledger: ToolLedger,
+    *,
+    site_cfg: Optional[SiteConfig] = None,
+) -> list[dict[str, Any]]:
+    """Cross-check Markdown KPI Appendix table rows against structured ToolLedger box metrics.
+
+    Catches cross-box or cross-device number swaps even when every individual number exists
+    somewhere in ToolLedger.
+    """
+    expected, alias_map = _build_structured_box_index(ledger, site_cfg)
+    if not expected:
+        return []
+
+    available_devices = sorted({dev for dev, _, _ in expected.keys()})
+    mismatches: list[dict[str, Any]] = []
+
+    lines = markdown.splitlines()
+    n = len(lines)
+    i = 0
+    in_code_fence = False
+    current_device: Optional[str] = None
+
+    while i < n:
+        raw_line = lines[i]
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_code_fence = not in_code_fence
+            i += 1
+            continue
+        if in_code_fence:
+            i += 1
+            continue
+
+        h_match = _HEADING_RE.match(stripped)
+        if h_match:
+            heading_text = h_match.group(1)
+            has_mob = bool(_MOB_WORD_RE.search(heading_text))
+            has_pc = bool(_PC_WORD_RE.search(heading_text))
+            if has_mob and not has_pc:
+                current_device = "mob"
+            elif has_pc and not has_mob:
+                current_device = "pc"
+            elif has_mob and has_pc:
+                current_device = None
+            i += 1
+            continue
+
+        b_match = _BOLD_TITLE_RE.match(stripped)
+        if b_match:
+            hint = _detect_device_hint(b_match.group(1))
+            if hint is not None:
+                current_device = hint
+            i += 1
+            continue
+
+        # Detect Markdown table
+        if "|" in stripped and i + 1 < n and _TABLE_SEP_RE.match(lines[i + 1].strip()):
+            header_cells = _split_md_table_row(stripped)
+            i += 2
+            body_lines: list[tuple[int, list[str]]] = []
+            while i < n and lines[i].strip().startswith("|"):
+                body_lines.append((i + 1, _split_md_table_row(lines[i])))
+                i += 1
+
+            # Identify Box column, optional Device column, and recognized metric columns
+            box_col_idx: Optional[int] = None
+            dev_col_idx: Optional[int] = None
+            metric_cols: dict[int, str] = {}
+
+            for col_idx, h_cell in enumerate(header_cells):
+                nh = _norm_label(h_cell)
+                if box_col_idx is None and "box" in nh and "user" not in nh and "tỷ trọng" not in nh and "ty trong" not in nh:
+                    box_col_idx = col_idx
+                    continue
+                if dev_col_idx is None and any(k in nh for k in ("nền tảng", "nen tang", "thiết bị", "thiet bi", "device")):
+                    dev_col_idx = col_idx
+                    continue
+                metric_key = _classify_kpi_column(h_cell)
+                if metric_key is not None:
+                    metric_cols[col_idx] = metric_key
+
+            if box_col_idx is None or not metric_cols:
+                continue
+
+            for row_line_no, row_cells in body_lines:
+                if box_col_idx >= len(row_cells):
+                    continue
+                raw_box_cell = row_cells[box_col_idx]
+                box_id = _resolve_box_id(raw_box_cell, alias_map)
+                if box_id is None:
+                    continue
+
+                row_device = current_device
+                if dev_col_idx is not None and dev_col_idx < len(row_cells):
+                    cell_dev_hint = _detect_device_hint(row_cells[dev_col_idx])
+                    if cell_dev_hint is not None:
+                        row_device = cell_dev_hint
+                if row_device is None and len(available_devices) == 1:
+                    row_device = available_devices[0]
+
+                for col_idx, metric_key in metric_cols.items():
+                    if col_idx >= len(row_cells):
+                        continue
+                    cell_clean = _FOOTNOTE_MARKER_RE.sub("", row_cells[col_idx])
+                    cell_clean = _MD_STRIP_RE.sub("", cell_clean).strip()
+                    if not cell_clean or cell_clean.lower() in {"n/m", "-", "—", "n/a"}:
+                        continue
+                    tokens = [m.group(1) for m in _NUMERIC_TOKEN_RE.finditer(cell_clean)]
+                    if len(tokens) != 1:
+                        continue
+                    tok = tokens[0]
+
+                    if row_device is not None:
+                        exp_vals = expected.get((row_device, box_id, metric_key), [])
+                        if not exp_vals:
+                            continue
+                        if not _token_matches_expected(tok, exp_vals):
+                            mismatches.append(
+                                {
+                                    "line": row_line_no,
+                                    "device": row_device,
+                                    "box_id": box_id,
+                                    "box_label": raw_box_cell,
+                                    "column": header_cells[col_idx],
+                                    "metric": metric_key,
+                                    "found_token": tok,
+                                    "expected_values": [round(v, 4) for v in exp_vals],
+                                    "message": (
+                                        f"Sai ngữ nghĩa bảng tại dòng {row_line_no} "
+                                        f"({row_device} / {raw_box_cell} / cột '{header_cells[col_idx]}'): "
+                                        f"ghi '{tok}' nhưng ToolLedger ghi nhận "
+                                        f"{[round(v, 2) for v in exp_vals]}."
+                                    ),
+                                }
+                            )
+                    else:
+                        # Ambiguous device section: check union across available devices
+                        union_vals: list[float] = []
+                        for dev_cand in available_devices:
+                            union_vals.extend(expected.get((dev_cand, box_id, metric_key), []))
+                        if not union_vals:
+                            continue
+                        if not _token_matches_expected(tok, union_vals):
+                            mismatches.append(
+                                {
+                                    "line": row_line_no,
+                                    "device": "unknown",
+                                    "box_id": box_id,
+                                    "box_label": raw_box_cell,
+                                    "column": header_cells[col_idx],
+                                    "metric": metric_key,
+                                    "found_token": tok,
+                                    "expected_values": [round(v, 4) for v in union_vals],
+                                    "message": (
+                                        f"Sai ngữ nghĩa bảng tại dòng {row_line_no} "
+                                        f"({raw_box_cell} / cột '{header_cells[col_idx]}'): "
+                                        f"ghi '{tok}' không khớp giá trị ToolLedger "
+                                        f"{[round(v, 2) for v in union_vals]}."
+                                    ),
+                                }
+                            )
+            continue
+
+        i += 1
+
+    return mismatches
+
+
 def verify_numbers(
     markdown: str,
     ledger: ToolLedger,
     *,
+    site_cfg: Optional[SiteConfig] = None,
     output_path: Optional[Union[Path, str]] = None,
     strict: bool = False,
 ) -> dict[str, Any]:
-    """Check that every numeric claim in a Markdown memo matches a ToolLedger value.
+    """Check that every numeric claim and KPI table row in a Markdown memo matches ToolLedger.
+
+    Excludes `calc` entries tagged with `origin == 'constant_only'` to prevent reward hacking,
+    and automatically whitelists static thresholds from `site_cfg.thresholds` when provided.
 
     Returns:
         {
           "ok": bool,
           "strict": bool,
           "unmatched": [{"token": str, "context": str, "line": int}],
+          "semantic_mismatches": [...],
           "coverage": {...}
         }
     """
-    raw_values = ledger.all_raw_values()
+    valid_entries = ledger.valid_entries(exclude_constant_only_calc=True)
+    valid_numbers = ledger.all_numbers(exclude_constant_only_calc=True)
+    raw_values = [num.raw for num in valid_numbers]
+    valid_tokens: set[str] = {tok for num in valid_numbers for tok in num.formatted_variants}
+    threshold_whitelist = _extract_threshold_whitelist(site_cfg)
+
     unmatched: list[dict[str, Any]] = []
     total_tokens = 0
     matched_tokens = 0
@@ -156,10 +661,8 @@ def verify_numbers(
         masked = _mask_non_metric_spans(raw_line)
         for match in _NUMERIC_TOKEN_RE.finditer(masked):
             token = match.group(1)
-            # Skip bare single-digit markdown artifacts like lone '0' in empty headings? No, keep real numeric claims.
-            # Skip trailing punctuation if somehow glued (regex already restricts to valid suffix).
             total_tokens += 1
-            if _matches_ledger(token, ledger, raw_values):
+            if _matches_ledger_or_whitelist(token, valid_tokens, raw_values, threshold_whitelist):
                 matched_tokens += 1
             else:
                 ctx = stripped[:160]
@@ -171,18 +674,21 @@ def verify_numbers(
                     }
                 )
 
+    semantic_mismatches = verify_table_rows(markdown, ledger, site_cfg=site_cfg)
     unmatched_count = len(unmatched)
     match_rate_pct = round((matched_tokens / total_tokens) * 100.0, 2) if total_tokens > 0 else 100.0
     report: dict[str, Any] = {
-        "ok": unmatched_count == 0,
+        "ok": unmatched_count == 0 and len(semantic_mismatches) == 0,
         "strict": bool(strict),
         "unmatched": unmatched,
+        "semantic_mismatches": semantic_mismatches,
         "coverage": {
             "total_tokens": total_tokens,
             "matched_tokens": matched_tokens,
             "unmatched_tokens": unmatched_count,
+            "semantic_mismatches_count": len(semantic_mismatches),
             "match_rate_pct": match_rate_pct,
-            "ledger_entries": len(ledger.entries),
+            "ledger_entries": len(valid_entries),
             "ledger_numbers": len(raw_values),
         },
     }

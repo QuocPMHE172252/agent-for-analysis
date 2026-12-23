@@ -386,7 +386,7 @@ def _strip_internal_refs(text: Optional[str]) -> str:
     )
     cleaned = re.sub(r"(?i)\btừ\s+bảng\s*(?=[·|;,\.\)]|$)", "", cleaned)
     cleaned = re.sub(r"(?:\s*[·|]\s*){2,}", " · ", cleaned)
-    cleaned = re.sub(r"\(\s*[,;:\-–—·]+\s*", "(", cleaned)
+    cleaned = re.sub(r"\(\s*[,;:–—·]+\s*|\(\s*-(?!\d)\s*", "(", cleaned)
     cleaned = re.sub(r"\s*[,;:\-–—·]+\s*\)", ")", cleaned)
     cleaned = re.sub(r"\(\s*\)", "", cleaned)
     cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)

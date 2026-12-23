@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 from report_agent.data.local_provider import load_site_config
 from report_agent.memo import lint_executive, verify_numbers
 from report_agent.render.memo_docx import render_memo_docx
+from report_agent.session import DEFAULT_SESSION_TTL_SECONDS, SessionManager, SessionState
 from report_agent.store.repository import get_coverage as store_get_coverage
 from report_agent.toolkit import (
     ToolLedger,
@@ -48,12 +49,13 @@ _SITE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 _RUN_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 _API_KEY_RE = re.compile(r"AIza[0-9A-Za-z\-_]{20,}")
 _STDOUT_REDIRECT_LOCK = threading.Lock()
-_LEDGER_LOCK = threading.Lock()
-_SESSION_LEDGER = ToolLedger(session_id="mcp-session")
-_SESSION_CHART_PATHS: dict[str, Path] = {}
+_SESSION_MANAGER = SessionManager(ttl_seconds=DEFAULT_SESSION_TTL_SECONDS)
+_DEFAULT_SESSION_LOCK = threading.RLock()
+_ACTIVE_DEFAULT_SESSION_ID = "default"
 _IMG_EMBED_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
 _DEFAULT_STORE_ROOT = ROOT_DIR / "data" / "store"
 _DEFAULT_LEDGER_DIR = ROOT_DIR / "out" / "mcp_sessions"
+_MAX_SAVE_ATTEMPTS = 2
 
 mcp = FastMCP("thanhnien-report-agent")
 
@@ -209,18 +211,30 @@ def list_sites(out_dir: str = "out") -> dict[str, Any]:
     return _run_with_stderr_stdout(_impl)
 
 
-def get_session_ledger() -> ToolLedger:
-    """Return the active MCP session ToolLedger instance."""
-    return _SESSION_LEDGER
+def _resolve_session_id(session_id: Optional[str]) -> str:
+    if session_id is not None and str(session_id).strip():
+        return str(session_id).strip()
+    with _DEFAULT_SESSION_LOCK:
+        return _ACTIVE_DEFAULT_SESSION_ID
+
+
+def get_session_state(session_id: Optional[str] = None) -> SessionState:
+    """Return the active SessionState for the given session_id (defaults to active default session)."""
+    return _SESSION_MANAGER.get_or_create(_resolve_session_id(session_id))
+
+
+def get_session_ledger(session_id: Optional[str] = None) -> ToolLedger:
+    """Return the active MCP session ToolLedger instance (backward-compatible default session)."""
+    return _SESSION_MANAGER.get_or_create(_resolve_session_id(session_id)).ledger
 
 
 def reset_session_ledger(session_id: Optional[str] = None) -> ToolLedger:
-    """Reset the active MCP session ToolLedger (useful for tests or starting a new memo session)."""
-    global _SESSION_LEDGER
-    with _LEDGER_LOCK:
-        _SESSION_LEDGER = ToolLedger(session_id=session_id)
-        _SESSION_CHART_PATHS.clear()
-        return _SESSION_LEDGER
+    """Reset only the specified MCP session ToolLedger; updates default alias for legacy callers."""
+    global _ACTIVE_DEFAULT_SESSION_ID
+    target_sid = str(session_id).strip() if (session_id is not None and str(session_id).strip()) else "default"
+    with _DEFAULT_SESSION_LOCK:
+        _ACTIVE_DEFAULT_SESSION_ID = target_sid
+    return _SESSION_MANAGER.reset(target_sid).ledger
 
 
 def _resolve_memo_run_id(
@@ -242,29 +256,38 @@ def _resolve_memo_run_id(
     return f"{clean_site}_memo_{ts}"
 
 
-def save_session_ledger(path: Optional[str] = None) -> Path:
-    """Persist the active MCP session ToolLedger to tool_ledger.json."""
-    with _LEDGER_LOCK:
+def save_session_ledger(
+    path: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> Path:
+    """Persist the specified MCP session ToolLedger to tool_ledger.json."""
+    session = _SESSION_MANAGER.get_or_create(_resolve_session_id(session_id))
+    with session.lock:
         if path is not None and path.strip():
-            dst = _resolve_path(path, f"out/mcp_sessions/{_SESSION_LEDGER.session_id}_tool_ledger.json")
+            dst = _resolve_path(
+                path,
+                f"out/mcp_sessions/{session.ledger.session_id}_tool_ledger.json",
+            )
         else:
-            dst = _DEFAULT_LEDGER_DIR / f"{_SESSION_LEDGER.session_id}_tool_ledger.json"
-        return _SESSION_LEDGER.save(dst)
+            dst = _DEFAULT_LEDGER_DIR / f"{session.ledger.session_id}_tool_ledger.json"
+        return session.ledger.save(dst)
 
 
 def _call_toolkit_tool(
     fn: Callable[..., Any],
     *args: Any,
     validate_site: Optional[str] = None,
+    session_id: Optional[str] = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Run a toolkit function safely under stdout redirection and shared session ToolLedger."""
+    """Run a toolkit function safely under stdout redirection and isolated session ToolLedger."""
 
     def _impl() -> dict[str, Any]:
         if validate_site is not None:
             _validate_site_id(validate_site)
-        with _LEDGER_LOCK:
-            res = fn(*args, ledger=_SESSION_LEDGER, **kwargs)
+        session = _SESSION_MANAGER.get_or_create(_resolve_session_id(session_id))
+        with session.lock:
+            res = fn(*args, ledger=session.ledger, **kwargs)
         return res.model_dump(mode="json")
 
     try:
@@ -277,17 +300,22 @@ def _call_toolkit_tool(
 def get_schema(
     site_id: str = "thanhnien",
     reset_ledger: bool = False,
+    session_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Trả schema bảng box_daily/site_daily, mô tả cột, đơn vị, danh sách box_id, thiết bị, vùng phủ ngày và caveats."""
 
     def _impl() -> dict[str, Any]:
         _validate_site_id(site_id)
-        if reset_ledger:
-            reset_session_ledger(session_id="mcp-session")
-        with _LEDGER_LOCK:
+        resolved_sid = _resolve_session_id(session_id)
+        session = (
+            _SESSION_MANAGER.reset(resolved_sid)
+            if reset_ledger
+            else _SESSION_MANAGER.get_or_create(resolved_sid)
+        )
+        with session.lock:
             res = toolkit_get_schema(
                 site_id.strip(),
-                ledger=_SESSION_LEDGER,
+                ledger=session.ledger,
                 store_root=_DEFAULT_STORE_ROOT,
             )
         return res.model_dump(mode="json")
@@ -303,6 +331,7 @@ def query_data(
     site_id: str = "thanhnien",
     sql: str = "",
     limit: int = 500,
+    session_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Chạy truy vấn SQL chỉ đọc (SELECT/WITH) qua DuckDB in-memory trên box_daily và site_daily (giới hạn 500 dòng, có sql_guard)."""
     return _call_toolkit_tool(
@@ -310,6 +339,7 @@ def query_data(
         site_id.strip(),
         sql,
         validate_site=site_id,
+        session_id=session_id,
         limit=limit,
         store_root=_DEFAULT_STORE_ROOT,
     )
@@ -326,6 +356,7 @@ def compare_periods(
     group_by: Literal["box", "device", "site"] = "box",
     device: Optional[Literal["pc", "mob"]] = None,
     box_ids: Optional[list[str]] = None,
+    session_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """So sánh 2 khoảng ngày bất kỳ trên kho dữ liệu (delta, %, pp, eligible_for_wow, robust cho cặp 7 ngày)."""
     return _call_toolkit_tool(
@@ -336,6 +367,7 @@ def compare_periods(
         b_from,
         b_to,
         validate_site=site_id,
+        session_id=session_id,
         metrics=metrics,
         group_by=group_by,
         device=device,
@@ -352,6 +384,7 @@ def decompose_change(
     b_from: str = "",
     b_to: str = "",
     device: Literal["pc", "mob"] = "mob",
+    session_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Phân rã biến động tổng click Detail theo từng box (contrib_pp, click/ngày, leave_one_pair_out, direction_days_label, robust_summary_vi)."""
     return _call_toolkit_tool(
@@ -362,6 +395,7 @@ def decompose_change(
         b_from,
         b_to,
         validate_site=site_id,
+        session_id=session_id,
         device=device,
         store_root=_DEFAULT_STORE_ROOT,
     )
@@ -371,22 +405,28 @@ def decompose_change(
 def calc(
     expression: str,
     inputs: Optional[list[str]] = None,
+    session_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Tính toán biểu thức số học phái sinh an toàn bằng AST (+, -, *, /, round, abs; cấm eval) và ghi vào ToolLedger."""
     return _call_toolkit_tool(
         toolkit_calc,
         expression,
         inputs=inputs,
+        session_id=session_id,
     )
 
 
 @mcp.tool()
-def get_site_context(site_id: str = "thanhnien") -> dict[str, Any]:
-    """Trả ngữ cảnh tĩnh của site (sơ đồ UI PC, cảnh báo UI Mobile unknown, vai trò box, ngưỡng tham khảo; không chứa số kỳ nào)."""
+def get_site_context(
+    site_id: str = "thanhnien",
+    session_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Trả ngữ cảnh tĩnh của site (sơ đồ UI, trạng thái xác minh giao diện, vai trò box, ngưỡng tham khảo; không chứa số kỳ nào)."""
     return _call_toolkit_tool(
         toolkit_get_site_context,
         site_id.strip(),
         validate_site=site_id,
+        session_id=session_id,
     )
 
 
@@ -414,6 +454,7 @@ def plot_chart(
     footnote: Optional[str] = None,
     run_id: Optional[str] = None,
     out_dir: str = "out",
+    session_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Vẽ biểu đồ khai báo Canva-ready (200 DPI, Segoe UI), kiểm tra Zero LLM Math trên tiêu đề/chú thích và ghi plotted_data vào ToolLedger."""
 
@@ -422,7 +463,8 @@ def plot_chart(
         clean_site = site_id.strip()
         resolved_run_id = _resolve_memo_run_id(clean_site, run_id)
         resolved_out = _resolve_path(out_dir, "out")
-        with _LEDGER_LOCK:
+        session = _SESSION_MANAGER.get_or_create(_resolve_session_id(session_id))
+        with session.lock:
             res = toolkit_plot_chart(
                 chart_type=chart_type,
                 title=title,
@@ -440,7 +482,7 @@ def plot_chart(
                 footnote=footnote,
                 run_id=resolved_run_id,
                 out_dir=str(resolved_out),
-                ledger=_SESSION_LEDGER,
+                ledger=session.ledger,
                 store_root=_DEFAULT_STORE_ROOT,
             )
             if res.status == "ok" and isinstance(res.data, dict):
@@ -449,14 +491,64 @@ def plot_chart(
                 if raw_chart_path:
                     cpath = Path(str(raw_chart_path))
                     if rel_path:
-                        _SESSION_CHART_PATHS[str(rel_path).replace("\\", "/")] = cpath
-                    _SESSION_CHART_PATHS[cpath.name] = cpath
+                        session.chart_paths[str(rel_path).replace("\\", "/")] = cpath
+                    session.chart_paths[cpath.name] = cpath
         return res.model_dump(mode="json")
 
     try:
         return _run_with_stderr_stdout(_impl)
     except (FileNotFoundError, ValueError) as exc:
         return _error_payload(exc)
+
+
+def _build_revision_hint(
+    check_report: dict[str, Any],
+    style_report: dict[str, Any],
+    *,
+    attempt: Optional[int] = None,
+    max_attempts: int = _MAX_SAVE_ATTEMPTS,
+) -> str:
+    unmatched = check_report.get("unmatched") or []
+    semantic = check_report.get("semantic_mismatches") or []
+    warnings = style_report.get("warnings") or []
+
+    parts: list[str] = []
+    if unmatched:
+        sample = [f"{item['token']} (dòng {item['line']})" for item in unmatched[:8]]
+        parts.append(
+            f"Còn {len(unmatched)} số chưa khớp ToolLedger: {', '.join(sample)}. "
+            "Đối chiếu lại nguồn dữ liệu hoặc tính qua `calc(inputs=[...])`."
+        )
+    if semantic:
+        sem_sample = [str(item.get("message") or item.get("found_token")) for item in semantic[:3]]
+        parts.append(
+            f"Còn {len(semantic)} lỗi sai ngữ nghĩa bảng KPI: {' | '.join(sem_sample)}."
+        )
+    if warnings:
+        warn_sample = [
+            f"{w['rule']}='{w['match']}' (dòng {w['line']})"
+            for w in warnings[:6]
+        ]
+        parts.append(
+            f"Còn {len(warnings)} cảnh báo Executive lint: {', '.join(warn_sample)}."
+        )
+
+    if not parts:
+        return "Toàn bộ số liệu trong memo đã khớp ToolLedger và sạch cảnh báo Executive lint."
+
+    suffix = ""
+    if attempt is not None:
+        if attempt > max_attempts:
+            suffix = (
+                f" Đã vượt quá {max_attempts} vòng tự sửa (lần thử {attempt}); "
+                "cần analyst rà soát thủ công bản nháp trước khi xuất bản."
+            )
+        else:
+            suffix = (
+                f" (Vòng {attempt}/{max_attempts}: hãy sửa các lỗi trên và gọi `save_memo` lại; "
+                "chưa xuất memo.md / memo.docx chính thức.)"
+            )
+    return " ".join(parts) + suffix
 
 
 @mcp.tool()
@@ -466,8 +558,10 @@ def save_memo(
     run_id: Optional[str] = None,
     export_docx: bool = True,
     out_dir: str = "out",
+    force_export: bool = False,
+    session_id: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Lưu memo.md, tool_ledger.json, chạy verify_numbers & lint_executive ghi audit JSON và xuất memo.docx (nếu bật)."""
+    """Kiểm định Hard Gate (verify_numbers + lint_executive) trước khi xuất memo.md/memo.docx; lưu draft_vK.md nếu chưa đạt."""
 
     def _impl() -> dict[str, Any]:
         _validate_site_id(site_id)
@@ -482,10 +576,70 @@ def save_memo(
         audit_dir = run_dir / "audit"
         audit_dir.mkdir(parents=True, exist_ok=True)
 
-        # Auto-copy referenced session chart PNGs into run_dir/charts/ so output is self-contained
+        ledger_path = audit_dir / "tool_ledger.json"
+        check_path = audit_dir / "memo_numbers_check.json"
+        style_check_path = audit_dir / "memo_style_check.json"
+        pub_status_path = audit_dir / "publication_status.json"
+
+        cfg_path = ROOT_DIR / "knowledge" / "sites" / f"{clean_site}.yaml"
+        site_cfg = load_site_config(cfg_path) if cfg_path.exists() else None
+        session = _SESSION_MANAGER.get_or_create(_resolve_session_id(session_id))
+
+        # 1 & 2. Persist ledger and run lint_executive + verify_numbers BEFORE writing memo.md / memo.docx
+        with session.lock:
+            session.ledger.save(ledger_path)
+            style_report = lint_executive(
+                markdown,
+                site_cfg=site_cfg,
+                output_path=style_check_path,
+            )
+            check_report = verify_numbers(
+                markdown,
+                session.ledger,
+                site_cfg=site_cfg,
+                output_path=check_path,
+                strict=False,
+            )
+            chart_map = dict(session.chart_paths)
+
+            needs_revision = not bool(check_report["ok"])
+            needs_style_polish = not bool(style_report["ok"])
+            gate_passed = bool(check_report["ok"]) and bool(style_report["ok"])
+
+            # 3 & 4. Hard Gate rejection when not gate_passed and not force_export
+            if not gate_passed and not force_export:
+                attempt = session.save_attempts.get(clean_run_id, 0) + 1
+                session.save_attempts[clean_run_id] = attempt
+                draft_path = audit_dir / f"draft_v{attempt}.md"
+                draft_path.write_text(markdown, encoding="utf-8")
+                status_val = "needs_human_review" if attempt > _MAX_SAVE_ATTEMPTS else "needs_revision"
+                revision_hint = _build_revision_hint(
+                    check_report,
+                    style_report,
+                    attempt=attempt,
+                    max_attempts=_MAX_SAVE_ATTEMPTS,
+                )
+                return {
+                    "status": status_val,
+                    "site_id": clean_site,
+                    "run_id": clean_run_id,
+                    "attempt": attempt,
+                    "max_attempts": _MAX_SAVE_ATTEMPTS,
+                    "draft_md_path": str(draft_path),
+                    "memo_md_path": None,
+                    "memo_docx_path": None,
+                    "tool_ledger_path": str(ledger_path),
+                    "memo_numbers_check_path": str(check_path),
+                    "memo_style_check_path": str(style_check_path),
+                    "verify_numbers": check_report,
+                    "style_warnings": style_report["warnings"],
+                    "needs_style_polish": needs_style_polish,
+                    "needs_revision": needs_revision,
+                    "revision_hint": revision_hint,
+                }
+
+        # 5. Gate passed OR force_export=True -> copy charts, write memo.md, render memo.docx
         charts_dst_dir = run_dir / "charts"
-        with _LEDGER_LOCK:
-            chart_map = dict(_SESSION_CHART_PATHS)
         for match in _IMG_EMBED_RE.finditer(markdown):
             raw_target = match.group(1).strip()
             if raw_target.startswith("<") and ">" in raw_target:
@@ -503,24 +657,18 @@ def save_memo(
         memo_md_path = run_dir / "memo.md"
         memo_md_path.write_text(markdown, encoding="utf-8")
 
-        ledger_path = audit_dir / "tool_ledger.json"
-        check_path = audit_dir / "memo_numbers_check.json"
-        style_check_path = audit_dir / "memo_style_check.json"
-        cfg_path = ROOT_DIR / "knowledge" / "sites" / f"{clean_site}.yaml"
-        site_cfg = load_site_config(cfg_path) if cfg_path.exists() else None
-        style_report = lint_executive(
-            markdown,
-            site_cfg=site_cfg,
-            output_path=style_check_path,
+        site_display_name = (
+            site_cfg.metadata.site_display_name if site_cfg is not None else None
         )
-        with _LEDGER_LOCK:
-            _SESSION_LEDGER.save(ledger_path)
-            check_report = verify_numbers(
-                markdown,
-                _SESSION_LEDGER,
-                output_path=check_path,
-                strict=False,
-            )
+        retention_labels: Optional[list[str]] = None
+        if site_cfg is not None:
+            retention_labels = []
+            for box in site_cfg.registry.boxes:
+                if box.exit_semantics == "retention_proxy":
+                    retention_labels.append(box.box_id)
+                    retention_labels.append(box.display_name)
+                    if box.short_name:
+                        retention_labels.append(box.short_name)
 
         memo_docx_path: Optional[str] = None
         if export_docx:
@@ -530,26 +678,34 @@ def save_memo(
                 base_dir=run_dir,
                 root_dir=ROOT_DIR,
                 strip_audit_refs=True,
+                site_display_name=site_display_name,
+                retention_box_labels=retention_labels,
             )
             memo_docx_path = str(docx_out)
 
-        needs_revision = not bool(check_report["ok"])
-        needs_style_polish = not bool(style_report["ok"])
-        revision_hint = (
-            "Còn con số chưa khớp ToolLedger trong `verify_numbers.unmatched`. "
-            "Hãy đối chiếu hoặc gọi `calc`, sửa lại các con số đó và gọi `save_memo` lại (tối đa 2 vòng)."
-            if needs_revision
-            else (
-                "Số liệu đã khớp ToolLedger, nhưng còn cảnh báo văn phong trong `style_warnings` "
-                "(hãy làm sạch trước khi gửi lãnh đạo)."
-                if needs_style_polish
-                else "Toàn bộ số liệu trong memo đã khớp ToolLedger và sạch cảnh báo Executive lint."
-            )
+        quality_flag = "VERIFIED" if gate_passed else "UNVERIFIED_DRAFT"
+        pub_status_payload = {
+            "site_id": clean_site,
+            "run_id": clean_run_id,
+            "status": quality_flag,
+            "gate_passed": gate_passed,
+            "force_export": bool(force_export),
+            "numbers_ok": bool(check_report["ok"]),
+            "style_ok": bool(style_report["ok"]),
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+        }
+        pub_status_path.write_text(
+            json.dumps(pub_status_payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
         )
+
+        revision_hint = _build_revision_hint(check_report, style_report)
         return {
             "status": "ok",
             "site_id": clean_site,
             "run_id": clean_run_id,
+            "export_quality_flag": quality_flag,
+            "publication_status_path": str(pub_status_path),
             "memo_md_path": str(memo_md_path),
             "memo_docx_path": memo_docx_path,
             "tool_ledger_path": str(ledger_path),
@@ -574,6 +730,39 @@ def resource_sites() -> str:
     return json.dumps(list_sites(), ensure_ascii=False, indent=2)
 
 
+def _format_site_box_mapping(site_id: str) -> str:
+    """Dynamically build a box_id -> display_name mapping table from knowledge/sites/<site_id>.yaml."""
+    cfg_path = ROOT_DIR / "knowledge" / "sites" / f"{site_id}.yaml"
+    if not cfg_path.exists():
+        return ""
+    try:
+        cfg = load_site_config(cfg_path)
+    except Exception:
+        return ""
+
+    lines = [
+        f"### Bảng ánh xạ tên box cho `{cfg.metadata.site_display_name}` (`{cfg.metadata.site_id}`)",
+        "| `box_id` (cấm in thô lên memo) | Tên tiếng Việt bắt buộc | Loại nguồn | `exit_semantics` |",
+        "| --- | --- | --- | --- |",
+    ]
+    for box in cfg.registry.boxes:
+        label = box.short_name or box.display_name
+        display_col = (
+            f"{box.display_name} (gọn: {label})"
+            if label != box.display_name
+            else box.display_name
+        )
+        lines.append(
+            f"| `{box.box_id}` | {display_col} | `{box.source_type}` | `{box.exit_semantics}` |"
+        )
+    lines.append("| `cross_device_known` | Cross-device (đã biết) | `cross_device` | `normal` |")
+    lines.append(
+        f"- **Trạng thái xác minh UI:** PC=`{cfg.ui_layout.pc.status}`, "
+        f"Mobile=`{cfg.ui_layout.mob.status}` (tuyệt đối không suy diễn vị trí giao diện trên thiết bị `unknown`)."
+    )
+    return "\n".join(lines)
+
+
 @mcp.prompt()
 def weekly_analyst_memo(
     site_id: str = "thanhnien",
@@ -594,6 +783,9 @@ def weekly_analyst_memo(
     else:
         site_ctx_text = f"(Chưa tải được site context cho '{clean_site}'; hãy gọi `get_site_context('{clean_site}')`.)"
 
+    box_mapping_block = _format_site_box_mapping(clean_site)
+    box_mapping_section = f"\n\n{box_mapping_block}\n" if box_mapping_block else ""
+
     return (
         f"Bạn là Analyst Agent phụ trách viết **Weekly Analyst Memo** cho site `{clean_site}` "
         f"trong khoảng ngày `{date_from}` → `{date_to}`.\n\n"
@@ -603,7 +795,7 @@ def weekly_analyst_memo(
         "Khi soạn bản nháp gửi lãnh đạo (Executive Surface), tuyệt đối KHÔNG chèn mã `(c-000X)`, `box_id` thô "
         "hay cờ/cú pháp kỹ thuật vào memo và biểu đồ (truy vết nằm trong `audit/tool_ledger.json`); "
         "làm tròn số nguyên cho số lượng >= 10, dùng `robust_summary_vi` cho cột Độ bền, "
-        "tính Opportunity Sizing bằng `calc` khi có khoảng cách hiệu suất lớn, "
+        "tính Opportunity Sizing bằng `calc` (kèm `inputs=[...]` trỏ đúng `call_id` nguồn) khi có khoảng cách hiệu suất lớn, "
         "và tách rõ đầu mối Action Plan (`BI / Tracking`, `Product / Frontend`, `RecSys / Biên tập`) kèm hạn chốt đề xuất.\n"
         "Tinh chỉnh **văn phong Executive tự nhiên**: chỉ gắn `[SỐ LIỆU]` ở `Headline` hoặc ý mở đầu chính của mỗi Phát hiện "
         "(không lặp `[SỐ LIỆU]` cơ học ở mọi bullet liên tiếp; giữ `[GIẢ THUYẾT]` cho suy luận và `[CẦN XÁC NHẬN]` cho câu hỏi ngoài dữ liệu); "
@@ -612,15 +804,16 @@ def weekly_analyst_memo(
         "Khóa khung **đọc 3 phút**: thân memo trước Phụ lục **≤ 1,200 từ** (Headline ≤ 65 từ, mỗi bullet ≤ 40 từ và tuyệt đối không nhồi >= 8 token số vào 1 bullet văn xuôi; dùng ngày định dạng Việt Nam trong văn bản, bỏ lặp tiêu đề PNG ở caption ảnh).\n"
         "Đặt **Bảng \"Mốc neo tổng quan 60 giây\" (Baseline Scorecard)** ngay dưới Headline gồm 2 dòng (`Mobile Web`, `PC Desktop`) với đủ 7 cột (`PV nền W2/ngày (WoW)`, `Users nền/ngày (WoW)`, `View Detail/ngày (WoW)`, `Click Detail/ngày (W1 → W2 · WoW)`, `CTR chung Detail (W1 → W2)`, `Tỷ trọng Detail / Click nội bộ` từ `query_data` nhóm theo `chart3_group != 'Other_Site'`), kèm chỉ 2–3 bullet siêu gọn (≤ 30 từ/bullet) bên dưới bảng.\n"
         "Gom Action Plan thành **1 bảng giao việc tuần duy nhất (5–6 đầu việc)** cân bằng **2 làn rõ ràng**: "
-        "(1) **Làn P0 (Điều tra & Xác minh tuần này — Thứ Ba–Thứ Tư):** xuất log theo giờ ngày đột biến, đối chiếu lịch release/tracking, xác minh sơ đồ UI chưa có; "
-        "(2) **Làn P1/P2 (Tối ưu Sản phẩm / UX / Thuật toán vào Sprint — Thứ Sáu / Sprint tới):** bắt buộc đưa hành động cụ thể cho các điểm nghẽn cấu trúc đã đủ dữ liệu trên thiết bị xác minh (ví dụ: rà soát quy tắc slot ảnh/chữ + khớp thực thể cho cụm Tin liên quan ALG; rút gọn cụm box chuyên mục cột phụ CTR rất thấp; lọc trùng bài & cân nhắc thu gọn tab phụ cho box đọc nhiều; tôn trọng ràng buộc doanh thu giữ nguyên dải banner QC). "
+        "(1) **Làn P0 (Điều tra & Xác minh tuần này — Thứ Ba–Thứ Tư):** xuất log theo giờ ngày đột biến, đối chiếu lịch release/tracking, xác minh sơ đồ UI chưa có (`unknown`); "
+        "(2) **Làn P1/P2 (Tối ưu Sản phẩm / UX / Thuật toán vào Sprint — Thứ Sáu / Sprint tới):** bắt buộc đưa hành động cụ thể cho các điểm nghẽn cấu trúc đã đủ dữ liệu trên thiết bị có UI đã xác minh (ví dụ: thu hẹp khoảng cách CTR/CTP giữa box thuật toán và box biên tập cùng khu vực, tinh gọn nhóm box phụ/cột phụ CTR thấp, lọc trùng bài hoặc cải thiện định dạng hiển thị, và luôn tôn trọng mọi ràng buộc doanh thu/quảng cáo trong `site_context`). "
         "Mục **Câu hỏi cần người trả lời** chỉ giữ **1–2 câu hỏi xác nhận/quyết định** dành riêng cho Lãnh đạo hoặc Ban Biên tập (hoặc dẫn chiếu siêu gọn tới mã P0), **cấm chép lại nguyên văn các dòng P0** và không lặp chuỗi `%` chi tiết.\n"
-        "Ngân sách biểu đồ **3–4 hình**: ngoài 2–3 biểu đồ chính, cho phép thêm biểu đồ thứ 4 dạng `grouped_bar` phân kỳ so sánh `Click WoW (%)` giữa PC và Mobile khi 2 nền tảng biến động trái chiều rõ rệt.\n"
-        "Phụ lục khổ ngang A4 gồm: 1 dòng giải thích ký hiệu ngắn (`pp`, `n/m`, ngưỡng `CTR ≥ 2.00%`, `CTP ≥ 10.00%`); khối **Ngữ cảnh vị trí & vai trò box (PC đã xác minh)** trích ngắn 4–5 dòng từ `site_context` (nêu rõ `Exit View` cao ở `Đọc thêm` là bình thường, `Dành cho bạn - top` giữ mạch đọc theo `100% - Exit View`, `Tin đọc nhiều` & cụm 13 box chuyên mục ở cột phụ 1/3 PC, `Tin liên quan` PC gồm 1 ảnh + 2 link chữ, và ghi rõ Mobile chưa xác minh giao diện); và Bảng KPI Phụ lục A & B chuẩn **11 cột** (`Box | View/ngày | Tỷ trọng View (%) | Click/ngày | Click WoW | CTR (%) | CTP (%) | CTP WoW | Exit View (%) | Đóng góp (pp) | Độ bền`) có đủ `View/ngày`, `Tỷ trọng View (%)` (`view_share_pct`), `CTP (%)` tuyệt đối cạnh `CTP WoW` (`ctp_wow_pct`), dòng **`Tổng toàn Detail`** cuối mỗi bảng, đồng nhất `n/m` cho cột `Đóng góp (pp)`, và gọn hóa footnote `(*1)` (chỉ đánh số cho box đảo dấu / hụt >50% biên độ; box thiếu số ngày cùng chiều ghi gọn ngay trong ô).\n"
+        "Ngân sách biểu đồ **3–4 hình**: ngoài 2–3 biểu đồ chính (ưu tiên `top_n=6` cho waterfall có nhiều box), cho phép thêm biểu đồ thứ 4 dạng `grouped_bar` phân kỳ so sánh `Click WoW (%)` giữa PC và Mobile khi 2 nền tảng biến động trái chiều rõ rệt.\n"
+        "Phụ lục khổ ngang A4 gồm: 1 dòng giải thích ký hiệu ngắn (`pp`, `n/m`, ngưỡng tham chiếu từ cấu hình site); khối **Ngữ cảnh vị trí & vai trò box (thiết bị đã xác minh)** trích ngắn 4–5 dòng từ `site_context` (nêu rõ box `terminal` có `Exit View` cao là bình thường, box `retention_proxy` giữ mạch đọc hiểu ngược theo `100% - Exit View`, phân bổ cột/định dạng các box trên thiết bị đã xác minh, và ghi rõ mọi thiết bị ở trạng thái `unknown` là chưa xác minh giao diện); và Bảng KPI Phụ lục A & B chuẩn **11 cột** (`Box | View/ngày | Tỷ trọng View (%) | Click/ngày | Click WoW | CTR (%) | CTP (%) | CTP WoW | Exit View (%) | Đóng góp (pp) | Độ bền`) có đủ `View/ngày`, `Tỷ trọng View (%)` (`view_share_pct`), `CTP (%)` tuyệt đối cạnh `CTP WoW` (`ctp_wow_pct`), dòng **`Tổng toàn Detail`** cuối mỗi bảng, đồng nhất `n/m` cho cột `Đóng góp (pp)`, và gọn hóa footnote `(*1)` (chỉ đánh số cho box đảo dấu / hụt >50% biên độ; box thiếu số ngày cùng chiều ghi gọn ngay trong ô).\n"
         "Khi hoàn tất bản nháp, hãy gọi `save_memo(markdown=..., site_id='"
-        f"{clean_site}', export_docx=True)`. Nếu `verify_numbers.unmatched` không rỗng hoặc "
-        "`needs_style_polish` là `True` (`style_warnings` không rỗng), hãy sửa lại số liệu/văn phong "
-        "(hoặc tính qua `calc`) và gọi `save_memo` lại tối đa **2 vòng**.\n\n"
+        f"{clean_site}', export_docx=True)`. `save_memo` áp dụng cổng chặn cứng (Hard Gate): nếu `status == 'needs_revision'` "
+        "(do `verify_numbers.unmatched`, `semantic_mismatches`, hoặc `style_warnings`), bản nháp chỉ lưu vào `audit/draft_vK.md` và chưa xuất `.docx`; "
+        "hãy sửa triệt để theo `revision_hint` và gọi `save_memo` lại tối đa **2 vòng**."
+        f"{box_mapping_section}\n"
         "---\n\n"
         f"{playbook_text}\n\n"
         "---\n\n"

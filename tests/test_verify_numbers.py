@@ -100,15 +100,33 @@ def test_verify_numbers_ignores_dates_years_headings_call_ids_and_box_names():
 
 def test_verify_numbers_derived_calc_vs_uncalculated():
     ledger = _make_sample_ledger()
+    # Seed source values in ledger so derived calc is backed by real ToolLedger data
+    src_res = ToolResult(
+        status="ok",
+        call_id=ledger.next_call_id(),
+        tool="query_data",
+        params={"site_id": "thanhnien"},
+        data={"rows": [{"clicks_w2": 27099.57, "clicks_w1": 28705.71}]},
+        row_count=1,
+    )
+    ledger.record(src_res)
+
     # Before calling calc(), derived value -229.45 must be flagged as unmatched
     memo = "Chênh lệch ước tính là -229.45 click/ngày."
     rep_before = verify_numbers(memo, ledger)
     assert rep_before["ok"] is False
     assert [u["token"] for u in rep_before["unmatched"]] == ["-229.45"]
 
-    # After calling calc(), derived value enters ToolLedger and passes
-    r_calc = calc("round((27099.57 - 28705.71) / 7, 2)", inputs=["c-0001"], ledger=ledger)
+    # Constant-only calc without valid backing input cannot smuggle numbers into verify_numbers
+    r_fake = calc("round(77.77, 2)", ledger=ledger)
+    assert r_fake.status == "ok"
+    assert r_fake.data["origin"] == "constant_only"
+    assert verify_numbers("Tăng 77.77%.", ledger)["ok"] is False
+
+    # After calling data-backed calc(), derived value enters ToolLedger and passes
+    r_calc = calc("round((27099.57 - 28705.71) / 7, 2)", inputs=[src_res.call_id], ledger=ledger)
     assert r_calc.status == "ok"
+    assert r_calc.data["origin"] == "derived_from_ledger"
     rep_after = verify_numbers(memo, ledger)
     assert rep_after["ok"] is True
     assert rep_after["unmatched"] == []

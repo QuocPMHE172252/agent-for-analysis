@@ -53,11 +53,12 @@ Sử dụng có chọn lọc **3 nhãn** sau để phân tách rõ dữ kiện, 
 
 | Cấm viết trong memo / biểu đồ | Bắt buộc viết thay thế |
 |---|---|
-| `foryou2`, `foryou1`, `related_btv`, `related_alg`, `cothebanquantam`, `tindocnhieu`, `stream`, `dongsukien`, `boxcate_1_13`, `cross_device_known` | `Dành cho bạn - bot`, `Dành cho bạn - top`, `Tin liên quan (BTV)`, `Tin liên quan (ALG)`, `Có thể bạn quan tâm`, `Tin đọc nhiều`, `Đọc thêm (Stream)`, `Dòng sự kiện`, `Cụm 13 box chuyên mục`, `Cross-device (đã biết)` |
+| Bất kỳ `box_id` thô nào trong `get_schema` / `site_context` (`site_cfg.registry.boxes`) | Tên tiếng Việt `display_name` hoặc `short_name` tương ứng do cấu hình site định nghĩa |
+| `cross_device_known` | `Cross-device (đã biết)` |
 | `(c-0001)`, `(c-0016, c-0017)` | **Bỏ hoàn toàn** khỏi `memo.md` và `memo.docx` (truy vết nằm trong `audit/tool_ledger.json`) |
 | `box_missing_dates = []`, `site_missing_dates = []` | *"Không thiếu ngày dữ liệu nào trong kỳ"* |
 | `insufficient_history` | *"Dữ liệu kho mới phủ 14 ngày nên chưa đủ nền nhiều tuần để kết luận xu hướng dài hạn"* |
-| `ui_layout.mob.status = unknown` | *"Chưa có sơ đồ giao diện Mobile được xác minh"* |
+| `ui_layout.<device>.status = unknown` | *"Chưa có sơ đồ giao diện `<Thiết bị>` được xác minh"* |
 | `robust = false` / `robust = true` | *"Chưa bền"* / *"Bền"* — dùng `robust_summary_vi` để nêu rõ chiều ngày và lý do trượt (đảo dấu / hụt >50% biên độ khi bỏ 1 ngày / không đủ 5/7 ngày cùng chiều) |
 | `contrib_pp`, `is_caution_volume = true`, `eligible_for_wow = false` | *"Đóng góp (pp)"*, *"Lưu lượng nền nhỏ"*, *"Chưa đủ ngưỡng tính biến động tuần (`n/m`)"* |
 
@@ -76,7 +77,7 @@ Sử dụng có chọn lọc **3 nhãn** sau để phân tách rõ dữ kiện, 
   - **Bối cảnh UI cạnh tên box (chỉ với thiết bị đã xác minh như PC):** gắn mô tả 4–6 chữ ngay lần đầu nhắc tên box (ví dụ: *inline 3 link giữa bài*, *lưới 6 ảnh cột trái*, *cột phụ 1/3 không ảnh*, *full-width 7 ảnh*). Tuyệt đối không gắn mô tả UI cho thiết bị chưa xác minh (`unknown`).
 - **Quy ước chỉ số (theo `knowledge/metric_dictionary.yaml`):**
   - `user_views` và `user_clicks` cấp box về bản chất là **user-box-days**, không phải số người dùng độc nhất (unique users). Trong **thân bài**, luôn dùng cụm tự nhiên **`"lượt tiếp cận box/ngày"`** thay cho `user-box-days/ngày`, và giữ đúng **1 câu chú thích chuẩn** (`user-box-days, không phải người dùng độc nhất`) ở đầu Phụ lục.
-  - `Exit View (%)` luôn tính theo trọng số `Total View`. Với box giữ mạch đọc giữa bài (như `Dành cho bạn - top`), cần đọc ngược theo **`100% - Exit View`** là tỷ lệ độc giả tiếp tục cuộn đọc bài (bắt buộc tính qua `calc` nếu nêu con số cụ thể); với box điểm dừng cuối trang (như `Đọc thêm (Stream)`), `Exit View` cao là bình thường.
+  - `Exit View (%)` luôn tính theo trọng số `Total View`. Với box giữ mạch đọc giữa bài (`exit_semantics = retention_proxy` trong `site_context`), cần đọc ngược theo **`100% - Exit View`** là tỷ lệ độc giả tiếp tục cuộn đọc bài (bắt buộc tính qua `calc` kèm `inputs` nếu nêu con số cụ thể); với box điểm dừng cuối trang (`exit_semantics = terminal`), `Exit View` cao là bình thường.
   - `Click Depth` luôn tính theo trọng số `Total Click` trên ngày có click (`n/m` nếu tổng click `< 30`).
   - Box có `< 50` click/ngày (hoặc `< 350` click/tuần nền) là `n/m` cho WoW; khi `Click WoW = n/m` thì cột `Đóng góp (pp)` cũng ghi `n/m` (hoặc `—`), không trộn `n/m` với số pp rất nhỏ như `+0.02pp` hay `-0.01pp`.
   - Khi box chưa bền (`robust` là sai), **cấm** dùng từ mạnh (`"giảm mạnh"`, `"tăng mạnh"`, `"áp đảo"`, `"vững"`, `"duy nhất"`) và phải nêu ngày chi phối kèm WoW sau khi loại ngày đó (dùng trực tiếp `robust_summary_vi`).
@@ -117,26 +118,25 @@ Khóa cứng ngân sách độ dài cho phần thân (từ `Headline` đến h�
    - *Không đặt các bảng Action Plan rải rác dưới từng phát hiện.*
 4. **Bảng giao việc tuần (1 bảng duy nhất — cân bằng 2 làn rõ ràng, 5–6 đầu việc):** Đặt ngay cuối phần Phát hiện chính (trước `Đã kiểm tra nhưng không đáng lo`), xếp theo thứ tự ưu tiên và tác động `click/ngày`, bắt buộc đủ **2 làn hành động**:
    - **Làn P0 — Điều tra & Xác minh tuần này (Thứ Ba–Thứ Tư, 2–3 đầu việc):** xuất log click/view theo giờ ngày đột biến & top bài chi phối; đối chiếu lịch release/tracking/biên tập; xác minh sơ đồ UI trên thiết bị chưa có sơ đồ (`unknown`).
-   - **Làn P1/P2 — Tối ưu Sản phẩm / UX / Thuật toán vào Sprint (Thứ Sáu / Sprint tới, 2–3 đầu việc):** bắt buộc đưa đề xuất hành động cụ thể cho các điểm nghẽn cấu trúc đã đủ dữ liệu trên thiết bị xác minh (ví dụ trên PC: rà soát quy tắc phân bổ **slot ảnh/chữ** + khớp thực thể cho cụm `Tin liên quan (ALG)`; rút gọn cụm box chuyên mục cột phụ có CTR rất thấp; lọc trùng bài & cân nhắc thu gọn tab phụ cho `Tin đọc nhiều`; luôn tôn trọng ràng buộc doanh thu **giữ nguyên dải banner QC**).
+   - **Làn P1/P2 — Tối ưu Sản phẩm / UX / Thuật toán vào Sprint (Thứ Sáu / Sprint tới, 2–3 đầu việc):** bắt buộc đưa đề xuất hành động cụ thể cho các điểm nghẽn cấu trúc đã đủ dữ liệu trên thiết bị có UI đã xác minh (ví dụ: rà soát quy tắc phân bổ **slot ảnh/chữ** + khớp thực thể cho cặp box thuật toán vs biên tập cùng khu vực; tinh gọn cụm box phụ/cột phụ có CTR rất thấp; lọc trùng bài hoặc nâng định dạng cho box danh sách chữ; luôn tôn trọng mọi ràng buộc doanh thu/quảng cáo trong `site_context`).
 
    | Ưu tiên | Hạng mục việc cụ thể | Bộ phận đầu mối | Tên cá nhân | Hạn chốt đề xuất | Tiêu chí xong |
    |---|---|---|---|---|---|
    | P0 | *(Làn điều tra: Xuất log click/view theo giờ ngày đột biến & top bài chi phối)* | BI / Tracking | `___` | Thứ Ba | *(tiêu chí cụ thể)* |
    | P0 | *(Làn điều tra: Đối chiếu lịch release/tracking & xác minh sơ đồ UI chưa có)* | Product / Frontend | `___` | Thứ Tư | *(tiêu chí cụ thể)* |
-   | P1 | *(Làn Sprint: Rà soát quy tắc slot ảnh/chữ, khớp thực thể & pool gợi ý cụm Tin liên quan ALG)* | RecSys / Biên tập | `___` | Thứ Sáu | *(tiêu chí cụ thể)* |
-   | P1 | *(Làn Sprint: Đề xuất rút gọn cụm box chuyên mục cột phụ CTR thấp; lọc trùng bài & cân nhắc thu gọn tab phụ cho box đọc nhiều; giữ nguyên dải banner QC)* | Product / Frontend | `___` | Sprint tới | *(tiêu chí cụ thể)* |
+   | P1 | *(Làn Sprint: Rà soát quy tắc slot ảnh/chữ, khớp thực thể & pool gợi ý cho cụm box thuật toán suy giảm / thua biên tập)* | RecSys / Biên tập | `___` | Thứ Sáu | *(tiêu chí cụ thể)* |
+   | P1 | *(Làn Sprint: Tinh gọn cụm box phụ/cột phụ CTR thấp; lọc trùng bài & cải thiện định dạng box yếu; tôn trọng ràng buộc doanh thu trong `site_context`)* | Product / Frontend | `___` | Sprint tới | *(tiêu chí cụ thể)* |
 
 5. **Đã kiểm tra nhưng không đáng lo:** Ít nhất 1 mục (nhiễu 1 ngày chưa bền, box `n/m`, biến động nhỏ dưới ngưỡng).
 6. **Câu hỏi cần người trả lời:** Giữ đúng **1–2 câu hỏi xác nhận/quyết định** gắn `[CẦN XÁC NHẬN]` dành riêng cho **Lãnh đạo hoặc Ban Biên tập** chưa nằm trong đầu việc kỹ thuật P0 (hoặc dẫn chiếu siêu gọn tới mã đầu việc `gắn với P0 #1–#3; xem Phát hiện X`). **Cấm tuyệt đối chép lại nguyên văn các dòng P0** trong Bảng giao việc tuần và **cấm lặp lại chuỗi `%` chi tiết** đã trình bày ở phần trên.
 7. **Phụ lục (Khổ ngang A4 — Bảng KPI 11 cột + Dòng Tổng + Ngữ cảnh vị trí box):**
    - **Dòng giải thích ký hiệu ngắn ngay đầu Phụ lục:**
      - `pp = điểm phần trăm; n/m = chưa đủ ngưỡng tính biến động tuần (< 50 click/ngày); ngưỡng tham chiếu: CTR ≥ 2.00%, CTP ≥ 10.00% (trừ box giữa bài giữ mạch đọc).` *(Kèm 1 câu nhắc ngắn `User View/Click` cấp box là `user-box-days`, không phải người dùng độc nhất.)*
-   - **Khối "Ngữ cảnh vị trí & vai trò box (PC đã xác minh)"** (trích ngắn **4–5 dòng** từ `site_context`, đặt ngay đầu Phụ lục hoặc cuối khối `Mốc neo tổng quan 60 giây`):
-     - `Dành cho bạn - top` (giữa thân bài, 3 link chữ không ảnh): vai trò **giữ mạch đọc**, CTR thấp là bình thường — diễn giải ngược theo `100% - Exit View` là tỷ lệ độc giả tiếp tục cuộn đọc bài.
-     - `Tin liên quan (BTV & ALG)` (sát kết bài PC): khung gồm **1 ảnh nổi bật + 2 link chữ nhỏ** — cần đối chiếu quy tắc phân bổ slot ảnh/chữ khi so sánh hiệu suất giữa hai box.
-     - `Dành cho bạn - bot` (cột trái 2/3, lưới 6 ảnh) vs `Tin đọc nhiều` (cột phải 1/3 PC, danh sách chữ không ảnh): cột phụ 1/3 dễ lép vế thị giác và có nguy cơ trùng bài (cần kiểm chứng log).
-     - `Đọc thêm (Stream)` (đáy trang, cột trái 2/3) vs `Cụm 13 box chuyên mục (boxcate1–13)` (cột phụ phải 1/3 PC): `Exit View` cao ở `Đọc thêm` là bình thường vì là điểm dừng cuối trang; 13 box chuyên mục cột phụ dễ sinh view thụ động khi cuộn.
-     - **Mobile:** ghi rõ *"Chưa có sơ đồ giao diện Mobile được xác minh — không suy diễn vị trí, phễu tầng hay dải banner trên Mobile (cập nhật cố định sau khi xác minh)."*
+   - **Khối "Ngữ cảnh vị trí & vai trò box (thiết bị đã xác minh)"** (trích ngắn **4–5 dòng** trực tiếp từ `site_context` của đầu báo đang phân tích, đặt ngay đầu Phụ lục hoặc cuối khối `Mốc neo tổng quan 60 giây`):
+     - Nêu rõ box có `exit_semantics = retention_proxy` (nếu có): vai trò **giữ mạch đọc**, CTR thấp là bình thường — diễn giải ngược theo `100% - Exit View` là tỷ lệ độc giả tiếp tục cuộn đọc bài.
+     - Nêu rõ các cặp box đối chứng cùng khu vực (`source_type = btv` vs `alg`, định dạng ảnh/chữ) trên thiết bị đã xác minh để làm cơ sở so sánh hiệu suất.
+     - Nêu rõ box có `exit_semantics = terminal`: `Exit View` cao là bình thường vì là điểm dừng cuối trang; đồng thời lưu ý nhóm box phụ/cột phụ (như `category_strip`) dễ sinh view thụ động khi cuộn.
+     - **Thiết bị chưa xác minh (`unknown`):** ghi rõ *"Chưa có sơ đồ giao diện `<Thiết bị>` được xác minh — không suy diễn vị trí, phễu tầng hay dải banner trên thiết bị này (cập nhật cố định sau khi xác minh)."*
    - **Bảng KPI Phụ lục A (Mobile Web) & Phụ lục B (PC Desktop) — chuẩn 11 cột trên khổ ngang A4 + dòng Tổng:**
      - Cấu trúc cột bắt buộc:
        `Box | View/ngày | Tỷ trọng View (%) | Click/ngày | Click WoW | CTR (%) | CTP (%) | CTP WoW | Exit View (%) | Đóng góp (pp) | Độ bền`
@@ -158,8 +158,8 @@ Khóa cứng ngân sách độ dài cho phần thân (từ `Headline` đến h�
 - **CẤM** lặp nhãn `[SỐ LIỆU]` cơ học ở mọi bullet trong cùng 1 Phát hiện, dùng chuỗi cụt `Ủng hộ: ... Chưa đủ: ... Kiểm chứng: ...`, hoặc nhồi `>= 8` token số vào một bullet văn xuôi.
 - **CẤM** đề xuất chung chung kiểu `"tiếp tục theo dõi"` mà không có tiêu chí/ngưỡng hành động cụ thể.
 - **CẤM** khẳng định nguyên nhân nhân quả khi chưa có bằng chứng đối chứng hoặc chưa loại trừ giả thuyết cạnh tranh.
-- **CẤM** nêu nhận định về vị trí hiển thị, phễu tầng hoặc banner QC trên **Mobile** khi quy tắc nội bộ ghi `ui_layout.mob.status == unknown` (cấm xuất chữ `unknown` ra memo gửi lãnh đạo; chỉ được đặt thành câu hỏi xác minh giao diện Mobile).
-- **CẤM** đề xuất xóa hoặc giảm số lượng dải banner QC trên PC (ràng buộc doanh thu).
+- **CẤM** nêu nhận định về vị trí hiển thị, phễu tầng hoặc banner QC trên bất kỳ thiết bị nào có `ui_layout.<device>.status == unknown` (cấm xuất chữ `unknown` ra memo gửi lãnh đạo; chỉ được đặt thành câu hỏi xác minh giao diện).
+- **CẤM** đề xuất xóa hoặc giảm số lượng dải banner QC trên thiết bị có ràng buộc doanh thu trong `site_context`.
 - **CẤM** dùng cụm `user-box-days/ngày` trong thân bài (dùng `"lượt tiếp cận box/ngày"` trong thân bài; chỉ giữ 1 câu chú thích chuẩn `user-box-days, không phải người dùng độc nhất` ở đầu Phụ lục) và **CẤM** gọi `user_views` / `user_clicks` cấp box là `% người dùng` hay `người dùng độc nhất`.
 - **CẤM** tự bịa số hoặc tự tính nhẩm ngoài `calc` / `ToolLedger`.
 
@@ -179,5 +179,5 @@ Khóa cứng ngân sách độ dài cho phần thân (từ `Headline` đến h�
 ## 7. Lưu memo & tự kiểm tra số liệu + văn phong
 
 - Sau khi soạn xong bản nháp Markdown, **bắt buộc gọi `save_memo(markdown, site_id=..., run_id=..., export_docx=True)`**.
-- Nếu kết quả trả về có `verify_numbers.unmatched` không rỗng (`needs_revision == True`), hãy rà soát từng token bị lệch, gọi `calc` hoặc tool dữ liệu tương ứng nếu cần, sửa lại Markdown và gọi `save_memo` lại.
-- Nếu `needs_style_polish == True` (`style_warnings` không rỗng), hãy xử lý hết các cảnh báo kỹ thuật/văn phong (mã `c-000X`, `box_id` thô, số lẻ nặng trên số lượng lớn, nhãn độ bền mơ hồ, lặp `%` trong mục Câu hỏi, thiếu cột `CTP (%)` cạnh `CTP WoW`, bullet văn xuôi nhồi `>= 8` token số) trước khi chốt (**tối đa 2 vòng tự sửa**).
+- `save_memo` chạy Hard Gate (`lint_executive` + `verify_numbers` gồm kiểm tra ngữ nghĩa bảng KPI) trước khi xuất bản. Nếu trả `status == "needs_revision"` (có `verify_numbers.unmatched`, `semantic_mismatches`, hoặc `style_warnings`), bản nháp chỉ lưu vào `audit/draft_vK.md` và **không** xuất `memo.md` / `memo.docx`.
+- Hãy rà soát từng lỗi theo `revision_hint`, gọi `calc(inputs=[...])` hoặc tool dữ liệu tương ứng nếu cần, xử lý hết các cảnh báo kỹ thuật/văn phong (mã `c-000X`, `box_id` thô, số lẻ nặng trên số lượng lớn, nhãn độ bền mơ hồ, lặp `%` trong mục Câu hỏi, thiếu cột `CTP (%)` cạnh `CTP WoW`, bullet văn xuôi nhồi `>= 8` token số) và gọi `save_memo` lại (**tối đa 2 vòng tự sửa**).

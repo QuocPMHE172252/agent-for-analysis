@@ -220,6 +220,7 @@ class LedgerEntry(BaseModel):
     row_count: int = 0
     truncated: bool = False
     recorded_at: str
+    origin: Optional[str] = None
     numbers: list[LedgerNumber] = Field(default_factory=list)
 
 
@@ -275,6 +276,11 @@ class ToolLedger:
     def record(self, result: ToolResult) -> LedgerEntry:
         """Record a ToolResult and extract all numbers when status == 'ok'."""
         numbers = extract_numbers(result.data, result.call_id) if result.status == "ok" else []
+        origin: Optional[str] = None
+        if isinstance(result.data, dict):
+            raw_origin = result.data.get("origin")
+            if isinstance(raw_origin, str) and raw_origin.strip():
+                origin = raw_origin.strip()
         entry = LedgerEntry(
             call_id=result.call_id,
             tool=result.tool,
@@ -283,6 +289,7 @@ class ToolLedger:
             row_count=result.row_count,
             truncated=result.truncated,
             recorded_at=datetime.now(timezone.utc).isoformat(),
+            origin=origin,
             numbers=numbers,
         )
         self.entries.append(entry)
@@ -304,21 +311,51 @@ class ToolLedger:
         hit = self._result_cache.get(call_id)
         return hit[1] if hit is not None else None
 
-    def all_numbers(self) -> list[LedgerNumber]:
+    def valid_entries(self, *, exclude_constant_only_calc: bool = False) -> list[LedgerEntry]:
+        """Return recorded entries, optionally excluding constant-only calc entries."""
+        if not exclude_constant_only_calc:
+            return list(self.entries)
+        return [
+            entry
+            for entry in self.entries
+            if not (entry.tool == "calc" and entry.origin == "constant_only")
+        ]
+
+    def all_numbers(self, *, exclude_constant_only_calc: bool = False) -> list[LedgerNumber]:
         out: list[LedgerNumber] = []
-        for entry in self.entries:
+        for entry in self.valid_entries(exclude_constant_only_calc=exclude_constant_only_calc):
             out.extend(entry.numbers)
         return out
 
-    def all_raw_values(self) -> list[float]:
-        return [num.raw for num in self.all_numbers()]
+    def all_raw_values(self, *, exclude_constant_only_calc: bool = False) -> list[float]:
+        return [
+            num.raw
+            for num in self.all_numbers(exclude_constant_only_calc=exclude_constant_only_calc)
+        ]
 
-    def contains_value(self, value: float, tol: float = 1e-6) -> bool:
-        return any(abs(num.raw - value) <= tol for num in self.all_numbers())
+    def contains_value(
+        self,
+        value: float,
+        tol: float = 1e-6,
+        *,
+        exclude_constant_only_calc: bool = False,
+    ) -> bool:
+        return any(
+            abs(num.raw - value) <= tol
+            for num in self.all_numbers(exclude_constant_only_calc=exclude_constant_only_calc)
+        )
 
-    def contains_token(self, token: str) -> bool:
+    def contains_token(
+        self,
+        token: str,
+        *,
+        exclude_constant_only_calc: bool = False,
+    ) -> bool:
         target = token.strip()
-        return any(target in num.formatted_variants for num in self.all_numbers())
+        return any(
+            target in num.formatted_variants
+            for num in self.all_numbers(exclude_constant_only_calc=exclude_constant_only_calc)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return sanitize_json_value(
