@@ -497,12 +497,73 @@ class AnalystAgentRunner:
         else:
             min_cpd_label = str(min_click_per_day)
 
+        _src_type_labels = {
+            "btv": "BTV",
+            "alg": "ALG",
+            "stream": "Luồng đọc tiếp",
+            "other": "Khác",
+        }
         box_lines = [
             f"- `{b.box_id}` -> {b.short_name or b.display_name} "
-            f"(đầy đủ: {b.display_name}; nguồn `{b.source_type}`, `{b.exit_semantics}`)"
+            f"(đầy đủ: {b.display_name}; loại nguồn: {_src_type_labels.get(str(b.source_type), str(b.source_type))})"
             for b in site_cfg.registry.boxes
         ]
         box_lines.append("- `cross_device_known` -> Cross-device (đã biết)")
+
+        verified_devs = [
+            label
+            for label, st in (
+                ("PC", site_cfg.ui_layout.pc.status),
+                ("Mobile", site_cfg.ui_layout.mob.status),
+            )
+            if st == "verified"
+        ]
+        has_verified_ui = bool(verified_devs)
+        has_retention_box = any(
+            b.exit_semantics == "retention_proxy" for b in site_cfg.registry.boxes
+        )
+        if has_verified_ui and has_retention_box:
+            verified_label = "/".join(verified_devs)
+            retention_glossary_suffix = f" (trừ box giữ mạch đọc giữa bài trên {verified_label} đã xác minh)"
+            retention_section5_hint = (
+                f"box giữ mạch đọc trên {verified_label} đã xác minh — diễn giải tỷ lệ tiếp tục đọc "
+                "nếu đã tính qua `calc`/ToolLedger, "
+            )
+        else:
+            retention_glossary_suffix = ""
+            retention_section5_hint = ""
+
+        cov_info = snapshot_data.get("coverage_and_warnings") or {}
+        cov_missing = list(cov_info.get("missing_dates") or [])
+        cov_partial = list(cov_info.get("partial_dates") or [])
+        cov_is_partial = bool(cov_info.get("is_partial_day") or cov_partial)
+        cov_days = cov_info.get("box_days") or 14
+
+        if cov_missing or cov_is_partial:
+            data_issue_parts: list[str] = []
+            if cov_missing:
+                data_issue_parts.append(f"thiếu dữ liệu ngày {', '.join(str(x) for x in cov_missing)}")
+            if cov_is_partial:
+                p_lbl = ", ".join(str(x) for x in cov_partial) if cov_partial else "ngày cuối kỳ"
+                data_issue_parts.append(
+                    f"ngày {p_lbl} có dấu hiệu nạp dở / dữ liệu chưa đầy đủ"
+                )
+            issue_joined = "; ".join(data_issue_parts)
+            coverage_section2_hint = (
+                f"cảnh báo rõ bằng tiếng Việt tự nhiên rằng kho dữ liệu mới phủ {cov_days} ngày và đang {issue_joined} "
+                "(KHÔNG viết tiếng Anh 'partial day' hay token kỹ thuật `is_partial_day`/`missing_dates`)"
+            )
+            coverage_section5_hint = (
+                f"nêu rõ giới hạn dữ liệu ({issue_joined}; mới phủ {cov_days} ngày) và tạm hoãn kết luận xu hướng giảm sâu "
+                "cho đến khi hoàn tất nạp bù dữ liệu đầy đủ"
+            )
+        else:
+            coverage_section2_hint = (
+                f"ghi nhận giới hạn nếu kho dữ liệu mới phủ {cov_days} ngày nên chưa đủ nền nhiều tuần"
+            )
+            coverage_section5_hint = (
+                f"ghi nhận phạm vi dữ liệu không thiếu ngày nào trong kỳ nhưng mới phủ {cov_days} ngày"
+            )
 
         system_prompt = (
             f"Bạn là Executive Analyst Agent (Pha 3 — Tổng hợp Memo) cho `{site_cfg.metadata.site_display_name}`.\n"
@@ -516,7 +577,7 @@ class AnalystAgentRunner:
             "2. `## Mốc neo tổng quan 60 giây`:\n"
             "   - Đặt nguyên văn placeholder `{{BASELINE_SCORECARD_TABLE}}` ngay dưới tiêu đề để hệ thống chèn bảng Scorecard 2×7 chuẩn.\n"
             "   - Ngay bên dưới bảng viết đúng **2–3 bullet siêu gọn** (≤ 30 từ/bullet): **Đầu kéo**, **Điểm nghẽn cấu trúc**, "
-            "và **Giữ mạch đọc & phạm vi dữ liệu** (ghi nhận giới hạn nếu kho dữ liệu mới phủ 14 ngày).\n"
+            f"và **Phạm vi dữ liệu** ({coverage_section2_hint}).\n"
             "3. `## Phát hiện chính` gồm đúng **3 tiểu mục**: `### Phát hiện 1: ...`, `### Phát hiện 2: ...`, `### Phát hiện 3: ...`:\n"
             "   - Phân bổ trọng tâm dựa trên bằng chứng thực: (1) Phân kỳ nền tảng / bức tranh tổng & tự phản biện ALG vs BTV/Stream/PV nền "
             "(KHÔNG quy kết riêng cho ALG khi cả BTV và ALG cùng giảm); (2) Đột biến đơn ngày (dùng leave-one-out từ `robust_summary_vi`) "
@@ -524,7 +585,7 @@ class AnalystAgentRunner:
             "và trần lý thuyết từ `anomalies_detail`, ghi rõ là ước tính tiềm năng, không phải cam kết) trên thiết bị có UI đã xác minh.\n"
             "   - Mỗi phát hiện tối đa 3–4 bullet ngắn (≤ 40 từ/bullet; CẤM nhồi `>= 8` con số vào 1 bullet văn xuôi).\n"
             "   - Mỗi phát hiện mở đầu bằng `[SỐ LIỆU]` (chỉ gắn ở ý mở đầu chính của từng phát hiện, không lặp cơ học ở các bullet nối tiếp).\n"
-            "   - Chèn trực tiếp nguyên văn `markdown_embed` từ `charts_created` vào đúng phát hiện tương ứng, kèm 1 dòng chú thích ngắn in nghiêng "
+            "   - Chèn trực tiếp nguyên văn `markdown_embed` từ `charts_created` trên một dòng riêng biệt (KHÔNG thêm dấu `- ` đầu dòng) vào đúng phát hiện tương ứng, kèm 1 dòng chú thích ngắn in nghiêng "
             "(không lặp nguyên văn tiêu đề xanh đã nằm trong ảnh PNG).\n"
             "   - Kết thúc mỗi phát hiện bằng câu văn 2 vế tự nhiên: `**Giả thuyết:** ... **Kiểm chứng:** ...` "
             "(cấm dùng chuỗi cụt `Ủng hộ: ... Chưa đủ: ... Kiểm chứng: ...`).\n"
@@ -533,18 +594,18 @@ class AnalystAgentRunner:
             "     `| Ưu tiên | Hạng mục việc cụ thể | Bộ phận đầu mối | Tên cá nhân | Hạn chốt đề xuất | Tiêu chí xong |`\n"
             "   - Gồm **5–6 dòng** cân bằng **2 làn rõ ràng**:\n"
             "     - **Làn P0 (Điều tra & Xác minh tuần này — Thứ Ba–Thứ Tư, 2–3 dòng):** xuất log click/view theo giờ ngày đột biến & top bài chi phối "
-            "(`BI / Tracking`); đối chiếu lịch release/tracking/biên tập & xác minh sơ đồ UI trên thiết bị chưa xác minh (`Product / Frontend`).\n"
+            "(`BI / Tracking`, kèm nạp bù ngày thiếu/nạp dở nếu có); đối chiếu lịch release/tracking/biên tập & xác minh sơ đồ UI trên thiết bị chưa xác minh (`Product / Frontend`).\n"
             "     - **Làn P1/P2 (Tối ưu Sản phẩm / UX / Thuật toán vào Sprint — Thứ Sáu / Sprint tới, 2–3 dòng):** đề xuất cụ thể cho điểm nghẽn cấu trúc "
             "trên thiết bị đã xác minh UI (`RecSys / Biên tập`, `Product / Frontend`), luôn tôn trọng mọi ràng buộc doanh thu/quảng cáo trong `site_context` "
             "(cấm đề xuất xóa/giảm banner QC).\n"
-            "5. `## Đã kiểm tra nhưng không đáng lo`: **2–3 bullet ngắn** (box lưu lượng nền nhỏ `n/m`, box giữ mạch đọc giữa bài — diễn giải tỷ lệ tiếp tục đọc "
-            "nếu đã tính qua `calc`/ToolLedger, biến động nhỏ chưa bền, và ghi nhận phạm vi dữ liệu không thiếu ngày nào trong kỳ nhưng mới phủ 14 ngày).\n"
+            f"5. `## Đã kiểm tra nhưng không đáng lo`: **2–3 bullet ngắn** (box lưu lượng nền nhỏ `n/m`, {retention_section5_hint}"
+            f"biến động nhỏ chưa bền, và {coverage_section5_hint}).\n"
             "6. `## Câu hỏi cần người trả lời`: Đúng **1–2 câu hỏi** gắn `[CẦN XÁC NHẬN]` dành riêng cho Lãnh đạo / Ban Biên tập "
             "(CẤM chép lại nguyên văn các dòng P0 trong Bảng giao việc tuần; CẤM nhồi `>= 3` con số `%` trong mục Câu hỏi).\n"
             "7. `## Phụ lục`:\n"
             "   - Dòng giải thích ký hiệu chuẩn khớp cấu hình site: "
             f"`pp = điểm phần trăm; n/m = chưa đủ ngưỡng tính biến động tuần (< {min_cpd_label} click/ngày); "
-            f"ngưỡng tham chiếu: CTR ≥ {ctr_good:.2f}%, CTP ≥ {ctp_good:.2f}% (trừ box giữa bài giữ mạch đọc). "
+            f"ngưỡng tham chiếu: CTR ≥ {ctr_good:.2f}%, CTP ≥ {ctp_good:.2f}%{retention_glossary_suffix}. "
             "User View/Click cấp box là user-box-days, không phải người dùng độc nhất.`\n"
             "   - Khối `### Ngữ cảnh vị trí & vai trò box` (**4–5 dòng** trích ngắn từ `site_context_excerpt`): tách rõ thiết bị đã xác minh "
             "(vai trò box giữ mạch đọc, cặp đối chứng BTV/ALG, box điểm dừng cuối trang, ràng buộc banner QC) vs thiết bị chưa xác minh "
@@ -570,6 +631,36 @@ class AnalystAgentRunner:
             "Khi chưa có bằng chứng hoàn tất tường minh, chỉ ghi nhận trạng thái 'đang mở / cần tiếp tục theo dõi'.\n"
             "- Ánh xạ tên box bắt buộc:\n" + "\n".join(box_lines)
         )
+        raw_anomalies = snapshot_data.get("anomalies_to_investigate")
+        anomalies_for_prompt: Any = raw_anomalies
+        if isinstance(raw_anomalies, dict):
+            anomalies_for_prompt = dict(raw_anomalies)
+            raw_opps = raw_anomalies.get("structural_gaps_and_opportunity_sizing")
+            if isinstance(raw_opps, list):
+                cleaned_opps: list[dict[str, Any]] = []
+                for opp in raw_opps:
+                    if not isinstance(opp, dict):
+                        continue
+                    item = dict(opp)
+                    for k_cpd in (
+                        "theoretical_ceiling_clicks_per_day",
+                        "conservative_25_clicks_per_day",
+                        "conservative_50_clicks_per_day",
+                    ):
+                        if isinstance(item.get(k_cpd), (int, float)):
+                            item[k_cpd] = int(round(float(item[k_cpd])))
+                    for k_pct in (
+                        "leader_ctr_pct",
+                        "laggard_ctr_pct",
+                        "ctr_ratio",
+                        "ctr_gap_pp",
+                        "exposure_diff_pct",
+                    ):
+                        if isinstance(item.get(k_pct), (int, float)):
+                            item[k_pct] = round(float(item[k_pct]), 2)
+                    cleaned_opps.append(item)
+                anomalies_for_prompt["structural_gaps_and_opportunity_sizing"] = cleaned_opps
+
         user_payload = {
             "site_display_name": site_cfg.metadata.site_display_name,
             "period": {
@@ -583,7 +674,7 @@ class AnalystAgentRunner:
             "baseline_scorecard": (snapshot_data.get("baseline_scorecard") or {}).get("rows"),
             "decomposition": snapshot_data.get("decomposition"),
             "box_kpis": _compact_box_kpis(snapshot_data),
-            "anomalies_detail": snapshot_data.get("anomalies_to_investigate"),
+            "anomalies_detail": anomalies_for_prompt,
             "ui_status": {
                 "pc": site_cfg.ui_layout.pc.status,
                 "mob": site_cfg.ui_layout.mob.status,
@@ -1546,7 +1637,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out-dir", default="out", help="Thư mục đầu ra (mặc định: out).")
     parser.add_argument("--max-turns", type=int, default=8, help="Số lượt điều tra tối đa Pha 2 (mặc định: 8).")
     parser.add_argument("--max-revisions", type=int, default=2, help="Số vòng tự sửa tối đa Pha 3 (mặc định: 2).")
-    parser.add_argument("--token-budget", type=int, default=120_000, help="Ngân sách token tối đa.")
+    parser.add_argument(
+        "--token-budget",
+        type=int,
+        default=250_000,
+        help="Ngân sách token tối đa (mặc định CLI: 250000).",
+    )
     parser.add_argument(
         "--min-charts",
         type=int,

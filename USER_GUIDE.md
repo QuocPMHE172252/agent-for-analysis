@@ -4,7 +4,7 @@
 > **Kiến trúc hiện tại (Hybrid Cấp 3 + Cấp 4):** Vận hành song song 2 chế độ trên cùng 1 lõi kiểm toán:
 > 1. **Chế độ Interactive Ad-hoc (MCP Server `report-agent`):** **12 tools, 1 resource và 1 prompt**, cô lập phiên đa người dùng (`session_id` + TTL 2 giờ) cho cả `stdio` lẫn `streamable-http`.
 > 2. **Chế độ Headless / Cron / Scheduled CLI (`report-agent-run`):** Bounded Analyst Agent tự chạy 4 pha (`Prepare → Investigate → Synthesize/Verify → Publish`) không cần IDE/MCP Host.
-> **Nguyên tắc an toàn số liệu (`Zero LLM Math` & Hard Gate):** 100% phép tính KPI, phân rã biến động, truy vấn DuckDB chỉ đọc (`sql_guard`), vẽ biểu đồ PNG và kiểm định (`ToolLedger`, `verify_numbers` + `verify_table_rows` + `verify_scorecard_rows`, `lint_executive` 8 quy tắc, `causal_judge`) đều chạy bằng lõi Python và dùng chung cổng chặn cứng [memo/publish.py](src/report_agent/memo/publish.py). `save_memo` chặn cứng không xuất `memo.docx` nếu còn số sai hoặc lỗi lint (trừ khi truyền `force_export=True`, gắn cờ `UNVERIFIED_DRAFT`).  
+> **Nguyên tắc an toàn số liệu (`Zero LLM Math` & Hard Gate):** 100% phép tính KPI, phân rã biến động, truy vấn DuckDB chỉ đọc (`sql_guard`), vẽ biểu đồ PNG và kiểm định (`ToolLedger`, `verify_numbers` + `verify_table_rows` + `verify_scorecard_rows`, `lint_executive` 8 quy tắc cốt lõi + kiểm tra khung Executive trong Headless CLI, `causal_judge`) đều chạy bằng lõi Python và dùng chung cổng chặn cứng [memo/publish.py](src/report_agent/memo/publish.py). `save_memo` chặn cứng không xuất `memo.docx` nếu còn số sai hoặc lỗi lint (trừ khi truyền `force_export=True`, gắn cờ `UNVERIFIED_DRAFT`).  
 > **Hệ thống đa đầu báo:** Hỗ trợ nhiều site qua `knowledge/sites/<site_id>.yaml` (tên server chuẩn `"report-agent"`, yêu cầu truyền rõ `site_id` hoặc đặt biến môi trường `REPORT_AGENT_DEFAULT_SITE` nếu cần mặc định). Xem tổng quan kỹ thuật & cấu trúc mã nguồn tại [`README.md`](README.md).
 
 ---
@@ -37,10 +37,9 @@ $env:REPORT_AGENT_MODEL    = "gemini-3.1-flash-lite"  # hoặc "gemini-2.5-flash
 $env:REPORT_AGENT_API_KEY  = "AIzaSy..."              # hoặc $env:GEMINI_API_KEY nếu đã có sẵn trong Windows
 
 .\.venv\Scripts\python.exe -m report_agent.agent.runner `
-  --site thanhnien --a-from 2026-11-02 --a-to 2026-11-08 --b-from 2026-11-09 --b-to 2026-11-15 `
-  --token-budget 250000
+  --site thanhnien --a-from 2026-11-02 --a-to 2026-11-08 --b-from 2026-11-09 --b-to 2026-11-15
 ```
-* **Các cờ tùy chọn hữu ích:** `--run-id <tên_kỳ>`, `--out-dir out`, `--ingest-dir data/<thư_mục>`, `--max-turns 8`, `--max-revisions 2`, `--token-budget 250000` (mặc định `120000`; khuyến nghị `250000` khi chạy live nhiều lượt), `--no-docx`.
+* **Các cờ tùy chọn hữu ích:** `--run-id <tên_kỳ>`, `--out-dir out`, `--ingest-dir data/<thư_mục>`, `--max-turns 8`, `--max-revisions 2`, `--token-budget 250000` (mặc định CLI `250000`), `--min-charts 2` (mặc định CLI `2` biểu đồ takeaway ở Pha 2; đặt `0` để tắt), `--include-same-period` (mặc định CLI lọc bỏ các bản memo cùng khoảng ngày), `--no-docx`.
 * **Exit codes:** `0` = xuất bản `VERIFIED`, `2` = dừng an toàn ở `needs_human_review` (chỉ lưu `draft_vK.md`, không xuất `.docx`), `1` = lỗi cấu hình/dữ liệu/API. *(Adapter tự động retry tối đa 3 lần khi gặp lỗi tạm thời `429`/`503`/`529`.)*
 
 Kiểm định chất lượng hồi quy (Eval Suite 3 kịch bản chuẩn):
@@ -48,7 +47,7 @@ Kiểm định chất lượng hồi quy (Eval Suite 3 kịch bản chuẩn):
 # Chạy offline trong CI/pytest (không tốn token):
 .\.venv\Scripts\python.exe -m pytest tests/evals/ -v
 
-# Chạy Eval với model thật (--live-llm) và xuất eval_report.json:
+# Chạy Eval với model thật (--live-llm; mặc định --token-budget 250000) và xuất eval_report.json:
 .\.venv\Scripts\python.exe -m report_agent.evals.harness --live-llm --out out/live_eval/eval_report.json
 ```
 
@@ -269,4 +268,4 @@ Khi viết memo và vẽ biểu đồ gửi lãnh đạo (**Executive Surface**)
 | **`get_schema` / `query_data` không thấy kỳ mới hoặc báo thiếu dữ liệu** | File export mới chưa được nạp vào kho CSV `data/store/<site_id>/`. | Gọi MCP tool `ingest_data(site_id=..., data_dir='data/...')` hoặc chạy Python `ingest_to_csv(...)` (Mục 1), sau đó gọi lại `get_schema(site_id=..., reset_ledger=True)`. |
 | **`query_data` báo SQL bị từ chối bởi `sql_guard`** | Câu SQL có nhiều lệnh (`;`), chứa lệnh ghi/hệ thống (`PRAGMA`, `COPY`, `ATTACH`, `DROP`, `read_csv`...), hoặc không bắt đầu bằng `SELECT` / `WITH`. | Viết lại thành đúng 1 câu truy vấn chỉ đọc `SELECT` hoặc `WITH ... SELECT` chỉ tham chiếu `box_daily` và `site_daily`. |
 | **`PermissionError` khi ghi `memo.docx`** | File `memo.docx` cũ đang mở trong Microsoft Word nên Windows khóa ghi đè. | Đóng file Word đang mở, hoặc yêu cầu Agent lưu sang `out_dir="out/v2"`. |
-| **`save_memo` trả `status="needs_revision"` / `"needs_human_review"` (chỉ lưu `draft_vK.md`, chưa xuất `.docx`)** | **Hard Gate** chặn vì còn số chưa khớp `ToolLedger` (`unmatched`), lệch ngữ nghĩa bảng Scorecard/Phụ lục (`semantic_mismatches`), hoặc vi phạm **1 trong 8 quy tắc** của `lint_executive`: mã `c-000X`, `box_id` thô, cú pháp/cờ kỹ thuật, số thập phân nặng trên số lượng lớn, nhãn độ bền mơ hồ, lặp `>= 3` số `%` ở mục Câu hỏi, thiếu cột `CTP (%)` cạnh `CTP WoW`, hoặc nhồi `>= 8` token số vào 1 bullet. | Nhắc Agent đọc `revision_hint`, `verify_numbers` và `style_warnings`: gọi `calc(inputs=[...])` cho số phái sinh hợp lệ, sửa sạch lỗi ngữ nghĩa bảng & 8 quy tắc lint rồi gọi `save_memo` lại (tối đa 2 vòng). Chỉ dùng `force_export=True` khi thực sự cần xuất bản nháp (`UNVERIFIED_DRAFT`). |
+| **`save_memo` trả `status="needs_revision"` / `"needs_human_review"` (chỉ lưu `draft_vK.md`, chưa xuất `.docx`)** | **Hard Gate** chặn vì còn số chưa khớp `ToolLedger` (`unmatched`), lệch ngữ nghĩa bảng Scorecard/Phụ lục (`semantic_mismatches`), hoặc vi phạm quy tắc `lint_executive`: mã `c-000X`, `box_id` thô, cú pháp/cờ kỹ thuật (`single_day_spike`, `robust_fail`...), số thập phân nặng trên số lượng lớn, nhãn độ bền mơ hồ, lặp `>= 3` số `%` ở mục Câu hỏi, thiếu cột `CTP (%)` cạnh `CTP WoW`, nhồi `>= 8` token số vào 1 bullet, hoặc thiếu mục khung Executive bắt buộc (`missing_executive_sections` trên Headless CLI). | Nhắc Agent đọc `revision_hint`, `verify_numbers` và `style_warnings`: gọi `calc(inputs=[...])` cho số phái sinh hợp lệ, sửa sạch lỗi ngữ nghĩa bảng & cảnh báo lint (bổ sung đầy đủ khung Executive nếu thiếu) rồi gọi `save_memo` lại (tối đa 2 vòng). Chỉ dùng `force_export=True` khi thực sự cần xuất bản nháp (`UNVERIFIED_DRAFT`). |

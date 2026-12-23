@@ -208,6 +208,7 @@ def evaluate_causal_discipline(
         in_question_sec = False
         question_lvl = 0
         current_dev_sec: Optional[str] = None
+        dev_sec_lvl = 0
 
         for line_no, raw_line in enumerate(lines, start=1):
             stripped = raw_line.strip()
@@ -225,10 +226,13 @@ def evaluate_causal_discipline(
                 has_p = bool(_PC_MENTION_RE.search(htxt))
                 if has_m and not has_p:
                     current_dev_sec = "mob"
+                    dev_sec_lvl = lvl
                 elif has_p and not has_m:
                     current_dev_sec = "pc"
-                elif has_m and has_p:
+                    dev_sec_lvl = lvl
+                elif (has_m and has_p) or (current_dev_sec is not None and lvl <= dev_sec_lvl):
                     current_dev_sec = None
+                    dev_sec_lvl = 0
                 continue
 
             if in_question_sec or not stripped:

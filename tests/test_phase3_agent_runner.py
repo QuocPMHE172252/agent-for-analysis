@@ -2044,6 +2044,64 @@ def test_step4_hard_gate_blocks_missing_structure_and_jargon_then_repairs(tmp_pa
     assert "user-box-days" in memo_text
 
 
+# ---------------------------------------------------------------------------
+# 10. Step 5 (P2): CLI Defaults (--token-budget 250_000 & --min-charts 2)
+# ---------------------------------------------------------------------------
+
+
+def test_step5_runner_cli_defaults_token_budget_and_min_charts():
+    """CLI defaults to --token-budget 250_000 and --min-charts 2 while Python run() keeps min_charts=0."""
+    import inspect
+    from report_agent.agent.runner import build_arg_parser
+
+    parsed = build_arg_parser().parse_args(
+        [
+            "--site",
+            "thanhnien",
+            "--a-from",
+            W1_FROM,
+            "--a-to",
+            W1_TO,
+            "--b-from",
+            W2_FROM,
+            "--b-to",
+            W2_TO,
+        ]
+    )
+    assert parsed.token_budget == 250_000
+    assert parsed.min_charts == 2
+    assert parsed.include_same_period is False
+
+    # Override flags work as expected
+    parsed_custom = build_arg_parser().parse_args(
+        [
+            "--site",
+            "thanhnien",
+            "--a-from",
+            W1_FROM,
+            "--a-to",
+            W1_TO,
+            "--b-from",
+            W2_FROM,
+            "--b-to",
+            W2_TO,
+            "--token-budget",
+            "300000",
+            "--min-charts",
+            "0",
+            "--include-same-period",
+        ]
+    )
+    assert parsed_custom.token_budget == 300_000
+    assert parsed_custom.min_charts == 0
+    assert parsed_custom.include_same_period is True
+
+    # Python API default preserves min_charts=0 for unit-test compatibility
+    run_sig = inspect.signature(AnalystAgentRunner.run)
+    assert run_sig.parameters["min_charts"].default == 0
+
+
+
 
 
 

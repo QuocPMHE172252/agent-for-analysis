@@ -659,6 +659,7 @@ def _evaluate_single_scenario(
     out_dir: Path,
     llm_client: BaseLLMClient,
     min_charts: int = 0,
+    token_budget: int = 120_000,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     site_cfg = load_site_config(site_config_path)
@@ -689,6 +690,7 @@ def _evaluate_single_scenario(
         b_to=W2_TO,
         run_id=f"eval_{scenario_id}",
         out_dir=out_dir,
+        token_budget=token_budget,
         min_charts=min_charts,
         export_docx=True,
     )
@@ -777,6 +779,7 @@ def run_eval_suite(
     output_path: Optional[Union[Path, str]] = None,
     live_llm: bool = False,
     llm_client: Optional[BaseLLMClient] = None,
+    token_budget: Optional[int] = None,
 ) -> dict[str, Any]:
     """Run all 3 Golden/Synthetic Eval Scenarios and write eval_report.json."""
     base = Path(work_dir)
@@ -787,6 +790,12 @@ def run_eval_suite(
     live_client = llm_client
     if live_llm and live_client is None:
         live_client = create_llm_client_from_env()
+
+    effective_token_budget = (
+        int(token_budget)
+        if token_budget is not None
+        else (250_000 if live_llm else 120_000)
+    )
 
     s2_store = _prepare_scenario2_synthetic_store(base)
     s3_cfg, s3_store = _prepare_scenario3_new_site(base)
@@ -834,6 +843,7 @@ def run_eval_suite(
                 out_dir=eval_out_dir,
                 llm_client=client,
                 min_charts=sc_min_charts,
+                token_budget=effective_token_budget,
             )
         )
 
@@ -866,7 +876,7 @@ def run_eval_suite(
     return report
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="report-agent-eval",
         description="Chạy bộ Eval Harness 3 kịch bản chuẩn (Offline Reference hoặc --live-llm).",
@@ -874,6 +884,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--live-llm", action="store_true", help="Chạy bằng LLM thật từ biến môi trường REPORT_AGENT_*.")
     parser.add_argument("--work-dir", default="out/eval_workspace", help="Thư mục tạm cho dữ liệu synthetic & đầu ra.")
     parser.add_argument("--out", default="out/eval_workspace/eval_report.json", help="Đường dẫn file eval_report.json.")
+    parser.add_argument(
+        "--token-budget",
+        type=int,
+        default=250_000,
+        help="Ngân sách token tối đa mỗi kịch bản (mặc định CLI: 250000 cho --live-llm).",
+    )
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_arg_parser()
     args = parser.parse_args(argv)
 
     try:
@@ -881,6 +902,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.work_dir,
             output_path=args.out,
             live_llm=bool(args.live_llm),
+            token_budget=args.token_budget,
         )
     except Exception as exc:
         print(json.dumps({"status": "error", "error": redact_secrets(str(exc))}, ensure_ascii=False), file=sys.stderr)

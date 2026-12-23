@@ -157,3 +157,65 @@ def test_agent_eval_suite_all_three_scenarios_pass_ci_gates(tmp_path: Path):
         assert "Báo cáo nội bộ · Báo Điện Tử Demo" in footer_xml
         assert "Thanh Niên" not in footer_xml
         assert "thanhnien" not in footer_xml.lower()
+
+
+def test_eval_harness_cli_token_budget_default_and_propagation(tmp_path: Path, monkeypatch):
+    """Verify --token-budget CLI default (250_000) and propagation in evals.harness."""
+    from report_agent.evals import harness
+
+    parsed_default = harness.build_arg_parser().parse_args([])
+    assert parsed_default.token_budget == 250_000
+    assert parsed_default.live_llm is False
+
+    parsed_live = harness.build_arg_parser().parse_args(
+        ["--live-llm", "--token-budget", "320000", "--out", str(tmp_path / "r.json")]
+    )
+    assert parsed_live.live_llm is True
+    assert parsed_live.token_budget == 320_000
+
+    observed_budgets: list[int] = []
+    orig_eval_single = harness._evaluate_single_scenario
+
+    def _spy_eval_single(**kwargs):
+        observed_budgets.append(int(kwargs["token_budget"]))
+        return orig_eval_single(**kwargs)
+
+    monkeypatch.setattr(harness, "_evaluate_single_scenario", _spy_eval_single)
+    report = harness.run_eval_suite(
+        tmp_path,
+        output_path=tmp_path / "eval_report_custom.json",
+        live_llm=False,
+        token_budget=250_000,
+    )
+    assert report["summary"]["all_passed"] is True
+    assert observed_budgets == [250_000, 250_000, 250_000]
+
+
+def test_causal_judge_resets_device_section_on_sibling_heading_but_keeps_child_scope():
+    """Device scope under `## Mobile Web` persists into child `###` headings but resets on sibling/higher `##` headings."""
+    tn_cfg = load_site_config(THANHNIEN_YAML)
+    snap_ok = {"coverage_and_warnings": {"missing_dates": [], "is_partial_day": False, "box_days": 28}}
+
+    # Child heading under `## Mobile Web` MUST still flag unknown Mobile UI claim
+    child_bad_md = (
+        "# Memo\n\n"
+        "## Mobile Web\n\n"
+        "### Chi tiết box\n"
+        "- Box Dành cho bạn - top nằm giữa bài để giữ mạch đọc.\n"
+    )
+    res_child = evaluate_causal_discipline(child_bad_md, site_cfg=tn_cfg, snapshot_data=snap_ok)
+    assert res_child.ok is False
+    assert any(v["rule"] == "no_unknown_ui_hallucination" for v in res_child.violations)
+
+    # Sibling/higher neutral heading `## Phụ lục` after `### Phát hiện 1: ... Mobile` MUST NOT falsely blame Mobile
+    sibling_clean_md = (
+        "# Memo\n\n"
+        "### Phát hiện 1: Hiệu suất giảm trên Mobile\n"
+        "- Mobile giảm 5.60%.\n\n"
+        "## Phụ lục\n"
+        "pp = điểm phần trăm; ngưỡng tham chiếu: CTR ≥ 2.00%, CTP ≥ 10.00% (trừ box giữa bài giữ mạch đọc trên PC đã xác minh).\n"
+    )
+    res_sib = evaluate_causal_discipline(sibling_clean_md, site_cfg=tn_cfg, snapshot_data=snap_ok)
+    assert res_sib.ok is True, res_sib.violations
+
+

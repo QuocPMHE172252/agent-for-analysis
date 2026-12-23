@@ -11,7 +11,7 @@ Hệ thống phân tích dữ liệu đa đầu báo (config-driven qua `knowled
 4. **Thư mục kiểm toán (`audit/`):**
    * `tool_ledger.json` — sổ kiểm toán nén gọn toàn bộ lệnh tool và số liệu gốc của phiên (`ToolLedger`, `< 400 KB`).
    * `memo_numbers_check.json` — kết quả `verify_numbers` (100% số khớp `ToolLedger`, chặn `calc` hằng số giả `constant_only`, whitelist ngưỡng tĩnh `site_cfg.thresholds`, kiểm tra ngữ nghĩa bảng Phụ lục `verify_table_rows` và Scorecard 2×7 `verify_scorecard_rows`).
-   * `memo_style_check.json` — kết quả `lint_executive` kiểm tra 8 quy tắc vệ sinh bề mặt gửi lãnh đạo.
+   * `memo_style_check.json` — kết quả `lint_executive` kiểm tra 8 quy tắc vệ sinh bề mặt gửi lãnh đạo (+ quy tắc thứ 9 `missing_executive_sections` kiểm tra khung Executive trong `report-agent-run`).
    * `publication_status.json` — trạng thái xuất bản (`VERIFIED` hoặc `UNVERIFIED_DRAFT` khi ép xuất bằng `force_export=True`).
    * `run_summary.json` — bộ nhớ xuyên kỳ (Headline, Top Findings, P0/P1/P2 Action Plan, Câu hỏi mở) phục vụ `get_recent_memos`.
    * `agent_trace.json` — nhật ký vòng lặp điều tra, tự sửa lỗi và sử dụng token (che sạch API key) khi chạy qua `report-agent-run`.
@@ -57,7 +57,7 @@ uv sync --extra agent
 * **Không tính nhẩm (`ToolLedger` + `calc`):** Mọi số liệu gốc và số phái sinh (bao gồm Opportunity Sizing, tỷ số `Ax`, phần trăm thay đổi) phải đi qua tool và được ghi vào `ToolLedger`.
 * **Hard Gate xuất bản dùng chung (`memo/publish.py`):** Cả `save_memo` (MCP) lẫn `AnalystAgentRunner` (CLI) đi qua cùng 1 cổng chặn cứng trước khi xuất `memo.md` / `memo.docx`:
   * `verify_numbers`: quét toàn bộ token số trong bản nháp đối chiếu `ToolLedger`, kèm `verify_table_rows` (Phụ lục 11 cột) và `verify_scorecard_rows` (Scorecard 2×7) — bắt buộc **`ok == true` (100.00%, 0 semantic mismatches)**.
-  * `lint_executive`: kiểm tra **8 quy tắc** vệ sinh bề mặt gửi lãnh đạo (`raw_call_id`, `raw_box_id`, `code_syntax_jargon`, `heavy_decimals_on_counts`, `ambiguous_robust_label`, `repeated_pct_in_questions`, `missing_ctp_abs_column`, `dense_numbers_in_bullet`) — bắt buộc **`style_warnings == []`**.
+  * `lint_executive`: kiểm tra **8 quy tắc cốt lõi** vệ sinh bề mặt gửi lãnh đạo (`raw_call_id`, `raw_box_id`, `code_syntax_jargon`, `heavy_decimals_on_counts`, `ambiguous_robust_label`, `repeated_pct_in_questions`, `missing_ctp_abs_column`, `dense_numbers_in_bullet`) cùng quy tắc thứ 9 tùy chọn (`missing_executive_sections`, bật mặc định trong `report-agent-run`) — bắt buộc **`style_warnings == []`**.
   * Nếu chưa đạt (và `force_export=False`), hệ thống chỉ lưu `audit/draft_vK.md` và trả `needs_revision` / `needs_human_review`, **không xuất `memo.docx`**.
   * `render_memo_docx(..., strip_audit_refs=True)`: lớp bảo hiểm thứ hai tự động lược bỏ `(c-000X)` khi xuất `memo.docx`.
 
@@ -83,12 +83,11 @@ $env:REPORT_AGENT_MODEL    = "gemini-3.1-flash-lite"   # hoặc "gemini-2.5-flas
 $env:REPORT_AGENT_API_KEY  = "<your-api-key>"
 
 .\.venv\Scripts\python.exe -m report_agent.agent.runner `
-  --site thanhnien --a-from 2026-11-02 --a-to 2026-11-08 --b-from 2026-11-09 --b-to 2026-11-15 `
-  --token-budget 250000
+  --site thanhnien --a-from 2026-11-02 --a-to 2026-11-08 --b-from 2026-11-09 --b-to 2026-11-15
 # Hoặc dùng console script sau khi uv sync --extra agent:
-.\.venv\Scripts\report-agent-run.exe --site thanhnien --a-from 2026-11-02 --a-to 2026-11-08 --b-from 2026-11-09 --b-to 2026-11-15 --token-budget 250000
+.\.venv\Scripts\report-agent-run.exe --site thanhnien --a-from 2026-11-02 --a-to 2026-11-08 --b-from 2026-11-09 --b-to 2026-11-15
 ```
-*(Các cờ tùy chọn: `--run-id`, `--out-dir`, `--ingest-dir data/...`, `--max-turns` [mặc định 8], `--max-revisions` [mặc định 2], `--token-budget` [mặc định 120000; khuyến nghị 250000 khi chạy live nhiều lượt], `--no-docx`. Adapter LLM tự động retry có backoff tối đa 3 lần khi gặp lỗi tạm thời `429`/`503`/`529`. Exit code: `0` = xuất bản `VERIFIED`, `2` = dừng an toàn ở `needs_human_review` và không xuất `.docx`, `1` = lỗi cấu hình/dữ liệu/API.)*
+*(Các cờ tùy chọn: `--run-id`, `--out-dir`, `--ingest-dir data/...`, `--max-turns` [mặc định 8], `--max-revisions` [mặc định 2], `--token-budget` [mặc định CLI `250000`], `--min-charts` [mặc định CLI `2`; đặt `0` để tắt], `--include-same-period` [mặc định CLI lọc bỏ bản memo trùng khoảng ngày], `--no-docx`. Adapter LLM tự động retry có backoff tối đa 3 lần khi gặp lỗi tạm thời `429`/`503`/`529`. Exit code: `0` = xuất bản `VERIFIED`, `2` = dừng an toàn ở `needs_human_review` và không xuất `.docx`, `1` = lỗi cấu hình/dữ liệu/API.)*
 
 **4. Khởi chạy Interactive MCP Server (`stdio` & `streamable-http` đa phiên an toàn):**
 ```powershell
@@ -115,7 +114,7 @@ $env:REPORT_AGENT_API_KEY  = "<your-api-key>"
 # Chạy riêng bộ Eval Suite 3 kịch bản chuẩn (CI Gates):
 .\.venv\Scripts\python.exe -m pytest tests/evals/ -v
 
-# Xuất eval_report.json (chế độ offline reference hoặc kèm --live-llm với API key thật):
+# Xuất eval_report.json (chế độ offline reference hoặc kèm --live-llm với API key thật; mặc định --token-budget 250000):
 .\.venv\Scripts\python.exe -m report_agent.evals.harness --out out/eval_workspace/eval_report.json
 .\.venv\Scripts\python.exe -m report_agent.evals.harness --live-llm --out out/eval_workspace/eval_report_live.json
 ```
@@ -223,7 +222,7 @@ c:\agent-for-analysis-local/
 │   ├── analytics/                    # metrics_core.py (active KPI math) + engine.py (legacy compatibility)
 │   ├── data/                         # base.py, local_provider.py (đọc Excel/CSV, phân loại box)
 │   ├── evals/                        # causal_judge.py (5 luật nhân quả + paraphrase tiếng Việt) + harness.py (3 kịch bản Eval)
-│   ├── memo/                         # publish.py (Single Source of Truth Hard Gate), verify_numbers.py (+ verify_table_rows & verify_scorecard_rows), lint_executive.py (8 luật), run_summary.py
+│   ├── memo/                         # publish.py (Single Source of Truth Hard Gate), verify_numbers.py (+ verify_table_rows & verify_scorecard_rows), lint_executive.py (8 luật + kiểm tra khung Executive), run_summary.py
 │   ├── render/                       # memo_docx.py (xuất memo.docx A4 dọc/ngang, footer đa site)
 │   ├── store/                        # schema.py, ingest.py, repository.py (CSV store)
 │   ├── toolkit/                      # envelope.py, sql_guard.py, query.py, compare.py, calc.py, snapshot.py, context.py, charts.py

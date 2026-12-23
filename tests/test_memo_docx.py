@@ -652,3 +652,33 @@ def test_memo_docx_v4_header_footer_callout_footnote_total_row_and_11col_fixed(t
         assert r.font.size == Pt(8.5)
         assert r.font.color.rgb == RGBColor(0x55, 0x55, 0x55)
 
+
+def test_memo_docx_embeds_bullet_prefixed_chart_markdown(tmp_path: Path):
+    """Bullet-prefixed Markdown image lines (e.g. `- ![alt](charts/x.png)`) must still embed as inline_shapes."""
+    from PIL import Image
+
+    charts_dir = tmp_path / "charts"
+    charts_dir.mkdir(parents=True, exist_ok=True)
+    img_path = charts_dir / "c0004_line_trend.png"
+    Image.new("RGB", (320, 180), color=(15, 61, 110)).save(img_path)
+
+    memo_md = (
+        "# Weekly Analyst Memo — Báo Thanh Niên\n\n"
+        "### Phát hiện 1: Phân kỳ nền tảng\n"
+        "- [SỐ LIỆU] Mobile giảm 5.60%, PC tăng 3.77%.\n"
+        "- ![Biểu đồ phân kỳ (c-0004)](charts/c0004_line_trend.png)\n"
+    )
+    out_docx = render_memo_docx(
+        memo_md,
+        tmp_path / "bullet_img.docx",
+        base_dir=tmp_path,
+        strip_audit_refs=True,
+    )
+    doc = Document(str(out_docx))
+    assert len(doc.inline_shapes) == 1
+    full_text = "\n".join(p.text for p in doc.paragraphs)
+    assert "charts/c0004_line_trend.png" not in full_text
+    assert "c-0004" not in full_text
+    assert "Biểu đồ phân kỳ" in full_text
+
+
