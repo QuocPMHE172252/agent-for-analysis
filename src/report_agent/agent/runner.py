@@ -1,0 +1,1207 @@
+"""Bounded Level-4 Analyst Agent Runner & CLI (`report-agent-run`) on Level-3 deterministic backbone."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional, Sequence, Union
+from uuid import uuid4
+
+import matplotlib
+
+matplotlib.use("Agg")
+
+from report_agent.agent.llm_client import (
+    BaseLLMClient,
+    LLMResponse,
+    ToolCallRequest,
+    create_llm_client_from_env,
+    redact_secrets,
+)
+from report_agent.agent.state import (
+    AgentTurnTrace,
+    AnomalyTask,
+    HypothesisRecord,
+    InvestigationState,
+    RunOutcome,
+)
+from report_agent.data.local_provider import load_site_config
+from report_agent.memo import (
+    get_recent_memos as toolkit_get_recent_memos,
+    lint_executive,
+    verify_numbers,
+    write_run_summary,
+)
+from report_agent.render.memo_docx import render_memo_docx
+from report_agent.schemas import SiteConfig
+from report_agent.session import DEFAULT_SESSION_TTL_SECONDS, SessionManager
+from report_agent.store.ingest import ingest_to_csv
+from report_agent.toolkit import (
+    build_weekly_snapshot as toolkit_build_weekly_snapshot,
+    calc as toolkit_calc,
+    get_schema as toolkit_get_schema,
+    get_site_context as toolkit_get_site_context,
+    plot_chart as toolkit_plot_chart,
+    query_data as toolkit_query_data,
+)
+
+ROOT_DIR = Path(__file__).resolve().parents[3]
+_SITE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+_RUN_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+_IMG_EMBED_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
+_CRITICAL_ANOMALY_CATEGORIES: frozenset[str] = frozenset(
+    {"single_day_spike", "platform_divergence"}
+)
+
+INVESTIGATION_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "query_data",
+        "description": (
+            "Chạy truy vấn SQL chỉ đọc (SELECT/WITH) qua DuckDB in-memory trên box_daily và site_daily "
+            "(mặc định limit=200, tối đa 500 dòng, có sql_guard)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "sql": {"type": "string", "description": "Câu lệnh SQL SELECT/WITH hợp lệ."},
+                "limit": {"type": "integer", "description": "Giới hạn số dòng trả về (mặc định 200)."},
+            },
+            "required": ["sql"],
+        },
+    },
+    {
+        "name": "calc",
+        "description": (
+            "Tính toán 1 biểu thức (`expression`) hoặc batch nhiều biểu thức (`expressions={name: expr}`) "
+            "an toàn bằng AST. Bắt buộc truyền `inputs=[call_id, ...]` trỏ nguồn ToolLedger."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "expression": {"type": "string"},
+                "expressions": {"type": "object"},
+                "inputs": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    },
+    {
+        "name": "plot_chart",
+        "description": (
+            "Vẽ biểu đồ Canva-ready (line_trend, waterfall_contrib, grouped_bar, horizontal_bar, stacked_bar). "
+            "Mọi số trong title/subtitle/footnote phải đã có trong ToolLedger/plotted_data."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "chart_type": {
+                    "type": "string",
+                    "enum": [
+                        "line_trend",
+                        "waterfall_contrib",
+                        "grouped_bar",
+                        "horizontal_bar",
+                        "stacked_bar",
+                    ],
+                },
+                "title": {"type": "string"},
+                "source_call_id": {"type": "string"},
+                "sql": {"type": "string"},
+                "x_field": {"type": "string"},
+                "y_fields": {"type": "array", "items": {"type": "string"}},
+                "series_field": {"type": "string"},
+                "split_date": {"type": "string"},
+                "highlight_x": {"type": "array", "items": {"type": "string"}},
+                "top_n": {"type": "integer"},
+                "value_format": {
+                    "type": "string",
+                    "enum": ["auto", "int", "pct", "pp", "float1", "float2"],
+                },
+                "subtitle": {"type": "string"},
+                "footnote": {"type": "string"},
+            },
+            "required": ["chart_type", "title"],
+        },
+    },
+    {
+        "name": "finish_investigation",
+        "description": (
+            "Chốt Pha 2 điều tra sau khi đã xác minh hoặc loại trừ có lý do các bất thường trọng yếu, "
+            "lưu tổng kết điều tra và giả thuyết để chuyển sang Pha 3 viết memo."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "summary_findings": {"type": "string"},
+                "resolved_anomalies": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "anomaly_id": {"type": "string"},
+                            "status": {"type": "string", "enum": ["verified", "dismissed"]},
+                            "evidence_call_ids": {"type": "array", "items": {"type": "string"}},
+                            "notes": {"type": "string"},
+                        },
+                        "required": ["anomaly_id", "status"],
+                    },
+                },
+                "hypotheses": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "hypothesis_id": {"type": "string"},
+                            "statement": {"type": "string"},
+                            "supporting_call_ids": {"type": "array", "items": {"type": "string"}},
+                            "counter_evidence_call_ids": {"type": "array", "items": {"type": "string"}},
+                            "verdict": {
+                                "type": "string",
+                                "enum": ["open", "supported", "refuted", "needs_human_confirm"],
+                            },
+                        },
+                        "required": ["hypothesis_id", "statement"],
+                    },
+                },
+            },
+            "required": ["summary_findings"],
+        },
+    },
+]
+
+SYNTHESIS_TOOLS: list[dict[str, Any]] = [
+    INVESTIGATION_TOOLS[1],  # Allow data-backed calc during synthesis/revision if needed
+]
+
+
+def _validate_site_id(site_id: str) -> str:
+    clean = str(site_id).strip()
+    if not _SITE_ID_RE.match(clean):
+        raise ValueError(f"site_id không hợp lệ '{site_id}'.")
+    return clean
+
+
+def _validate_run_id(run_id: str) -> str:
+    clean = str(run_id).strip()
+    if not _RUN_ID_RE.match(clean):
+        raise ValueError(f"run_id không hợp lệ '{run_id}'.")
+    return clean
+
+
+def _resolve_safe_ingest_dir(raw_dir: Union[Path, str], root_dir: Path) -> Path:
+    candidate = Path(raw_dir)
+    if not candidate.is_absolute():
+        candidate = root_dir / candidate
+    resolved = candidate.resolve()
+    allowed_root = (root_dir / "data").resolve()
+    if not resolved.is_relative_to(allowed_root):
+        raise ValueError(
+            f"ingest_dir bị từ chối vì nằm ngoài thư mục data/ được phép: '{raw_dir}'."
+        )
+    if not resolved.exists() or not resolved.is_dir():
+        raise FileNotFoundError(f"Không tìm thấy thư mục ingest_dir: '{raw_dir}'.")
+    return resolved
+
+
+def _populate_anomalies_queue(snapshot_data: dict[str, Any]) -> list[AnomalyTask]:
+    anomalies = snapshot_data.get("anomalies_to_investigate") or {}
+    tasks: list[AnomalyTask] = []
+
+    for sp in anomalies.get("single_day_spikes") or []:
+        dev = str(sp.get("device", ""))
+        bid = str(sp.get("box_id", ""))
+        label = str(sp.get("display_label") or bid)
+        dom_day = str(sp.get("dominant_day_label") or sp.get("dominant_w2_date") or "")
+        cross = " (đồng thời PC & Mobile)" if sp.get("cross_platform_same_day") else ""
+        tasks.append(
+            AnomalyTask(
+                anomaly_id=f"spike_{dev}_{bid}",
+                category="single_day_spike",
+                summary=f"[{dev.upper()}] {label}: đột biến ngày {dom_day}{cross}.",
+            )
+        )
+
+    div = anomalies.get("platform_divergence") or {}
+    if div.get("detected"):
+        tasks.append(
+            AnomalyTask(
+                anomaly_id="platform_divergence",
+                category="platform_divergence",
+                summary=str(div.get("summary_vi") or "Phân kỳ ngược chiều giữa PC và Mobile."),
+            )
+        )
+
+    for opp in (anomalies.get("structural_gaps_and_opportunity_sizing") or [])[:2]:
+        dev = str(opp.get("device", ""))
+        hi = str(opp.get("leader_label") or opp.get("leader_box_id", ""))
+        lo = str(opp.get("laggard_label") or opp.get("laggard_box_id", ""))
+        lo_id = str(opp.get("laggard_box_id", ""))
+        tasks.append(
+            AnomalyTask(
+                anomaly_id=f"gap_{dev}_{lo_id}",
+                category="structural_gap",
+                summary=f"[{dev.upper()}] Chênh lệch CTR lớn giữa {hi} và {lo}.",
+            )
+        )
+
+    critique = anomalies.get("alg_self_critique_hint") or {}
+    for dev, info in critique.items():
+        if isinstance(info, dict) and info.get("both_btv_and_alg_down"):
+            tasks.append(
+                AnomalyTask(
+                    anomaly_id=f"alg_critique_{dev}",
+                    category="alg_self_critique",
+                    summary=str(info.get("hint_vi") or f"[{dev.upper()}] Cả BTV và ALG cùng giảm."),
+                )
+            )
+
+    return tasks
+
+
+def _build_appendix_block(snapshot_data: dict[str, Any]) -> str:
+    app = snapshot_data.get("appendix_tables") or {}
+    parts: list[str] = []
+    md_mob = str(app.get("markdown_mob") or "").strip()
+    fn_mob = [str(f) for f in (app.get("footnotes_mob") or []) if str(f).strip()]
+    md_pc = str(app.get("markdown_pc") or "").strip()
+    fn_pc = [str(f) for f in (app.get("footnotes_pc") or []) if str(f).strip()]
+
+    if md_mob:
+        parts.append("### Phụ lục A — Mobile Web\n\n" + md_mob)
+        if fn_mob:
+            parts.append("\n".join(fn_mob))
+    if md_pc:
+        parts.append("### Phụ lục B — PC Desktop\n\n" + md_pc)
+        if fn_pc:
+            parts.append("\n".join(fn_pc))
+    return "\n\n".join(parts)
+
+
+def assemble_memo_markdown(raw_markdown: str, snapshot_data: dict[str, Any]) -> str:
+    """Replace scorecard/appendix placeholders with deterministic Level-3 Markdown tables."""
+    scorecard_md = str((snapshot_data.get("baseline_scorecard") or {}).get("scorecard_markdown") or "")
+    app = snapshot_data.get("appendix_tables") or {}
+    appendix_full = _build_appendix_block(snapshot_data)
+
+    out = raw_markdown
+    out = out.replace("{{BASELINE_SCORECARD_TABLE}}", scorecard_md)
+    out = out.replace("{{APPENDIX_TABLES}}", appendix_full)
+    out = out.replace("{{APPENDIX_MOB_TABLE}}", str(app.get("markdown_mob") or ""))
+    out = out.replace("{{APPENDIX_PC_TABLE}}", str(app.get("markdown_pc") or ""))
+    return out
+
+
+def _assistant_msg_dict(resp: LLMResponse) -> dict[str, Any]:
+    return {
+        "role": "assistant",
+        "content": resp.content,
+        "tool_calls": [tc.model_dump(mode="python") for tc in resp.tool_calls],
+    }
+
+
+def _copy_referenced_charts(
+    markdown: str,
+    chart_map: dict[str, Path],
+    run_dir: Path,
+) -> None:
+    charts_dst_dir = run_dir / "charts"
+    for match in _IMG_EMBED_RE.finditer(markdown):
+        raw_target = match.group(1).strip()
+        if raw_target.startswith("<") and ">" in raw_target:
+            raw_target = raw_target[1 : raw_target.index(">")].strip()
+        else:
+            raw_target = re.sub(r"""\s+(?:"[^"]*"|'[^']*')\s*$""", "", raw_target).strip()
+        norm_target = raw_target.replace("\\", "/")
+        src_png = chart_map.get(norm_target) or chart_map.get(Path(norm_target).name)
+        if src_png is not None and src_png.exists() and src_png.is_file():
+            dst_png = charts_dst_dir / src_png.name
+            if src_png.resolve() != dst_png.resolve():
+                charts_dst_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_png, dst_png)
+
+
+def _save_agent_trace(state: InvestigationState, dst_path: Path) -> Path:
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    raw_json = json.dumps(state.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n"
+    dst_path.write_text(redact_secrets(raw_json), encoding="utf-8")
+    return dst_path
+
+
+class AnalystAgentRunner:
+    """Bounded 4-phase Analyst Agent state machine (Prepare -> Investigate -> Synthesize/Verify -> Publish)."""
+
+    def __init__(
+        self,
+        llm_client: BaseLLMClient,
+        *,
+        session_manager: Optional[SessionManager] = None,
+        store_root: Optional[Union[Path, str]] = None,
+        site_config_path: Optional[Union[Path, str]] = None,
+        site_context_dir: Optional[Union[Path, str]] = None,
+        root_dir: Optional[Union[Path, str]] = None,
+    ) -> None:
+        self.llm_client = llm_client
+        self.root_dir = Path(root_dir) if root_dir is not None else ROOT_DIR
+        self.store_root = Path(store_root) if store_root is not None else (self.root_dir / "data" / "store")
+        self.site_config_path = Path(site_config_path) if site_config_path is not None else None
+        self.site_context_dir = Path(site_context_dir) if site_context_dir is not None else None
+        self.session_manager = session_manager or SessionManager(ttl_seconds=DEFAULT_SESSION_TTL_SECONDS)
+
+    def _load_site_cfg(self, clean_site: str) -> SiteConfig:
+        cfg_path = (
+            self.site_config_path
+            if self.site_config_path is not None
+            else (self.root_dir / "knowledge" / "sites" / f"{clean_site}.yaml")
+        )
+        if not cfg_path.exists():
+            raise FileNotFoundError(f"Không tìm thấy cấu hình site: '{cfg_path}'.")
+        return load_site_config(cfg_path)
+
+    def _add_tokens(self, state: InvestigationState, resp: LLMResponse) -> int:
+        p_tok = int(resp.prompt_tokens or 0)
+        c_tok = int(resp.completion_tokens or 0)
+        tot = p_tok + c_tok
+        state.token_usage["prompt_tokens"] += p_tok
+        state.token_usage["completion_tokens"] += c_tok
+        state.token_usage["total_tokens"] += tot
+        return tot
+
+    def _build_investigation_prompts(
+        self,
+        state: InvestigationState,
+        site_cfg: SiteConfig,
+        site_ctx_text: str,
+        recent_memos: list[dict[str, Any]],
+        snapshot_data: dict[str, Any],
+    ) -> tuple[str, str]:
+        playbook_path = self.root_dir / "knowledge" / "analyst_playbook.md"
+        playbook_text = (
+            playbook_path.read_text(encoding="utf-8")
+            if playbook_path.exists()
+            else ""
+        )
+        system_prompt = (
+            f"Bạn là Bounded Analyst Agent (Pha 2 — Điều tra) phụ trách site `{site_cfg.metadata.site_display_name}` "
+            f"(`{state.site_id}`) kỳ `{state.a_from}..{state.a_to}` vs `{state.b_from}..{state.b_to}`.\n"
+            "Mục tiêu: dùng tối đa 4 công cụ (`query_data`, `calc`, `plot_chart`, `finish_investigation`) để kiểm chứng "
+            "các bất thường trong `anomalies_queue`, tạo 2–4 biểu đồ takeaway sạch (Zero LLM Math), rồi gọi `finish_investigation`.\n"
+            "Quy tắc bắt buộc:\n"
+            "- Tuyệt đối không tính nhẩm; mọi số phái sinh phải gọi `calc(inputs=[...])`.\n"
+            "- Nếu `query_data` báo lỗi SQL/truncated hoặc `plot_chart` chặn Zero LLM Math, hãy đọc lỗi và tự sửa ở lượt kế tiếp.\n"
+            "- Không suy diễn vị trí giao diện trên thiết bị có `status == unknown`.\n"
+            "- Không đổ lỗi riêng cho ALG khi BTV/Stream/PV nền cùng giảm.\n\n"
+            f"{playbook_text[:2500]}"
+        )
+        user_payload = {
+            "snapshot_call_id": state.snapshot_call_id,
+            "coverage_and_warnings": snapshot_data.get("coverage_and_warnings"),
+            "baseline_scorecard": snapshot_data.get("baseline_scorecard"),
+            "decomposition": snapshot_data.get("decomposition"),
+            "anomalies_queue": [a.model_dump(mode="python") for a in state.anomalies_queue],
+            "anomalies_detail": snapshot_data.get("anomalies_to_investigate"),
+            "recent_memos_summary": recent_memos,
+            "ui_status": {
+                "pc": site_cfg.ui_layout.pc.status,
+                "mob": site_cfg.ui_layout.mob.status,
+            },
+            "site_context_excerpt": site_ctx_text[:2000],
+        }
+        user_prompt = (
+            "Dữ liệu nền Cấp 3 (`build_weekly_snapshot`) đã sẵn sàng dưới đây. "
+            "Hãy điều tra các bất thường trọng yếu, vẽ biểu đồ cần thiết và gọi `finish_investigation` khi đủ bằng chứng:\n\n"
+            + json.dumps(user_payload, ensure_ascii=False, indent=2)
+        )
+        return system_prompt, user_prompt
+
+    def _build_synthesis_prompts(
+        self,
+        state: InvestigationState,
+        site_cfg: SiteConfig,
+        snapshot_data: dict[str, Any],
+    ) -> tuple[str, str]:
+        box_lines = [
+            f"- `{b.box_id}` -> {b.short_name or b.display_name} (`{b.source_type}`, `{b.exit_semantics}`)"
+            for b in site_cfg.registry.boxes
+        ]
+        system_prompt = (
+            f"Bạn là Executive Analyst Agent (Pha 3 — Tổng hợp Memo) cho `{site_cfg.metadata.site_display_name}`.\n"
+            "Viết phần thân Weekly Analyst Memo bằng Markdown tiếng Việt súc tích (≤ 1,200 từ trước Phụ lục):\n"
+            "- Dùng placeholder `{{BASELINE_SCORECARD_TABLE}}` ngay dưới `## Headline` để hệ thống chèn bảng Scorecard 2x7 chuẩn.\n"
+            "- Dùng placeholder `{{APPENDIX_TABLES}}` ở mục `## Phụ lục` để hệ thống chèn trọn bảng KPI 11 cột Mobile/PC + footnotes chuẩn.\n"
+            "- CẤM in mã `(c-000X)`, `box_id` thô, cờ kỹ thuật (`is_partial_day`, `insufficient_history`, `unknown`), hoặc số chưa có trong ToolLedger.\n"
+            "- Ánh xạ tên box bắt buộc:\n" + "\n".join(box_lines)
+        )
+        user_payload = {
+            "site_display_name": site_cfg.metadata.site_display_name,
+            "period": {
+                "a_from": state.a_from,
+                "a_to": state.a_to,
+                "b_from": state.b_from,
+                "b_to": state.b_to,
+            },
+            "coverage_and_warnings": snapshot_data.get("coverage_and_warnings"),
+            "investigation_summary": state.investigation_summary,
+            "anomalies_queue": [a.model_dump(mode="python") for a in state.anomalies_queue],
+            "hypotheses": [h.model_dump(mode="python") for h in state.hypotheses],
+            "charts_created": state.charts_created,
+            "snapshot_call_id": state.snapshot_call_id,
+        }
+        user_prompt = (
+            "Hãy soạn trọn bản Weekly Analyst Memo hoàn chỉnh (dùng `{{BASELINE_SCORECARD_TABLE}}` và `{{APPENDIX_TABLES}}`) "
+            "từ kết quả điều tra dưới đây:\n\n"
+            + json.dumps(user_payload, ensure_ascii=False, indent=2)
+        )
+        return system_prompt, user_prompt
+
+    def _execute_investigation_tool(
+        self,
+        tc: ToolCallRequest,
+        state: InvestigationState,
+        session: Any,
+        clean_site: str,
+        clean_run_id: str,
+        out_base: Path,
+        reminded_pending: bool,
+    ) -> tuple[dict[str, Any], bool, bool, Optional[str], str, Optional[str]]:
+        """Execute one Phase 2 tool call.
+
+        Returns: (observation_dict, finished_phase2, updated_reminded_pending, ledger_call_id, status, error_summary)
+        """
+        args = dict(tc.arguments or {})
+        name = tc.name
+
+        if name == "query_data":
+            sql = str(args.get("sql") or "")
+            limit = int(args.get("limit", 200))
+            with session.lock:
+                res = toolkit_query_data(
+                    clean_site,
+                    sql,
+                    limit=limit,
+                    ledger=session.ledger,
+                    store_root=self.store_root,
+                )
+            obs = res.model_dump(mode="json")
+            err = res.error if res.status == "error" else ("truncated=True" if res.truncated else None)
+            return obs, False, reminded_pending, res.call_id, res.status, err
+
+        if name == "calc":
+            with session.lock:
+                res = toolkit_calc(
+                    expression=args.get("expression"),
+                    inputs=args.get("inputs"),
+                    expressions=args.get("expressions"),
+                    ledger=session.ledger,
+                )
+            obs = res.model_dump(mode="json")
+            if res.status == "ok" and isinstance(res.data, dict) and res.data.get("origin") in {"constant_only", "mixed"}:
+                obs["warning"] = (
+                    "Có biểu thức bị gắn origin='constant_only' và sẽ KHÔNG được verify_numbers() chấp nhận; "
+                    "hãy truyền `inputs=[call_id]` khớp đúng số từ ToolLedger."
+                )
+            err = res.error if res.status == "error" else None
+            return obs, False, reminded_pending, res.call_id, res.status, err
+
+        if name == "plot_chart":
+            with session.lock:
+                res = toolkit_plot_chart(
+                    chart_type=args.get("chart_type"),  # type: ignore[arg-type]
+                    title=str(args.get("title") or ""),
+                    site_id=clean_site,
+                    source_call_id=args.get("source_call_id"),
+                    sql=args.get("sql"),
+                    x_field=args.get("x_field"),
+                    y_fields=args.get("y_fields"),
+                    series_field=args.get("series_field"),
+                    split_date=args.get("split_date"),
+                    highlight_x=args.get("highlight_x"),
+                    top_n=args.get("top_n"),
+                    value_format=args.get("value_format", "auto"),
+                    subtitle=args.get("subtitle"),
+                    footnote=args.get("footnote"),
+                    run_id=clean_run_id,
+                    out_dir=str(out_base),
+                    ledger=session.ledger,
+                    store_root=self.store_root,
+                    site_config_path=self.site_config_path,
+                )
+                if res.status == "ok" and isinstance(res.data, dict):
+                    raw_path = res.data.get("chart_path")
+                    rel_path = res.data.get("relative_path")
+                    if raw_path:
+                        cpath = Path(str(raw_path))
+                        if rel_path:
+                            session.chart_paths[str(rel_path).replace("\\", "/")] = cpath
+                        session.chart_paths[cpath.name] = cpath
+                    state.charts_created.append(
+                        {
+                            "call_id": res.call_id,
+                            "chart_type": str(args.get("chart_type") or ""),
+                            "title": str(args.get("title") or ""),
+                            "markdown_embed": str(res.data.get("markdown_embed") or ""),
+                            "chart_path": str(raw_path or ""),
+                        }
+                    )
+            obs = res.model_dump(mode="json")
+            err = res.error if res.status == "error" else None
+            return obs, False, reminded_pending, res.call_id, res.status, err
+
+        if name == "finish_investigation":
+            summary_findings = str(args.get("summary_findings") or "").strip()
+            resolved_items = args.get("resolved_anomalies") or []
+            if isinstance(resolved_items, list):
+                queue_by_id = {a.anomaly_id: a for a in state.anomalies_queue}
+                for item in resolved_items:
+                    if not isinstance(item, dict):
+                        continue
+                    aid = str(item.get("anomaly_id") or "").strip()
+                    st_val = str(item.get("status") or "verified").strip()
+                    if st_val not in {"verified", "dismissed"}:
+                        st_val = "verified"
+                    ev_ids = [str(x) for x in (item.get("evidence_call_ids") or [])]
+                    notes = str(item.get("notes") or "")
+                    if aid in queue_by_id:
+                        queue_by_id[aid].status = st_val  # type: ignore[assignment]
+                        if ev_ids:
+                            queue_by_id[aid].evidence_call_ids = ev_ids
+                        if notes:
+                            queue_by_id[aid].notes = notes
+                    elif aid:
+                        state.anomalies_queue.append(
+                            AnomalyTask(
+                                anomaly_id=aid,
+                                category="ad_hoc",
+                                summary=notes or aid,
+                                status=st_val,  # type: ignore[assignment]
+                                evidence_call_ids=ev_ids,
+                                notes=notes,
+                            )
+                        )
+
+            hyp_items = args.get("hypotheses") or []
+            if isinstance(hyp_items, list):
+                existing_h = {h.hypothesis_id: h for h in state.hypotheses}
+                for h in hyp_items:
+                    if not isinstance(h, dict):
+                        continue
+                    hid = str(h.get("hypothesis_id") or f"h-{len(state.hypotheses) + 1}").strip()
+                    stmt = str(h.get("statement") or "").strip()
+                    if not stmt:
+                        continue
+                    verdict = str(h.get("verdict") or "open").strip()
+                    if verdict not in {"open", "supported", "refuted", "needs_human_confirm"}:
+                        verdict = "open"
+                    rec = HypothesisRecord(
+                        hypothesis_id=hid,
+                        statement=stmt,
+                        supporting_call_ids=[str(x) for x in (h.get("supporting_call_ids") or [])],
+                        counter_evidence_call_ids=[str(x) for x in (h.get("counter_evidence_call_ids") or [])],
+                        verdict=verdict,  # type: ignore[arg-type]
+                    )
+                    if hid in existing_h:
+                        idx = state.hypotheses.index(existing_h[hid])
+                        state.hypotheses[idx] = rec
+                    else:
+                        state.hypotheses.append(rec)
+                        existing_h[hid] = rec
+
+            # Remind once if critical anomalies are still pending and budget permits
+            pending_critical = [
+                a.anomaly_id
+                for a in state.anomalies_queue
+                if a.status == "pending" and a.category in _CRITICAL_ANOMALY_CATEGORIES
+            ]
+            if pending_critical and not reminded_pending and state.turn_count < state.max_turns - 1:
+                return (
+                    {
+                        "status": "pending_anomalies",
+                        "pending_anomaly_ids": pending_critical,
+                        "message": (
+                            f"Vẫn còn bất thường trọng yếu chưa xử lý: {pending_critical}. "
+                            "Hãy kiểm tra thêm hoặc đánh dấu rõ `verified`/`dismissed` kèm lý do rồi gọi `finish_investigation` lại."
+                        ),
+                    },
+                    False,
+                    True,
+                    None,
+                    "needs_confirmation",
+                    f"pending_critical={pending_critical}",
+                )
+
+            state.investigation_summary = summary_findings or "Hoàn tất điều tra Pha 2."
+            return (
+                {"status": "ok", "message": "Đã chốt kết quả điều tra Pha 2."},
+                True,
+                reminded_pending,
+                None,
+                "ok",
+                None,
+            )
+
+        return (
+            {"status": "error", "error": f"Tool không được hỗ trợ trong Pha 2: '{name}'."},
+            False,
+            reminded_pending,
+            None,
+            "error",
+            f"Unsupported tool: {name}",
+        )
+
+    def run(
+        self,
+        site_id: str,
+        a_from: str,
+        a_to: str,
+        b_from: str,
+        b_to: str,
+        *,
+        run_id: Optional[str] = None,
+        out_dir: Union[Path, str] = "out",
+        max_turns: int = 8,
+        max_revisions: int = 2,
+        token_budget: int = 120_000,
+        ingest_dir: Optional[Union[Path, str]] = None,
+        export_docx: bool = True,
+        session_id: Optional[str] = None,
+    ) -> RunOutcome:
+        """Execute full 4-phase bounded agent pipeline and return RunOutcome."""
+        clean_site = ""
+        clean_run_id = ""
+        sid = session_id.strip() if (session_id and session_id.strip()) else f"agent-{uuid4().hex[:8]}"
+
+        try:
+            clean_site = _validate_site_id(site_id)
+            default_run_id = f"{clean_site}_memo_{a_from.replace('-', '')}_{b_to.replace('-', '')}"
+            clean_run_id = _validate_run_id(run_id) if (run_id and run_id.strip()) else _validate_run_id(default_run_id)
+            site_cfg = self._load_site_cfg(clean_site)
+
+            out_base = Path(out_dir)
+            if not out_base.is_absolute():
+                out_base = self.root_dir / out_base
+            run_dir = out_base / clean_run_id
+            audit_dir = run_dir / "audit"
+            audit_dir.mkdir(parents=True, exist_ok=True)
+
+            # Pha 0: Optional safe ingest + isolated session reset
+            if ingest_dir is not None:
+                t0 = time.perf_counter()
+                safe_dir = _resolve_safe_ingest_dir(ingest_dir, self.root_dir)
+                ingest_to_csv(
+                    clean_site,
+                    data_dir=safe_dir,
+                    store_root=self.store_root,
+                    site_config=site_cfg,
+                )
+                ingest_ms = (time.perf_counter() - t0) * 1000.0
+            else:
+                ingest_ms = None
+
+            session = self.session_manager.reset(sid)
+            state = InvestigationState(
+                session_id=sid,
+                site_id=clean_site,
+                run_id=clean_run_id,
+                a_from=a_from,
+                a_to=a_to,
+                b_from=b_from,
+                b_to=b_to,
+                phase="prepare",
+                max_turns=max(1, int(max_turns)),
+                max_revisions=max(0, int(max_revisions)),
+                token_budget=max(1000, int(token_budget)),
+            )
+            if ingest_ms is not None:
+                state.traces.append(
+                    AgentTurnTrace(
+                        phase="prepare",
+                        turn_index=0,
+                        tool_name="ingest_data",
+                        status="ok",
+                        duration_ms=round(ingest_ms, 2),
+                    )
+                )
+
+            # Pha 1: Deterministic preparation (0 LLM tokens)
+            t_prep = time.perf_counter()
+            schema_res = toolkit_get_schema(
+                clean_site,
+                ledger=None,
+                store_root=self.store_root,
+                site_config_path=self.site_config_path,
+            )
+            ctx_res = toolkit_get_site_context(
+                clean_site,
+                ledger=None,
+                site_context_dir=self.site_context_dir,
+                sites_config_dir=(
+                    self.site_config_path.parent if self.site_config_path is not None else None
+                ),
+            )
+            recent_res = toolkit_get_recent_memos(
+                clean_site,
+                limit=2,
+                out_dir=out_base,
+                ledger=None,
+            )
+            with session.lock:
+                snap_res = toolkit_build_weekly_snapshot(
+                    clean_site,
+                    a_from,
+                    a_to,
+                    b_from,
+                    b_to,
+                    ledger=session.ledger,
+                    store_root=self.store_root,
+                    site_config_path=self.site_config_path,
+                )
+            prep_ms = (time.perf_counter() - t_prep) * 1000.0
+            if snap_res.status != "ok" or not isinstance(snap_res.data, dict):
+                raise RuntimeError(f"build_weekly_snapshot thất bại: {snap_res.error}")
+
+            state.snapshot_call_id = snap_res.call_id
+            state.anomalies_queue = _populate_anomalies_queue(snap_res.data)
+            state.traces.append(
+                AgentTurnTrace(
+                    phase="prepare",
+                    turn_index=0,
+                    tool_name="build_weekly_snapshot",
+                    ledger_call_id=snap_res.call_id,
+                    status="ok",
+                    duration_ms=round(prep_ms, 2),
+                )
+            )
+            session.plan_state["phase"] = "prepare"
+            session.plan_state["snapshot_call_id"] = snap_res.call_id
+
+            site_ctx_text = (
+                str(ctx_res.data.get("content") or "")
+                if (ctx_res.status == "ok" and isinstance(ctx_res.data, dict))
+                else ""
+            )
+            recent_memos = (
+                list(recent_res.data.get("memos") or [])
+                if (recent_res.status == "ok" and isinstance(recent_res.data, dict))
+                else []
+            )
+            _ = schema_res  # Verified available in Pha 1
+
+            # Pha 2: Bounded Investigation Loop
+            state.phase = "investigate"
+            session.plan_state["phase"] = "investigate"
+            inv_sys, inv_user = self._build_investigation_prompts(
+                state,
+                site_cfg,
+                site_ctx_text,
+                recent_memos,
+                snap_res.data,
+            )
+            inv_messages: list[dict[str, Any]] = [{"role": "user", "content": inv_user}]
+            reminded_pending = False
+
+            while (
+                state.turn_count < state.max_turns
+                and state.token_usage["total_tokens"] < state.token_budget
+            ):
+                t_turn = time.perf_counter()
+                resp = self.llm_client.chat_with_tools(
+                    inv_messages,
+                    INVESTIGATION_TOOLS,
+                    system_prompt=inv_sys,
+                )
+                turn_ms = (time.perf_counter() - t_turn) * 1000.0
+                turn_tokens = self._add_tokens(state, resp)
+                state.turn_count += 1
+                inv_messages.append(_assistant_msg_dict(resp))
+
+                if not resp.tool_calls:
+                    state.traces.append(
+                        AgentTurnTrace(
+                            phase="investigate",
+                            turn_index=state.turn_count,
+                            tool_name=None,
+                            status="ok",
+                            tokens=turn_tokens,
+                            duration_ms=round(turn_ms, 2),
+                        )
+                    )
+                    if resp.content.strip() and not state.investigation_summary:
+                        state.investigation_summary = resp.content.strip()
+                    break
+
+                finished_phase2 = False
+                for idx, tc in enumerate(resp.tool_calls):
+                    t_tool = time.perf_counter()
+                    obs, done_flag, reminded_pending, ledger_cid, st_val, err_sum = (
+                        self._execute_investigation_tool(
+                            tc,
+                            state,
+                            session,
+                            clean_site,
+                            clean_run_id,
+                            out_base,
+                            reminded_pending,
+                        )
+                    )
+                    tool_ms = (time.perf_counter() - t_tool) * 1000.0
+                    state.traces.append(
+                        AgentTurnTrace(
+                            phase="investigate",
+                            turn_index=state.turn_count,
+                            tool_name=tc.name,
+                            tool_call_id=tc.id,
+                            ledger_call_id=ledger_cid,
+                            status=st_val,
+                            error_summary=redact_secrets(err_sum) if err_sum else None,
+                            tokens=turn_tokens if idx == 0 else 0,
+                            duration_ms=round(turn_ms + tool_ms if idx == 0 else tool_ms, 2),
+                        )
+                    )
+                    inv_messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "name": tc.name,
+                            "content": json.dumps(obs, ensure_ascii=False),
+                        }
+                    )
+                    if done_flag:
+                        finished_phase2 = True
+
+                if finished_phase2:
+                    break
+
+            # Pha 3: Executive Synthesis & Hard-Gate Self-Repair Loop
+            state.phase = "synthesize"
+            session.plan_state["phase"] = "synthesize"
+            synth_sys, synth_user = self._build_synthesis_prompts(
+                state,
+                site_cfg,
+                snap_res.data,
+            )
+            synth_messages: list[dict[str, Any]] = [{"role": "user", "content": synth_user}]
+            draft_paths: list[str] = []
+
+            ledger_path = audit_dir / "tool_ledger.json"
+            check_path = audit_dir / "memo_numbers_check.json"
+            style_check_path = audit_dir / "memo_style_check.json"
+            pub_status_path = audit_dir / "publication_status.json"
+            trace_path = audit_dir / "agent_trace.json"
+
+            retention_labels = []
+            for box in site_cfg.registry.boxes:
+                if box.exit_semantics == "retention_proxy":
+                    retention_labels.append(box.box_id)
+                    retention_labels.append(box.display_name)
+                    if box.short_name:
+                        retention_labels.append(box.short_name)
+
+            for attempt_idx in range(state.max_revisions + 1):
+                if state.token_usage["total_tokens"] >= state.token_budget:
+                    break
+
+                state.phase = "synthesize"
+                draft_text = ""
+                for _helper_step in range(3):
+                    t_syn = time.perf_counter()
+                    resp = self.llm_client.chat_with_tools(
+                        synth_messages,
+                        SYNTHESIS_TOOLS,
+                        system_prompt=synth_sys,
+                    )
+                    syn_ms = (time.perf_counter() - t_syn) * 1000.0
+                    syn_tokens = self._add_tokens(state, resp)
+                    synth_messages.append(_assistant_msg_dict(resp))
+
+                    if resp.tool_calls:
+                        for idx, tc in enumerate(resp.tool_calls):
+                            if tc.name == "calc":
+                                with session.lock:
+                                    c_res = toolkit_calc(
+                                        expression=tc.arguments.get("expression"),
+                                        inputs=tc.arguments.get("inputs"),
+                                        expressions=tc.arguments.get("expressions"),
+                                        ledger=session.ledger,
+                                    )
+                                obs = c_res.model_dump(mode="json")
+                                l_cid = c_res.call_id
+                                st_v = c_res.status
+                                err_s = c_res.error
+                            else:
+                                obs = {"status": "error", "error": f"Chỉ hỗ trợ `calc` trong Pha 3, không hỗ trợ '{tc.name}'."}
+                                l_cid = None
+                                st_v = "error"
+                                err_s = obs["error"]
+                            state.traces.append(
+                                AgentTurnTrace(
+                                    phase="synthesize",
+                                    turn_index=attempt_idx + 1,
+                                    tool_name=tc.name,
+                                    tool_call_id=tc.id,
+                                    ledger_call_id=l_cid,
+                                    status=st_v,
+                                    error_summary=redact_secrets(err_s) if err_s else None,
+                                    tokens=syn_tokens if idx == 0 else 0,
+                                    duration_ms=round(syn_ms, 2) if idx == 0 else 0.0,
+                                )
+                            )
+                            synth_messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": tc.id,
+                                    "name": tc.name,
+                                    "content": json.dumps(obs, ensure_ascii=False),
+                                }
+                            )
+                        continue
+
+                    state.traces.append(
+                        AgentTurnTrace(
+                            phase="synthesize",
+                            turn_index=attempt_idx + 1,
+                            tool_name=None,
+                            status="ok",
+                            tokens=syn_tokens,
+                            duration_ms=round(syn_ms, 2),
+                        )
+                    )
+                    draft_text = resp.content.strip()
+                    break
+
+                candidate_md = assemble_memo_markdown(draft_text, snap_res.data)
+
+                # Hard Gate verification
+                state.phase = "verify"
+                t_ver = time.perf_counter()
+                with session.lock:
+                    session.ledger.save(ledger_path)
+                    style_report = lint_executive(
+                        candidate_md,
+                        site_cfg=site_cfg,
+                        output_path=style_check_path,
+                    )
+                    check_report = verify_numbers(
+                        candidate_md,
+                        session.ledger,
+                        site_cfg=site_cfg,
+                        output_path=check_path,
+                        strict=False,
+                    )
+                    chart_map = dict(session.chart_paths)
+                ver_ms = (time.perf_counter() - t_ver) * 1000.0
+
+                gate_passed = (
+                    bool(candidate_md.strip())
+                    and bool(check_report["ok"])
+                    and bool(style_report["ok"])
+                )
+
+                if gate_passed:
+                    state.traces.append(
+                        AgentTurnTrace(
+                            phase="verify",
+                            turn_index=attempt_idx + 1,
+                            tool_name="save_memo_gate",
+                            status="ok",
+                            duration_ms=round(ver_ms, 2),
+                        )
+                    )
+                    # Pha 4: Publish & Audit Trace
+                    _copy_referenced_charts(candidate_md, chart_map, run_dir)
+                    memo_md_path = run_dir / "memo.md"
+                    memo_md_path.write_text(candidate_md, encoding="utf-8")
+
+                    memo_docx_path: Optional[str] = None
+                    if export_docx:
+                        docx_out = render_memo_docx(
+                            candidate_md,
+                            run_dir / "memo.docx",
+                            base_dir=run_dir,
+                            root_dir=self.root_dir,
+                            strip_audit_refs=True,
+                            site_display_name=site_cfg.metadata.site_display_name,
+                            retention_box_labels=retention_labels or None,
+                        )
+                        memo_docx_path = str(docx_out)
+
+                    published_at = datetime.now(timezone.utc).isoformat()
+                    pub_payload = {
+                        "site_id": clean_site,
+                        "run_id": clean_run_id,
+                        "status": "VERIFIED",
+                        "gate_passed": True,
+                        "force_export": False,
+                        "numbers_ok": True,
+                        "style_ok": True,
+                        "recorded_at": published_at,
+                    }
+                    pub_status_path.write_text(
+                        json.dumps(pub_payload, ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+
+                    run_summary_path = audit_dir / "run_summary.json"
+                    write_run_summary(
+                        candidate_md,
+                        run_summary_path,
+                        site_id=clean_site,
+                        run_id=clean_run_id,
+                        published_at=published_at,
+                    )
+
+                    state.phase = "published"
+                    session.plan_state["phase"] = "published"
+                    _save_agent_trace(state, trace_path)
+                    return RunOutcome(
+                        status="published",
+                        exit_code=0,
+                        site_id=clean_site,
+                        run_id=clean_run_id,
+                        session_id=sid,
+                        memo_md_path=str(memo_md_path),
+                        memo_docx_path=memo_docx_path,
+                        agent_trace_path=str(trace_path),
+                        run_summary_path=str(run_summary_path),
+                        tool_ledger_path=str(ledger_path),
+                        draft_paths=draft_paths,
+                        state=state,
+                    )
+
+                # Hard Gate FAILED -> write draft_v{k}.md ONLY, never memo.md / memo.docx
+                draft_num = attempt_idx + 1
+                draft_path = audit_dir / f"draft_v{draft_num}.md"
+                draft_path.write_text(candidate_md, encoding="utf-8")
+                draft_paths.append(str(draft_path))
+
+                err_summary = (
+                    f"unmatched={len(check_report.get('unmatched') or [])}, "
+                    f"semantic={len(check_report.get('semantic_mismatches') or [])}, "
+                    f"style={len(style_report.get('warnings') or [])}"
+                )
+                state.traces.append(
+                    AgentTurnTrace(
+                        phase="verify",
+                        turn_index=draft_num,
+                        tool_name="save_memo_gate",
+                        status="needs_revision",
+                        error_summary=err_summary,
+                        duration_ms=round(ver_ms, 2),
+                    )
+                )
+
+                if state.revision_count < state.max_revisions:
+                    state.revision_count += 1
+                    feedback = {
+                        "status": "needs_revision",
+                        "attempt": draft_num,
+                        "max_revisions": state.max_revisions,
+                        "unmatched_numbers": check_report.get("unmatched") or [],
+                        "semantic_mismatches": check_report.get("semantic_mismatches") or [],
+                        "style_warnings": style_report.get("warnings") or [],
+                        "instruction": (
+                            "Bản nháp bị chặn bởi Hard Gate (chưa xuất memo.docx). "
+                            "Hãy sửa triệt để toàn bộ số sai/sai ngữ nghĩa bảng và cảnh báo lint trên. "
+                            "Có thể gọi `calc(inputs=[...])` nếu thiếu phép tính phái sinh hợp lệ (CẤM gọi `calc` hằng số giả `constant_only`). "
+                            "Trả về toàn văn Markdown đã sửa."
+                        ),
+                    }
+                    synth_messages.append(
+                        {
+                            "role": "user",
+                            "content": json.dumps(feedback, ensure_ascii=False, indent=2),
+                        }
+                    )
+                else:
+                    break
+
+            # Exhausted revisions -> Escalate cleanly to needs_human_review (NO memo.md / memo.docx)
+            state.phase = "needs_human_review"
+            session.plan_state["phase"] = "needs_human_review"
+            _save_agent_trace(state, trace_path)
+            return RunOutcome(
+                status="needs_human_review",
+                exit_code=2,
+                site_id=clean_site,
+                run_id=clean_run_id,
+                session_id=sid,
+                memo_md_path=None,
+                memo_docx_path=None,
+                agent_trace_path=str(trace_path),
+                run_summary_path=None,
+                tool_ledger_path=str(ledger_path) if ledger_path.exists() else None,
+                draft_paths=draft_paths,
+                state=state,
+            )
+
+        except Exception as exc:
+            safe_err = redact_secrets(str(exc))
+            return RunOutcome(
+                status="error",
+                exit_code=1,
+                site_id=clean_site or str(site_id),
+                run_id=clean_run_id or str(run_id or ""),
+                session_id=sid,
+                error=safe_err,
+            )
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="report-agent-run",
+        description="Chạy Bounded Analyst Agent Cấp 4 độc lập (không cần IDE/MCP Host).",
+    )
+    parser.add_argument("--site", required=True, help="Mã site (vd: thanhnien).")
+    parser.add_argument("--a-from", required=True, help="Ngày bắt đầu kỳ A (YYYY-MM-DD).")
+    parser.add_argument("--a-to", required=True, help="Ngày kết thúc kỳ A (YYYY-MM-DD).")
+    parser.add_argument("--b-from", required=True, help="Ngày bắt đầu kỳ B (YYYY-MM-DD).")
+    parser.add_argument("--b-to", required=True, help="Ngày kết thúc kỳ B (YYYY-MM-DD).")
+    parser.add_argument("--run-id", default=None, help="Tên thư mục kỳ chạy tùy chọn.")
+    parser.add_argument("--out-dir", default="out", help="Thư mục đầu ra (mặc định: out).")
+    parser.add_argument("--max-turns", type=int, default=8, help="Số lượt điều tra tối đa Pha 2 (mặc định: 8).")
+    parser.add_argument("--max-revisions", type=int, default=2, help="Số vòng tự sửa tối đa Pha 3 (mặc định: 2).")
+    parser.add_argument("--token-budget", type=int, default=120_000, help="Ngân sách token tối đa.")
+    parser.add_argument("--ingest-dir", default=None, help="Thư mục dữ liệu thô trong data/ để nạp trước khi chạy.")
+    parser.add_argument("--no-docx", action="store_true", help="Chỉ xuất memo.md, không render memo.docx.")
+    return parser
+
+
+def main(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    llm_client: Optional[BaseLLMClient] = None,
+) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    try:
+        client = llm_client if llm_client is not None else create_llm_client_from_env()
+        runner = AnalystAgentRunner(client)
+        outcome = runner.run(
+            site_id=args.site,
+            a_from=args.a_from,
+            a_to=args.a_to,
+            b_from=args.b_from,
+            b_to=args.b_to,
+            run_id=args.run_id,
+            out_dir=args.out_dir,
+            max_turns=args.max_turns,
+            max_revisions=args.max_revisions,
+            token_budget=args.token_budget,
+            ingest_dir=args.ingest_dir,
+            export_docx=not bool(args.no_docx),
+        )
+    except Exception as exc:
+        err_payload = {"status": "error", "exit_code": 1, "error": redact_secrets(str(exc))}
+        print(json.dumps(err_payload, ensure_ascii=False, indent=2), file=sys.stderr)
+        return 1
+
+    summary = outcome.model_dump(mode="json", exclude={"state"})
+    print(redact_secrets(json.dumps(summary, ensure_ascii=False, indent=2)))
+    return int(outcome.exit_code)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

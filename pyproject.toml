@@ -16,8 +16,16 @@ dependencies = [
     "duckdb>=1.1,<2.0",
 ]
 
+[project.optional-dependencies]
+agent = [
+    "openai>=1.50",
+    "anthropic>=0.40",
+    "google-genai>=1.0",
+]
+
 [project.scripts]
 report-agent-mcp = "report_agent.mcp_server:main"
+report-agent-run = "report_agent.agent.runner:main"
 
 [dependency-groups]
 dev = [
