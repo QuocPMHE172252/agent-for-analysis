@@ -16,6 +16,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 
+import yaml
 from mcp.server.fastmcp import Context, FastMCP
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
@@ -28,19 +29,27 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 from report_agent.data.local_provider import load_site_config
+from report_agent.data.raw_inspector import inspect_unstructured_files
 from report_agent.memo import (
     evaluate_and_publish_memo,
     get_recent_memos as toolkit_get_recent_memos,
 )
 from report_agent.memo.publish import DEFAULT_MAX_SAVE_ATTEMPTS
+from report_agent.schemas import RawTransformSpec
 from report_agent.session import (
     DEFAULT_SESSION_ID,
     DEFAULT_SESSION_TTL_SECONDS,
     SessionManager,
     SessionState,
 )
-from report_agent.store.ingest import ingest_to_csv
+from report_agent.store.ingest import (
+    _validate_path_within_root,
+    _validate_site_id as _validate_site_slug,
+    ingest_to_csv,
+)
 from report_agent.store.repository import get_coverage as store_get_coverage
+from report_agent.store.scaffold import build_scaffold_config_dict
+from report_agent.store.transform import execute_transform, preview_transform
 from report_agent.toolkit import (
     ToolLedger,
     build_weekly_snapshot as toolkit_build_weekly_snapshot,
@@ -614,10 +623,192 @@ def ingest_data(
             box_files=safe_box,
             store_root=_DEFAULT_STORE_ROOT,
             allowed_data_root=ROOT_DIR / "data",
+            auto_apply_transform=True,
         )
         return {
             "status": "ok",
             **report.model_dump(mode="json"),
+        }
+
+    try:
+        return _run_with_stderr_stdout(_impl)
+    except (FileNotFoundError, ValueError) as exc:
+        return _error_payload(exc)
+
+
+@mcp.tool()
+def inspect_raw_files(
+    data_dir: Optional[str] = None,
+    files: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Khảo sát cấu trúc file thô (.xlsx/.csv) trong data/ không đòi hỏi schema chuẩn (trả header, kiểu cột, distinct values, min/max, 5 dòng mẫu)."""
+
+    def _impl() -> dict[str, Any]:
+        allowed_root = (ROOT_DIR / "data").resolve()
+        safe_dir = _resolve_safe_data_path(data_dir) if data_dir is not None else None
+        result = inspect_unstructured_files(
+            data_root=allowed_root,
+            data_dir=safe_dir,
+            files=files,
+        )
+        return {
+            "status": "ok",
+            **result,
+        }
+
+    try:
+        return _run_with_stderr_stdout(_impl)
+    except (FileNotFoundError, ValueError) as exc:
+        return _error_payload(exc)
+
+
+@mcp.tool()
+def preview_raw_transform(
+    spec_dict: dict[str, Any],
+    site_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Chạy thử (dry-run) đặc tả RawTransformSpec và trả về 5 dòng mẫu sau biến đổi, lỗi/cảnh báo hậu điều kiện và báo cáo đối soát."""
+
+    def _impl() -> dict[str, Any]:
+        if not isinstance(spec_dict, dict):
+            raise ValueError("spec_dict phải là object/dict JSON hợp lệ.")
+        payload = dict(spec_dict)
+        if site_id is not None and str(site_id).strip():
+            clean_site = _validate_site_slug(str(site_id))
+            payload.setdefault("site_id", clean_site)
+            if str(payload["site_id"]).strip() != clean_site:
+                raise ValueError(
+                    f"site_id ('{clean_site}') không khớp với spec_dict['site_id'] ('{payload['site_id']}')."
+                )
+        elif "site_id" not in payload or not str(payload.get("site_id", "")).strip():
+            clean_site = _validate_site_slug(_resolve_site_id(None))
+            payload["site_id"] = clean_site
+        else:
+            clean_site = _validate_site_slug(str(payload["site_id"]))
+            payload["site_id"] = clean_site
+
+        spec = RawTransformSpec.model_validate(payload)
+        sites_root = (ROOT_DIR / "knowledge" / "sites").resolve()
+        site_yaml_path = _validate_path_within_root(
+            sites_root / f"{clean_site}.yaml",
+            sites_root,
+            label="site config",
+        )
+        site_cfg = load_site_config(site_yaml_path) if site_yaml_path.exists() else None
+
+        allowed_root = (ROOT_DIR / "data").resolve()
+        report = preview_transform(spec, data_root=allowed_root, site_cfg=site_cfg)
+        return {
+            "status": "ok" if report.ok else "fail",
+            **report.to_dict(),
+        }
+
+    try:
+        return _run_with_stderr_stdout(_impl)
+    except (FileNotFoundError, ValueError) as exc:
+        return _error_payload(exc)
+
+
+@mcp.tool()
+def apply_raw_transform(
+    site_id: str,
+    spec_dict: dict[str, Any],
+    save_recipe: bool = True,
+    scaffold_site_if_missing: bool = False,
+    detail_pattern: Optional[str] = None,
+    auto_ingest: bool = True,
+    stage_debug_csv: bool = False,
+) -> dict[str, Any]:
+    """Áp dụng RawTransformSpec: chặn nếu preview FAIL, lưu recipe knowledge/transforms/<site_id>.yaml, tùy chọn scaffold site mới và nạp vào data/store/<site_id>/."""
+
+    def _impl() -> dict[str, Any]:
+        clean_site = _validate_site_slug(site_id)
+        if not isinstance(spec_dict, dict):
+            raise ValueError("spec_dict phải là object/dict JSON hợp lệ.")
+        payload = dict(spec_dict)
+        payload.setdefault("site_id", clean_site)
+        if str(payload["site_id"]).strip() != clean_site:
+            raise ValueError(
+                f"site_id ('{clean_site}') không khớp với spec_dict['site_id'] ('{payload['site_id']}')."
+            )
+        payload["site_id"] = clean_site
+        spec = RawTransformSpec.model_validate(payload)
+
+        sites_root = (ROOT_DIR / "knowledge" / "sites").resolve()
+        site_yaml_path = _validate_path_within_root(
+            sites_root / f"{clean_site}.yaml",
+            sites_root,
+            label="site config",
+        )
+        existing_site_cfg = load_site_config(site_yaml_path) if site_yaml_path.exists() else None
+
+        allowed_root = (ROOT_DIR / "data").resolve()
+        tx_result = execute_transform(spec, data_root=allowed_root, site_cfg=existing_site_cfg)
+        if not tx_result.report.ok:
+            return {
+                "status": "error",
+                "error_type": "TransformValidationError",
+                "message": (
+                    f"Chặn apply_raw_transform cho '{clean_site}' vì preview không đạt: "
+                    + "; ".join(tx_result.report.errors or ["reconciliation failed"])
+                ),
+                "details": tx_result.report.to_dict(),
+            }
+
+        recipe_path_str: Optional[str] = None
+        if save_recipe:
+            transforms_root = (ROOT_DIR / "knowledge" / "transforms").resolve()
+            recipe_path = _validate_path_within_root(
+                transforms_root / f"{clean_site}.yaml",
+                transforms_root,
+                label="transform recipe",
+            )
+            transforms_root.mkdir(parents=True, exist_ok=True)
+            recipe_yaml = yaml.safe_dump(
+                spec.model_dump(mode="json"),
+                allow_unicode=True,
+                sort_keys=False,
+            )
+            recipe_path.write_text(recipe_yaml, encoding="utf-8")
+            recipe_path_str = str(recipe_path)
+
+        scaffolded_site_path_str: Optional[str] = None
+        if scaffold_site_if_missing and not site_yaml_path.exists():
+            cfg_dict = build_scaffold_config_dict(
+                clean_site,
+                website_df=tx_result.website_df,
+                box_df=tx_result.box_df,
+                detail_pattern_override=detail_pattern,
+                transform_spec=spec,
+            )
+            sites_root.mkdir(parents=True, exist_ok=True)
+            site_yaml_text = yaml.safe_dump(
+                cfg_dict,
+                allow_unicode=True,
+                sort_keys=False,
+            )
+            site_yaml_path.write_text(site_yaml_text, encoding="utf-8")
+            scaffolded_site_path_str = str(site_yaml_path)
+
+        ingest_report_dict: Optional[dict[str, Any]] = None
+        if auto_ingest:
+            ingest_report = ingest_to_csv(
+                clean_site,
+                store_root=_DEFAULT_STORE_ROOT,
+                site_config_path=site_yaml_path,
+                allowed_data_root=allowed_root,
+                transform_spec=spec,
+                stage_debug_csv=stage_debug_csv,
+            )
+            ingest_report_dict = ingest_report.model_dump(mode="json")
+
+        return {
+            "status": "ok",
+            "site_id": clean_site,
+            "recipe_path": recipe_path_str,
+            "scaffolded_site_yaml": scaffolded_site_path_str,
+            "preview": tx_result.report.to_dict(),
+            "ingest": ingest_report_dict,
         }
 
     try:
@@ -894,6 +1085,54 @@ def weekly_analyst_memo(
         f"{playbook_text}\n\n"
         "---\n\n"
         f"{site_ctx_text}"
+    )
+
+
+@mcp.prompt()
+def transform_raw_data(
+    site_id: Optional[str] = None,
+    data_dir: str = "",
+    user_goal: str = "",
+) -> str:
+    """Hướng dẫn quy trình 4 bước chuẩn hóa file export thô bằng RawTransformSpec và nạp vào kho chuẩn."""
+    if site_id is not None and str(site_id).strip():
+        clean_site = _validate_site_slug(str(site_id))
+        site_label = f"`{clean_site}`"
+    else:
+        clean_site = ""
+        site_label = "(site mới hoặc hiện có — xác nhận `site_id` dạng slug chữ thường với người dùng)"
+
+    dir_clause = (
+        f"trong thư mục `{data_dir.strip()}`"
+        if data_dir.strip()
+        else "trong thư mục `data/`"
+    )
+    goal_clause = (
+        f"\n**Yêu cầu người dùng:** {user_goal.strip()}\n"
+        if user_goal.strip()
+        else ""
+    )
+
+    return (
+        f"Bạn là Data Engineering Agent chuẩn hóa dữ liệu thô cho site {site_label} {dir_clause}."
+        f"{goal_clause}\n\n"
+        "Hãy thực hiện đúng **4 bước bắt buộc** sau (tuyệt đối KHÔNG tự sửa dữ liệu từng dòng bằng LLM, KHÔNG sinh code Python tự do):\n"
+        "1. **Khảo sát file thô:** Gọi `inspect_raw_files(data_dir=..., files=...)` trước để đọc tên sheet, dòng header gợi ý, "
+        "tên cột gốc, `distinct_values`, `numeric_stats` (`min`/`max`/`p50`) và 5 dòng mẫu. Tuyệt đối không đoán tên cột.\n"
+        "2. **Dựng `RawTransformSpec`:** Đối chiếu hồ sơ cột với yêu cầu người dùng để xây dựng `spec_dict` gồm:\n"
+        "   - `source` (`files`, `sheet_name`, `header_row`, `delimiter`)\n"
+        "   - `filters` (chỉ biểu thức SQL an toàn không chứa subquery)\n"
+        "   - `column_map` (chiều nhất quán `cột_gốc -> cột_chuẩn`)\n"
+        "   - `value_maps` (chuẩn hóa `Type` về `pc`/`mob`/`others`)\n"
+        "   - `computed_columns` (ví dụ scale `Exit View Rate` từ 0–100 về `[0..1]`)\n"
+        "   - `defaults` (gán `Domain` tĩnh nếu file thiếu cột `Domain`) và `aggregate` (nếu cần gộp dữ liệu theo giờ về ngày).\n"
+        "3. **Chạy thử & kiểm soát an toàn:** Gọi `preview_raw_transform(spec_dict=..., site_id=...)`:\n"
+        "   - Nếu `status != 'ok'`, có lỗi hậu điều kiện, tỷ lệ dòng bị loại **`dropped_pct > 10%`**, "
+        "hoặc chưa rõ quy ước `detail_pattern` của báo mới → **DỪNG LẠI**, trình bày bảng đối soát + 5 dòng mẫu và hỏi người dùng xác nhận.\n"
+        "   - Nếu sạch 100% và khớp ý định → sang bước 4.\n"
+        "4. **Áp dụng & xác nhận kho dữ liệu:** Gọi `apply_raw_transform(site_id=..., spec_dict=..., save_recipe=True, scaffold_site_if_missing=..., detail_pattern=..., auto_ingest=True)` "
+        "(lưu ý: không ghi đè `knowledge/sites/<site_id>.yaml` đã tồn tại), sau đó gọi `get_schema(site_id=..., reset_ledger=True)` "
+        "để xác nhận kho dữ liệu mới đã sẵn sàng phân tích."
     )
 
 

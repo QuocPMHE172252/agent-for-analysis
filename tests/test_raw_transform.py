@@ -709,3 +709,159 @@ def test_step3_rerun_week2_deterministic_no_staged_dir(tmp_path: Path) -> None:
     template_spec = RawTransformSpec.model_validate(yaml.safe_load(template_path.read_text(encoding="utf-8")))
     assert template_spec.site_id == "example_site"
 
+
+# ---------------------------------------------------------------------------
+# Step 4 (P1/P2): End-to-End MCP Pipeline (apply_raw_transform -> snapshot -> chart -> memo)
+# ---------------------------------------------------------------------------
+
+
+def test_case5_e2e_mcp_apply_transform_to_verified_memo(monkeypatch, tmp_path: Path) -> None:
+    """Case 5 E2E: new site in tmp_path via apply_raw_transform -> build_weekly_snapshot -> plot_chart -> save_memo."""
+    from datetime import date, timedelta
+
+    from report_agent import mcp_server
+    from report_agent.data import local_provider
+    from report_agent.toolkit import compare as toolkit_compare
+    from report_agent.toolkit import query as toolkit_query
+
+    # Isolate ROOT_DIR and store root to tmp_path so repo files are never touched
+    data_root = tmp_path / "data"
+    site_dir = data_root / "newbaoe2e"
+    site_dir.mkdir(parents=True)
+    store_root = data_root / "store"
+    out_dir = tmp_path / "out"
+    (tmp_path / "knowledge" / "sites").mkdir(parents=True)
+    (tmp_path / "knowledge" / "transforms").mkdir(parents=True)
+
+    monkeypatch.setattr(mcp_server, "ROOT_DIR", tmp_path)
+    monkeypatch.setattr(mcp_server, "_DEFAULT_STORE_ROOT", store_root)
+    monkeypatch.setattr(local_provider, "ROOT_DIR", tmp_path, raising=False)
+    monkeypatch.setattr(toolkit_compare, "_DEFAULT_SITES_DIR", tmp_path / "knowledge" / "sites")
+    monkeypatch.setattr(toolkit_query, "ROOT_DIR", tmp_path, raising=False)
+
+    # Create 14 days of non-standard export data (W1: Dec 1-7, W2: Dec 8-14)
+    start = date(2026, 12, 1)
+    dates = [(start + timedelta(days=i)).isoformat() for i in range(14)]
+    xlsx_path = site_dir / "partner_export.xlsx"
+    _write_custom_partner_xlsx(xlsx_path, dates, pv_base=10000.0, view_base=5000.0)
+
+    # 1. inspect_raw_files
+    insp = mcp_server.inspect_raw_files(data_dir="data/newbaoe2e")
+    assert insp["status"] == "ok", insp
+    assert insp["file_count"] == 1
+    assert len(insp["profiles"]) == 2
+
+    spec_dict = {
+        "site_id": "newbaoe2e",
+        "version": 1,
+        "description": "E2E test site",
+        "website": {
+            "source": {
+                "files": ["newbaoe2e/partner_export.xlsx"],
+                "sheet_name": "WebOverview",
+                "header_row": 2,
+            },
+            "column_map": {
+                "Ngay": "Date",
+                "Nen tang": "Type",
+                "Nguoi dung": "Total User",
+                "Luot xem": "Pageview",
+                "Thoi luong": "Duration",
+            },
+            "value_maps": {"Type": {"Desktop": "pc", "Mobile Web": "mob"}},
+            "defaults": {"Domain": "newbaoe2e.vn"},
+        },
+        "box_rec": {
+            "source": {
+                "files": ["newbaoe2e/partner_export.xlsx"],
+                "sheet_name": "BoxOverview",
+                "header_row": 2,
+            },
+            "column_map": {
+                "Ngay": "Date",
+                "Ten box": "Box Name",
+                "Nen tang": "Type",
+                "Xem": "Total View",
+                "User Xem": "Total User View",
+                "Click": "Total Click",
+                "User Click": "Total User Click",
+                "Exit Pct": "Exit View Rate",
+                "Depth": "Click Depth Avg",
+            },
+            "value_maps": {"Type": {"Desktop": "pc", "Mobile Web": "mob"}},
+            "computed_columns": [
+                {"target_col": "Exit View Rate", "expr": '"Exit View Rate" / 100.0'}
+            ],
+            "defaults": {"Domain": "newbaoe2e.vn"},
+        },
+    }
+
+    # 2. preview_raw_transform
+    prev = mcp_server.preview_raw_transform(spec_dict=spec_dict, site_id="newbaoe2e")
+    assert prev["status"] == "ok", prev
+    assert prev["ok"] is True
+
+    # 3. apply_raw_transform (saves recipe + scaffolds site yaml + ingests to store)
+    applied = mcp_server.apply_raw_transform(
+        site_id="newbaoe2e",
+        spec_dict=spec_dict,
+        save_recipe=True,
+        scaffold_site_if_missing=True,
+        detail_pattern="^(?:news_.*|article_.*)$",
+        auto_ingest=True,
+        stage_debug_csv=False,
+    )
+    assert applied["status"] == "ok", applied
+    assert Path(applied["recipe_path"]).exists()
+    assert Path(applied["scaffolded_site_yaml"]).exists()
+    assert applied["ingest"]["transform_applied"] is True
+    assert applied["ingest"]["unmapped_box_names"] == []
+
+    # 4. get_schema(reset_ledger=True) -> build_weekly_snapshot -> plot_chart -> save_memo
+    sid = "pytest-case5-e2e"
+    schema_res = mcp_server.get_schema(site_id="newbaoe2e", reset_ledger=True, session_id=sid)
+    assert schema_res["status"] == "ok", schema_res
+
+    snap_res = mcp_server.build_weekly_snapshot(
+        site_id="newbaoe2e",
+        a_from="2026-12-01",
+        a_to="2026-12-07",
+        b_from="2026-12-08",
+        b_to="2026-12-14",
+        session_id=sid,
+    )
+    assert snap_res["status"] == "ok", snap_res
+
+    chart_res = mcp_server.plot_chart(
+        chart_type="line_trend",
+        title="Xu hướng lượt xem theo ngày của site mới",
+        site_id="newbaoe2e",
+        sql="SELECT date, SUM(views) AS total_views FROM box_daily GROUP BY date ORDER BY date",
+        x_field="date",
+        y_fields=["total_views"],
+        run_id="newbaoe2e_memo_test",
+        out_dir=str(out_dir),
+        session_id=sid,
+    )
+    assert chart_res["status"] == "ok", chart_res
+    embed = chart_res["data"]["markdown_embed"]
+
+    memo_md = (
+        "# Weekly Analyst Memo\n\n"
+        "Dữ liệu site mới đã được chuẩn hóa và nạp thành công từ file thô.\n\n"
+        f"{embed}\n"
+    )
+    save_res = mcp_server.save_memo(
+        markdown=memo_md,
+        site_id="newbaoe2e",
+        run_id="newbaoe2e_memo_test",
+        export_docx=True,
+        out_dir=str(out_dir),
+        session_id=sid,
+    )
+    assert save_res["status"] == "ok", save_res
+    assert save_res["export_quality_flag"] == "VERIFIED"
+    assert save_res["verify_numbers"]["ok"] is True
+    assert Path(save_res["memo_md_path"]).exists()
+    assert Path(save_res["memo_docx_path"]).exists()
+

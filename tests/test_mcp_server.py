@@ -138,19 +138,25 @@ def test_stdio_subprocess_jsonrpc_smoke(tmp_path: Path):
             "calc",
             "build_weekly_snapshot",
             "ingest_data",
+            "inspect_raw_files",
+            "preview_raw_transform",
+            "apply_raw_transform",
             "get_recent_memos",
             "get_site_context",
             "plot_chart",
             "save_memo",
         }
+        assert len(tool_names) == 15
         # Context parameter must never leak into public MCP tool schemas
         for tool in tools:
             props = tool.get("inputSchema", {}).get("properties", {})
             assert "ctx" not in props, f"Internal Context parameter leaked into tool {tool['name']}"
             if tool["name"] == "plot_chart":
                 assert len(props) == 17
+            if tool["name"] == "apply_raw_transform":
+                assert "overwrite_site_yaml" not in props
 
-        # 4. prompts/list must expose weekly_analyst_memo
+        # 4. prompts/list must expose weekly_analyst_memo and transform_raw_data
         proc.stdin.write(
             json.dumps({"jsonrpc": "2.0", "id": 3, "method": "prompts/list", "params": {}}) + "\n"
         )
@@ -159,7 +165,8 @@ def test_stdio_subprocess_jsonrpc_smoke(tmp_path: Path):
         prompts_resp = json.loads(prompts_line)
         assert prompts_resp["id"] == 3
         prompt_names = {p["name"] for p in prompts_resp["result"]["prompts"]}
-        assert prompt_names == {"weekly_analyst_memo"}
+        assert prompt_names == {"weekly_analyst_memo", "transform_raw_data"}
+        assert len(prompt_names) == 2
     finally:
         proc.stdin.close()
         proc.wait(timeout=15)
@@ -345,6 +352,7 @@ def test_mcp_no_hardcoded_site_id_and_env_default_override(monkeypatch, tmp_path
             a_from="2026-11-02", a_to="2026-11-08", b_from="2026-11-09", b_to="2026-11-15"
         ),
         mcp_server.ingest_data(data_dir="data/golden"),
+        mcp_server.preview_raw_transform(spec_dict={"site_id": ""}),
         mcp_server.get_recent_memos(out_dir=str(tmp_path)),
         mcp_server.get_site_context(),
         mcp_server.plot_chart(
