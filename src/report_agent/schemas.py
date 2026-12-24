@@ -989,3 +989,7 @@ class RunManifest(BaseModel):
     fallback_sections: list[str] = Field(default_factory=list)
     token_usage: dict[str, int] = Field(default_factory=dict)
     qa_summary: dict[str, Any] = Field(default_factory=dict)
+
+
+from report_agent.store.transform_schemas import AggregateSpec, ComputedColumnRule, RawTransformSpec, TableSourceSpec, TableTransformSpec  # noqa: E402, F401
+
