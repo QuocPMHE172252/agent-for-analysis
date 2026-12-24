@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import pandas as pd
 from pydantic import BaseModel, ConfigDict
@@ -188,6 +188,8 @@ class IngestReport(BaseModel):
     date_min: Optional[str] = None
     date_max: Optional[str] = None
     source_files: list[str] = []
+    transform_applied: bool = False
+    reconciliation_summary: Optional[dict[str, Any]] = None
 
 
 class StoreCoverage(BaseModel):

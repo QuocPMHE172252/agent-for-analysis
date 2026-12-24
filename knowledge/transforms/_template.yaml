@@ -1,0 +1,129 @@
+# Mẫu RawTransformSpec cho một đầu báo mới
+# Sao chép file này thành knowledge/transforms/<site_id>.yaml và điều chỉnh theo hồ sơ inspect_raw_files.
+# Lưu ý:
+#   - schema sử dụng extra="forbid" (chỉ dùng đúng các khóa bên dưới).
+#   - column_map đi theo 1 chiều: "<tên_cột_gốc>": "<tên_cột_chuẩn>".
+#   - Không dùng eval/exec; filters & computed_columns chỉ hỗ trợ biểu thức scalar an toàn.
+
+site_id: example_site
+version: 1
+description: "Chuẩn hóa file export thô tuần cho đầu báo example_site"
+
+# ---------------------------------------------------------------------------
+# Bảng Website Overview (yêu cầu 6 cột chuẩn sau transform:
+#   Date, Domain, Type, Pageview, Total User, ...)
+# Type hợp lệ: pc | mob | others
+# ---------------------------------------------------------------------------
+website:
+  source:
+    # Đường dẫn tương đối bên trong data/ (hỗ trợ glob, vd: "example_site/*.csv")
+    files:
+      - "example_site/export.xlsx"
+    # Tên hoặc chỉ số sheet (chỉ áp dụng cho .xlsx; để null nếu là .csv hoặc sheet đầu tiên)
+    sheet_name: "WebOverview"
+    # Chỉ số dòng header (0-indexed; vd: 2 nếu có 2 dòng tiêu đề báo cáo phía trên)
+    header_row: 0
+    # Số dòng tổng/chân trang cần bỏ ở cuối bảng
+    skip_footer: 0
+    # Dấu phân tách CSV (null = tự động nhận diện ',', ';', '\t')
+    delimiter: null
+
+  # Điều kiện lọc an toàn (AST-to-SQL), bỏ dòng không thuộc đầu báo hoặc nền tảng cần loại
+  filters:
+    - "Domain = 'example.vn'"
+    # - "Platform != 'App'"
+
+  # Ánh xạ 1 chiều: tên cột gốc -> tên cột chuẩn
+  column_map:
+    "Ngay": "Date"
+    "Trang": "Domain"
+    "Nen tang": "Type"
+    "Luot xem": "Pageview"
+    "Nguoi dung": "Total User"
+
+  # Chuẩn hóa giá trị phân loại (mặc định case_insensitive: true)
+  value_maps:
+    Type:
+      "Desktop": "pc"
+      "PC": "pc"
+      "Mobile Web": "mob"
+      "Mobile": "mob"
+      "Other": "others"
+  case_insensitive: true
+
+  # Định dạng ngày tùy chỉnh theo strptime nếu khác định dạng chuẩn (để null nếu tự parse được)
+  date_format: null
+
+  # Cột tính toán dẫn xuất (phép chia tự động bọc NULLIF(..., 0))
+  computed_columns: []
+  #  - target_col: "Pageview"
+  #    expr: "raw_pv * 1.0"
+
+  # Giá trị tĩnh mặc định khi file export thiếu cột (vd chỉ xuất riêng 1 domain)
+  defaults: {}
+  #  Domain: "example.vn"
+
+  # Tùy chọn gộp hạt dữ liệu mịn hơn (theo giờ / URL) về theo ngày
+  aggregate:
+    enabled: false
+    sum_cols: []
+    weighted_avg_cols: {}
+
+# ---------------------------------------------------------------------------
+# Bảng Box Rec Overview (yêu cầu 10 cột chuẩn sau transform:
+#   Date, Domain, Box Name, Type, Total View, Total User View,
+#   Total Click, Total User Click, Exit View Rate, Click Depth Avg, ...)
+# Type hợp lệ: pc | mob
+# Exit View Rate bắt buộc nằm trong [0.0 .. 1.0]
+# ---------------------------------------------------------------------------
+box_rec:
+  source:
+    files:
+      - "example_site/export.xlsx"
+    sheet_name: "BoxOverview"
+    header_row: 0
+    skip_footer: 0
+    delimiter: null
+
+  filters:
+    - "Domain = 'example.vn'"
+
+  column_map:
+    "Ngay": "Date"
+    "Trang": "Domain"
+    "Ten box": "Box Name"
+    "Nen tang": "Type"
+    "Total View": "Total View"
+    "Total User View": "Total User View"
+    "Total Click": "Total Click"
+    "Total User Click": "Total User Click"
+    "Exit View Rate Pct": "Exit View Rate"
+    "Click Depth Avg": "Click Depth Avg"
+
+  value_maps:
+    Type:
+      "Desktop": "pc"
+      "PC": "pc"
+      "Mobile Web": "mob"
+      "Mobile": "mob"
+  case_insensitive: true
+
+  date_format: null
+
+  # Ví dụ quy đổi Exit View Rate từ hệ 0–100 về hệ 0–1
+  computed_columns:
+    - target_col: "Exit View Rate"
+      expr: '"Exit View Rate" / 100.0'
+
+  defaults: {}
+
+  aggregate:
+    enabled: false
+    sum_cols:
+      - "Total View"
+      - "Total User View"
+      - "Total Click"
+      - "Total User Click"
+    weighted_avg_cols:
+      "Exit View Rate": "Total View"
+      "Click Depth Avg": "Total Click"

@@ -442,3 +442,270 @@ def test_case4_security_sql_injection_and_post_conditions(tmp_path: Path) -> Non
     empty_report = preview_transform(empty_spec, data_root=data_root)
     assert empty_report.ok is False
     assert any("rỗng" in e for e in empty_report.errors)
+
+
+# ---------------------------------------------------------------------------
+# Step 3 (P1): store/scaffold.py, YAML recipe, and ingest_to_csv integration
+# ---------------------------------------------------------------------------
+
+
+def _write_custom_partner_xlsx(path: Path, dates: list[str], pv_base: float, view_base: float) -> None:
+    """Create a non-standard 2-sheet XLSX with junk title rows and non-*_detail_* box names."""
+    wb = openpyxl.Workbook()
+    ws_web = wb.active
+    ws_web.title = "WebOverview"
+    ws_web.append(["BÁO CÁO ĐỐI TÁC"])
+    ws_web.append(["Không theo chuẩn Thanh Niên"])
+    ws_web.append(["Ngay", "Nen tang", "Nguoi dung", "Luot xem", "Thoi luong"])
+    for i, d in enumerate(dates):
+        ws_web.append([d, "Desktop", 100 + i, pv_base + i * 10, 45.0])
+        ws_web.append([d, "Mobile Web", 200 + i, (pv_base + i * 10) * 2, 35.0])
+
+    ws_box = wb.create_sheet("BoxOverview")
+    ws_box.append(["THỐNG KÊ BOX ĐỐI TÁC"])
+    ws_box.append(["Định dạng Exit Pct 0-100"])
+    ws_box.append(
+        [
+            "Ngay",
+            "Ten box",
+            "Nen tang",
+            "Xem",
+            "User Xem",
+            "Click",
+            "User Click",
+            "Exit Pct",
+            "Depth",
+        ]
+    )
+    for i, d in enumerate(dates):
+        ws_box.append([d, "news_related_pc", "Desktop", view_base + i * 5, 50 + i, 20 + i, 15 + i, 35.0, 1.5])
+        ws_box.append([d, "article_foryou_mob", "Mobile Web", (view_base + i * 5) * 2, 80 + i, 40 + i, 30 + i, 42.5, 1.8])
+    wb.save(path)
+
+
+def test_step3_e2e_transform_scaffold_and_ingest(tmp_path: Path) -> None:
+    """End-to-end: non-standard XLSX + YAML recipe -> build_scaffold_config_dict -> ingest_to_csv."""
+    import pandas as pd
+    import yaml
+
+    from report_agent.schemas import SiteConfig
+    from report_agent.store.ingest import ingest_to_csv
+    from report_agent.store.scaffold import build_scaffold_config_dict
+    from report_agent.store.transform import execute_transform
+
+    data_root = tmp_path / "data"
+    site_dir = data_root / "newbao"
+    site_dir.mkdir(parents=True)
+    store_root = tmp_path / "store"
+    recipes_dir = tmp_path / "knowledge" / "transforms"
+    recipes_dir.mkdir(parents=True)
+
+    xlsx_path = site_dir / "partner_export.xlsx"
+    w1_dates = ["2026-12-01", "2026-12-02"]
+    _write_custom_partner_xlsx(xlsx_path, w1_dates, pv_base=1000.0, view_base=500.0)
+
+    recipe_dict = {
+        "site_id": "newbao",
+        "version": 1,
+        "description": "Recipe test cho đầu báo mới newbao",
+        "website": {
+            "source": {
+                "files": ["newbao/partner_export.xlsx"],
+                "sheet_name": "WebOverview",
+                "header_row": 2,
+            },
+            "column_map": {
+                "Ngay": "Date",
+                "Nen tang": "Type",
+                "Nguoi dung": "Total User",
+                "Luot xem": "Pageview",
+                "Thoi luong": "Duration",
+            },
+            "value_maps": {"Type": {"Desktop": "pc", "Mobile Web": "mob"}},
+            "defaults": {"Domain": "newbao.vn"},
+        },
+        "box_rec": {
+            "source": {
+                "files": ["newbao/partner_export.xlsx"],
+                "sheet_name": "BoxOverview",
+                "header_row": 2,
+            },
+            "column_map": {
+                "Ngay": "Date",
+                "Ten box": "Box Name",
+                "Nen tang": "Type",
+                "Xem": "Total View",
+                "User Xem": "Total User View",
+                "Click": "Total Click",
+                "User Click": "Total User Click",
+                "Exit Pct": "Exit View Rate",
+                "Depth": "Click Depth Avg",
+            },
+            "value_maps": {"Type": {"Desktop": "pc", "Mobile Web": "mob"}},
+            "computed_columns": [
+                {"target_col": "Exit View Rate", "expr": '"Exit View Rate" / 100.0'}
+            ],
+            "defaults": {"Domain": "newbao.vn"},
+        },
+    }
+    recipe_path = recipes_dir / "newbao.yaml"
+    recipe_path.write_text(yaml.safe_dump(recipe_dict, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+    spec = RawTransformSpec.model_validate(yaml.safe_load(recipe_path.read_text(encoding="utf-8")))
+    tx_res = execute_transform(spec, data_root=data_root)
+    assert tx_res.report.ok is True, tx_res.report.errors
+
+    # Non-*_detail_* boxes: supply multiple detail_patterns hints
+    cfg_dict = build_scaffold_config_dict(
+        "newbao",
+        website_df=tx_res.website_df,
+        box_df=tx_res.box_df,
+        display_name="Báo Mới",
+        detail_patterns=["^news_.*$", "^article_.*$"],
+        transform_spec=spec,
+    )
+    site_cfg = SiteConfig.model_validate(cfg_dict)
+    assert site_cfg.metadata.domain_values == ["newbao.vn"]
+    assert len(site_cfg.registry.boxes) == 2
+
+    # Ingest using explicit YAML recipe path
+    report = ingest_to_csv(
+        "newbao",
+        store_root=store_root,
+        site_config=site_cfg,
+        allowed_data_root=data_root,
+        transform_spec=recipe_path,
+        stage_debug_csv=False,
+    )
+    assert report.transform_applied is True
+    assert report.reconciliation_summary is not None
+    assert report.reconciliation_summary["ok"] is True
+    assert report.box_rows_ingested == 4
+    assert report.site_rows_ingested == 4
+    assert report.unmapped_box_names == []
+    assert not (data_root / "_staged").exists()
+
+    box_csv = pd.read_csv(Path(report.box_daily_path))
+    site_csv = pd.read_csv(Path(report.site_daily_path))
+    assert site_csv["pageviews"].sum() == pytest.approx(6030.0)
+    assert box_csv["views"].sum() == pytest.approx(3015.0)
+    assert box_csv["clicks"].sum() == pytest.approx(122.0)
+    assert box_csv["exit_view_rate"].max() == pytest.approx(0.425)
+
+
+def test_step3_rerun_week2_deterministic_no_staged_dir(tmp_path: Path) -> None:
+    """Re-running week 2 with a new file in the same format is 100% deterministic and creates no _staged/."""
+    import pandas as pd
+    import yaml
+
+    from report_agent.schemas import SiteConfig
+    from report_agent.store.ingest import ingest_to_csv
+    from report_agent.store.scaffold import build_scaffold_config_dict
+    from report_agent.store.transform import execute_transform
+
+    data_root = tmp_path / "data"
+    site_dir = data_root / "newbao"
+    site_dir.mkdir(parents=True)
+    store_root = tmp_path / "store"
+
+    # Week 1
+    export_path = site_dir / "partner_export.xlsx"
+    _write_custom_partner_xlsx(export_path, ["2026-12-01", "2026-12-02"], pv_base=1000.0, view_base=500.0)
+
+    spec = RawTransformSpec.model_validate(
+        {
+            "site_id": "newbao",
+            "version": 1,
+            "website": {
+                "source": {"files": ["newbao/partner_export.xlsx"], "sheet_name": "WebOverview", "header_row": 2},
+                "column_map": {
+                    "Ngay": "Date",
+                    "Nen tang": "Type",
+                    "Nguoi dung": "Total User",
+                    "Luot xem": "Pageview",
+                    "Thoi luong": "Duration",
+                },
+                "value_maps": {"Type": {"Desktop": "pc", "Mobile Web": "mob"}},
+                "defaults": {"Domain": "newbao.vn"},
+            },
+            "box_rec": {
+                "source": {"files": ["newbao/partner_export.xlsx"], "sheet_name": "BoxOverview", "header_row": 2},
+                "column_map": {
+                    "Ngay": "Date",
+                    "Ten box": "Box Name",
+                    "Nen tang": "Type",
+                    "Xem": "Total View",
+                    "User Xem": "Total User View",
+                    "Click": "Total Click",
+                    "User Click": "Total User Click",
+                    "Exit Pct": "Exit View Rate",
+                    "Depth": "Click Depth Avg",
+                },
+                "value_maps": {"Type": {"Desktop": "pc", "Mobile Web": "mob"}},
+                "computed_columns": [{"target_col": "Exit View Rate", "expr": '"Exit View Rate" / 100.0'}],
+                "defaults": {"Domain": "newbao.vn"},
+            },
+        }
+    )
+
+    tx1 = execute_transform(spec, data_root=data_root)
+    cfg = SiteConfig.model_validate(
+        build_scaffold_config_dict(
+            "newbao",
+            website_df=tx1.website_df,
+            box_df=tx1.box_df,
+            detail_patterns=["^news_.*$", "^article_.*$"],
+            transform_spec=spec,
+        )
+    )
+
+    r1 = ingest_to_csv(
+        "newbao",
+        store_root=store_root,
+        site_config=cfg,
+        allowed_data_root=data_root,
+        transform_spec=spec,
+        stage_debug_csv=False,
+    )
+    assert r1.transform_applied is True
+    assert r1.box_rows_total == 4
+    assert not (data_root / "_staged").exists()
+
+    # Week 2: replace export file with new week dates (same schema/format)
+    _write_custom_partner_xlsx(export_path, ["2026-12-08", "2026-12-09"], pv_base=2000.0, view_base=800.0)
+
+    r2 = ingest_to_csv(
+        "newbao",
+        store_root=store_root,
+        site_config=cfg,
+        allowed_data_root=data_root,
+        transform_spec=spec,
+        stage_debug_csv=False,
+    )
+    assert r2.transform_applied is True
+    assert r2.box_rows_ingested == 4
+    assert r2.box_rows_total == 8
+    assert r2.site_rows_total == 8
+    assert r2.date_min == "2026-12-01"
+    assert r2.date_max == "2026-12-09"
+    assert not (data_root / "_staged").exists()
+
+    box_csv = pd.read_csv(Path(r2.box_daily_path))
+    assert len(box_csv) == 8
+    # Verify idempotent re-run on the exact same week 2 file deduplicates cleanly
+    r2_dup = ingest_to_csv(
+        "newbao",
+        store_root=store_root,
+        site_config=cfg,
+        allowed_data_root=data_root,
+        transform_spec=spec,
+        stage_debug_csv=False,
+    )
+    assert r2_dup.box_rows_total == 8
+    assert r2_dup.box_rows_deduped == 4
+    assert not (data_root / "_staged").exists()
+    # Ensure recipe template YAML itself is valid RawTransformSpec
+    template_path = Path(__file__).resolve().parents[1] / "knowledge" / "transforms" / "_template.yaml"
+    template_spec = RawTransformSpec.model_validate(yaml.safe_load(template_path.read_text(encoding="utf-8")))
+    assert template_spec.site_id == "example_site"
+
