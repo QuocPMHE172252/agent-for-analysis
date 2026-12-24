@@ -711,8 +711,8 @@ def preview_raw_transform(
 
 @mcp.tool()
 def apply_raw_transform(
-    site_id: str,
-    spec_dict: dict[str, Any],
+    site_id: Optional[str] = None,
+    spec_dict: Optional[dict[str, Any]] = None,
     save_recipe: bool = True,
     scaffold_site_if_missing: bool = False,
     detail_pattern: Optional[str] = None,
@@ -722,7 +722,7 @@ def apply_raw_transform(
     """Áp dụng RawTransformSpec: chặn nếu preview FAIL, lưu recipe knowledge/transforms/<site_id>.yaml, tùy chọn scaffold site mới và nạp vào data/store/<site_id>/."""
 
     def _impl() -> dict[str, Any]:
-        clean_site = _validate_site_slug(site_id)
+        clean_site = _validate_site_slug(_resolve_site_id(site_id))
         if not isinstance(spec_dict, dict):
             raise ValueError("spec_dict phải là object/dict JSON hợp lệ.")
         payload = dict(spec_dict)
@@ -1095,8 +1095,12 @@ def transform_raw_data(
     user_goal: str = "",
 ) -> str:
     """Hướng dẫn quy trình 4 bước chuẩn hóa file export thô bằng RawTransformSpec và nạp vào kho chuẩn."""
-    if site_id is not None and str(site_id).strip():
-        clean_site = _validate_site_slug(str(site_id))
+    env_site = os.environ.get(DEFAULT_SITE_ENV_VAR, "").strip()
+    effective_site = (
+        str(site_id).strip() if (site_id is not None and str(site_id).strip()) else env_site
+    )
+    if effective_site:
+        clean_site = _validate_site_slug(effective_site)
         site_label = f"`{clean_site}`"
     else:
         clean_site = ""

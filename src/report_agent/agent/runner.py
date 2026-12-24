@@ -1030,6 +1030,7 @@ class AnalystAgentRunner:
         session_id: Optional[str] = None,
         exclude_same_period: bool = False,
         require_executive_structure: bool = True,
+        transform_spec: Optional[Union[Path, str]] = None,
     ) -> RunOutcome:
         """Execute full 4-phase bounded agent pipeline and return RunOutcome."""
         clean_site = ""
@@ -1050,15 +1051,27 @@ class AnalystAgentRunner:
             audit_dir.mkdir(parents=True, exist_ok=True)
 
             # Pha 0: Optional safe ingest + isolated session reset
-            if ingest_dir is not None:
+            if ingest_dir is not None or transform_spec is not None:
                 t0 = time.perf_counter()
-                safe_dir = _resolve_safe_ingest_dir(ingest_dir, self.root_dir)
+                safe_dir = (
+                    _resolve_safe_ingest_dir(ingest_dir, self.root_dir)
+                    if ingest_dir is not None
+                    else None
+                )
+                spec_path: Optional[Path] = None
+                if transform_spec is not None:
+                    spec_path = Path(transform_spec)
+                    if not spec_path.is_absolute():
+                        spec_path = self.root_dir / spec_path
+                    if not spec_path.is_file():
+                        raise FileNotFoundError(f"Không tìm thấy RawTransformSpec: '{transform_spec}'.")
                 ingest_to_csv(
                     clean_site,
                     data_dir=safe_dir,
                     store_root=self.store_root,
                     site_config=site_cfg,
                     allowed_data_root=self.root_dir / "data",
+                    transform_spec=spec_path,
                 )
                 ingest_ms = (time.perf_counter() - t0) * 1000.0
             else:
@@ -1650,6 +1663,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Số biểu đồ tối thiểu cần tạo ở Pha 2 trước khi chốt điều tra (mặc định CLI: 2; đặt 0 để tắt).",
     )
     parser.add_argument("--ingest-dir", default=None, help="Thư mục dữ liệu thô trong data/ để nạp trước khi chạy.")
+    parser.add_argument(
+        "--transform",
+        default=None,
+        help="Đường dẫn YAML RawTransformSpec để chuẩn hóa file thô trước khi chạy (mặc định tự dùng knowledge/transforms/<site>.yaml nếu có và có --ingest-dir).",
+    )
     parser.add_argument("--no-docx", action="store_true", help="Chỉ xuất memo.md, không render memo.docx.")
     parser.add_argument(
         "--include-same-period",
@@ -1682,6 +1700,7 @@ def main(
             token_budget=args.token_budget,
             min_charts=args.min_charts,
             ingest_dir=args.ingest_dir,
+            transform_spec=args.transform,
             export_docx=not bool(args.no_docx),
             exclude_same_period=not bool(args.include_same_period),
         )

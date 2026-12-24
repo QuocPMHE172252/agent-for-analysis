@@ -253,6 +253,52 @@ def _resolve_transform_spec(
     return None
 
 
+def _override_spec_sources(
+    spec: RawTransformSpec,
+    allowed_root: Path,
+    *,
+    data_dir: Optional[Union[Path, str]],
+    web_files: Optional[Union[Path, str, Sequence[Union[Path, str]]]],
+    box_files: Optional[Union[Path, str, Sequence[Union[Path, str]]]],
+) -> RawTransformSpec:
+    """Replace recipe source files with explicitly supplied data_dir / web_files / box_files."""
+    if data_dir is not None and (web_files is not None or box_files is not None):
+        raise ValueError("Chỉ truyền data_dir HOẶC (web_files / box_files), không truyền cả hai.")
+
+    def _rels(paths: list[Path]) -> list[str]:
+        return [p.relative_to(allowed_root).as_posix() for p in paths]
+
+    new_spec = spec.model_copy(deep=True)
+    if data_dir is not None:
+        safe_dir = _validate_path_within_root(data_dir, allowed_root, label="data_dir")
+        if not safe_dir.is_dir():
+            raise FileNotFoundError(f"Thư mục dữ liệu không tồn tại: '{data_dir}'.")
+        found = [
+            p
+            for p in sorted(safe_dir.iterdir())
+            if p.is_file()
+            and not p.name.startswith("~$")
+            and p.suffix.lower() in {".xlsx", ".csv"}
+        ]
+        if not found:
+            raise FileNotFoundError(f"Không có file .xlsx/.csv nào trong '{data_dir}'.")
+        rels = _rels(found)
+        for tspec in (new_spec.website, new_spec.box_rec):
+            if tspec is not None:
+                tspec.source.files = list(rels)
+        return new_spec
+
+    if web_files is not None and new_spec.website is not None:
+        new_spec.website.source.files = _rels(
+            _validate_and_normalize_files(web_files, allowed_root, label="web_files")
+        )
+    if box_files is not None and new_spec.box_rec is not None:
+        new_spec.box_rec.source.files = _rels(
+            _validate_and_normalize_files(box_files, allowed_root, label="box_files")
+        )
+    return new_spec
+
+
 def _combine_source_shas(source_shas: dict[str, str]) -> str:
     """Return the sole SHA-256 directly, or a deterministic combined digest for multiple files."""
     if not source_shas:
@@ -584,6 +630,15 @@ def ingest_to_csv(
     )
     if effective_spec is not None:
         from report_agent.store.transform import execute_transform
+
+        if data_dir is not None or web_files is not None or box_files is not None:
+            effective_spec = _override_spec_sources(
+                effective_spec,
+                allowed_root,
+                data_dir=data_dir,
+                web_files=web_files,
+                box_files=box_files,
+            )
 
         cfg = _resolve_site_config(
             clean_site, site_config=site_config, site_config_path=site_config_path

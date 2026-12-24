@@ -2,7 +2,7 @@
 
 > **Dành cho:** Người dùng cuối (Analyst, Biên tập, Designer Canva, Quản lý) muốn điều tra số liệu và xuất **Weekly Analyst Memo** không cần mở PowerShell, và kỹ sư tích hợp dự án vào các AI Agent (**Antigravity, Claude Desktop, Cursor, VS Code, Gemini CLI, Claude Code, n8n, Open WebUI**).  
 > **Kiến trúc hiện tại (Hybrid Cấp 3 + Cấp 4):** Vận hành song song 2 chế độ trên cùng 1 lõi kiểm toán:
-> 1. **Chế độ Interactive Ad-hoc (MCP Server `report-agent`):** **12 tools, 1 resource và 1 prompt**, cô lập phiên đa người dùng (`session_id` + TTL 2 giờ) cho cả `stdio` lẫn `streamable-http`.
+> 1. **Chế độ Interactive Ad-hoc (MCP Server `report-agent`):** **15 tools, 1 resource và 2 prompts**, cô lập phiên đa người dùng (`session_id` + TTL 2 giờ) cho cả `stdio` lẫn `streamable-http`.
 > 2. **Chế độ Headless / Cron / Scheduled CLI (`report-agent-run`):** Bounded Analyst Agent tự chạy 4 pha (`Prepare → Investigate → Synthesize/Verify → Publish`) không cần IDE/MCP Host.
 > **Nguyên tắc an toàn số liệu (`Zero LLM Math` & Hard Gate):** 100% phép tính KPI, phân rã biến động, truy vấn DuckDB chỉ đọc (`sql_guard`), vẽ biểu đồ PNG và kiểm định (`ToolLedger`, `verify_numbers` + `verify_table_rows` + `verify_scorecard_rows`, `lint_executive` 8 quy tắc cốt lõi + kiểm tra khung Executive trong Headless CLI, `causal_judge`) đều chạy bằng lõi Python và dùng chung cổng chặn cứng [memo/publish.py](src/report_agent/memo/publish.py). `save_memo` chặn cứng không xuất `memo.docx` nếu còn số sai hoặc lỗi lint (trừ khi truyền `force_export=True`, gắn cờ `UNVERIFIED_DRAFT`).  
 > **Hệ thống đa đầu báo:** Hỗ trợ nhiều site qua `knowledge/sites/<site_id>.yaml` (tên server chuẩn `"report-agent"`, yêu cầu truyền rõ `site_id` hoặc đặt biến môi trường `REPORT_AGENT_DEFAULT_SITE` nếu cần mặc định). Xem tổng quan kỹ thuật & cấu trúc mã nguồn tại [`README.md`](README.md).
@@ -39,7 +39,7 @@ $env:REPORT_AGENT_API_KEY  = "AIzaSy..."              # hoặc $env:GEMINI_API_K
 .\.venv\Scripts\python.exe -m report_agent.agent.runner `
   --site thanhnien --a-from 2026-11-02 --a-to 2026-11-08 --b-from 2026-11-09 --b-to 2026-11-15
 ```
-* **Các cờ tùy chọn hữu ích:** `--run-id <tên_kỳ>`, `--out-dir out`, `--ingest-dir data/<thư_mục>`, `--max-turns 8`, `--max-revisions 2`, `--token-budget 250000` (mặc định CLI `250000`), `--min-charts 2` (mặc định CLI `2` biểu đồ takeaway ở Pha 2; đặt `0` để tắt), `--include-same-period` (mặc định CLI lọc bỏ các bản memo cùng khoảng ngày), `--no-docx`.
+* **Các cờ tùy chọn hữu ích:** `--run-id <tên_kỳ>`, `--out-dir out`, `--ingest-dir data/<thư_mục>`, `--transform knowledge/transforms/<site_id>.yaml`, `--max-turns 8`, `--max-revisions 2`, `--token-budget 250000` (mặc định CLI `250000`), `--min-charts 2` (mặc định CLI `2` biểu đồ takeaway ở Pha 2; đặt `0` để tắt), `--include-same-period` (mặc định CLI lọc bỏ các bản memo cùng khoảng ngày), `--no-docx`.
 * **Exit codes:** `0` = xuất bản `VERIFIED`, `2` = dừng an toàn ở `needs_human_review` (chỉ lưu `draft_vK.md`, không xuất `.docx`), `1` = lỗi cấu hình/dữ liệu/API. *(Adapter tự động retry tối đa 3 lần khi gặp lỗi tạm thời `429`/`503`/`529`.)*
 
 Kiểm định chất lượng hồi quy (Eval Suite 3 kịch bản chuẩn):
@@ -92,8 +92,8 @@ Hầu hết các AI Agent chạy trên máy Windows dùng chung khối cấu hì
 
 *(Sau khi chạy `uv sync`, bạn cũng có thể dùng trực tiếp `.venv\Scripts\report-agent-mcp.exe` thay cho `python.exe -m report_agent.mcp_server`.)*
 
-**Sau khi lưu cấu hình:** Khởi động lại Agent (hoặc mở **cuộc trò chuyện mới**) và kiểm tra đã hiện đủ **12 tools**, **1 resource** (`report://sites`) và **1 prompt** (`weekly_analyst_memo`):
-* **Danh sách 12 tools:** `list_sites`, `get_schema`, `get_site_context`, `build_weekly_snapshot`, `query_data`, `compare_periods`, `decompose_change`, `calc`, `plot_chart`, `save_memo`, `ingest_data`, `get_recent_memos`.
+**Sau khi lưu cấu hình:** Khởi động lại Agent (hoặc mở **cuộc trò chuyện mới**) và kiểm tra đã hiện đủ **15 tools**, **1 resource** (`report://sites`) và **2 prompts** (`weekly_analyst_memo`, `transform_raw_data`):
+* **Danh sách 15 tools:** `list_sites`, `get_schema`, `get_site_context`, `build_weekly_snapshot`, `query_data`, `compare_periods`, `decompose_change`, `calc`, `plot_chart`, `save_memo`, `ingest_data`, `get_recent_memos`, `inspect_raw_files`, `preview_raw_transform`, `apply_raw_transform`.
 
 *(Nếu bạn từng cài bản cũ và chỉ thấy 9 tools, hãy reload / khởi động lại MCP server trên client.)*
 
@@ -120,9 +120,9 @@ Hầu hết các AI Agent chạy trên máy Windows dùng chung khối cấu hì
 
 ---
 
-## 3. Bảng tra nhanh 12 Tools, 1 Resource, 1 Prompt & Tên Việt hóa `box_id`
+## 3. Bảng tra nhanh 15 Tools, 1 Resource, 2 Prompts & Tên Việt hóa `box_id`
 
-### 12 MCP Tools
+### 15 MCP Tools
 
 | STT | Tên tool | Khi nào Agent sử dụng |
 | :--- | :--- | :--- |
@@ -136,14 +136,18 @@ Hầu hết các AI Agent chạy trên máy Windows dùng chung khối cấu hì
 | **8** | `calc` | Tính 1 biểu thức (`expression`) hoặc batch nhiều biểu thức (`expressions={name: expr}`) an toàn bằng AST kèm `inputs=[call_id, ...]` chống bơm hằng số giả (`constant_only`). |
 | **9** | `plot_chart` | Vẽ biểu đồ động Canva-ready (200 DPI, `Segoe UI`, 5 khuôn) từ `source_call_id` hoặc `sql`, kiểm tra Zero LLM Math và ghi `plotted_data` vào `ToolLedger`. |
 | **10** | `save_memo` | **Hard Gate xuất bản:** chạy `verify_numbers` (kèm `verify_table_rows`) và `lint_executive` trước khi xuất `memo.md`/`memo.docx`. Nếu fail (`force_export=false`), chỉ lưu `audit/draft_vK.md` và trả `needs_revision`/`needs_human_review`; nếu pass, xuất `.docx` + `audit/publication_status.json` + `audit/run_summary.json`. |
-| **11** | `ingest_data` | Nạp dữ liệu thô (Excel/CSV Metabase) vào `data/store/<site_id>/` trực tiếp qua MCP (idempotent, chỉ cho phép đường dẫn trong `data/`). |
+| **11** | `ingest_data` | Nạp dữ liệu thô (Excel/CSV Metabase) vào `data/store/<site_id>/` trực tiếp qua MCP (idempotent, chỉ cho phép đường dẫn trong `data/`). Tự động áp dụng `knowledge/transforms/<site_id>.yaml` nếu có. |
 | **12** | `get_recent_memos` | Đọc bộ nhớ xuyên kỳ (`audit/run_summary.json` hoặc fallback từ `memo.md`) của 1–2 kỳ memo trước để đối chiếu tiến độ P0/P1. |
+| **13** | `inspect_raw_files` | Khảo sát file `.xlsx`/`.csv` thô bất kỳ trong `data/` (sheet, dòng header, cột, kiểu, `distinct_values`, min/max/p50, 5 dòng mẫu) — không cần đúng tên cột chuẩn. |
+| **14** | `preview_raw_transform` | Chạy thử (dry-run) `RawTransformSpec`: 5 dòng mẫu sau biến đổi, hậu điều kiện (`Type`, `Exit View Rate` ∈ [0..1], trùng khóa, `Domain`) và bảng đối soát trước/sau. |
+| **15** | `apply_raw_transform` | Chặn nếu preview còn lỗi; lưu recipe `knowledge/transforms/<site_id>.yaml`, tùy chọn scaffold `knowledge/sites/<site_id>.yaml` (không ghi đè site có sẵn) và nạp vào `data/store/<site_id>/`. |
 
-### 1 Resource & 1 Prompt
+### 1 Resource & 2 Prompts
 
 | Thành phần | Tên | Mô tả |
 | :--- | :--- | :--- |
 | **Resource** | `report://sites` | JSON danh sách site hỗ trợ và 5 kỳ memo gần nhất. |
+| **Prompt** | `transform_raw_data` | Quy trình 4 bước chuẩn hóa file export thô lệch chuẩn: `inspect_raw_files` → dựng `RawTransformSpec` → `preview_raw_transform` (dừng hỏi người dùng nếu lỗi / `dropped_pct > 10%`) → `apply_raw_transform` → `get_schema(reset_ledger=True)`. |
 | **Prompt** | `weekly_analyst_memo` | Tự nạp `knowledge/analyst_playbook.md` + bảng ánh xạ `box_id` sinh động từ YAML + site context để Agent ưu tiên gọi `build_weekly_snapshot` và `get_recent_memos`, đào sâu bất thường bằng `query_data`/`calc`, vẽ 3–4 biểu đồ động và lưu qua Hard Gate `save_memo`. |
 
 > [!IMPORTANT]
@@ -168,7 +172,7 @@ Khi viết memo và vẽ biểu đồ gửi lãnh đạo (**Executive Surface**)
 
 ---
 
-## 4. Bộ 8 Kịch bản Prompt Mẫu Thực chiến (Copy-Paste)
+## 4. Bộ 9 Kịch bản Prompt Mẫu Thực chiến (Copy-Paste)
 
 ### Kịch bản 1 — Kiểm tra danh sách site, vùng phủ dữ liệu & 5 kỳ memo gần nhất
 **Prompt mẫu:**
@@ -248,6 +252,16 @@ Khi viết memo và vẽ biểu đồ gửi lãnh đạo (**Executive Surface**)
 
 ---
 
+### Kịch bản 9 — Chuẩn hóa file export thô lệch chuẩn bằng prompt (đầu báo mới)
+**Prompt mẫu:**
+> *"Dùng prompt MCP `transform_raw_data(site_id='<site_id>', data_dir='data/<site_id>', user_goal='Cột Nền tảng Desktop/Mobile Web -> pc/mob; Tỷ lệ thoát đang hệ 0–100; chỉ lấy domain <domain>')`. Gọi `inspect_raw_files` trước, dựng spec, `preview_raw_transform`, và chỉ `apply_raw_transform` khi preview sạch."*
+
+* **Tool Agent gọi:** `inspect_raw_files` → `preview_raw_transform` → `apply_raw_transform` → `get_schema`.
+* **Tuần sau:** chỉ cần bỏ file mới vào `data/<site_id>_...` rồi gọi `ingest_data(site_id=..., data_dir='data/...')` — hệ thống tự áp recipe `knowledge/transforms/<site_id>.yaml` (0 token LLM); `data_dir`/`web_files`/`box_files` truyền vào sẽ thay thế đường dẫn file trong recipe.
+* **CLI:** `scripts\scaffold_site_yaml.py --site <id> --transform knowledge\transforms\<id>.yaml [--detail-pattern "^regex$"]`; `report-agent-run ... --transform knowledge\transforms\<id>.yaml --ingest-dir data/...`. Mẫu recipe: `knowledge/transforms/_template.yaml`.
+
+---
+
 ## 5. 6 Nguyên tắc Vàng để Prompt luôn chạy mượt
 
 1. **Gọi đúng tên MCP server và truyền rõ `site_id`:** Mở đầu bằng *"Dùng MCP `report-agent` với `site_id='thanhnien'`..."* để Agent không nhầm sang tool khác và không gặp lỗi thiếu `site_id` (trừ khi bạn đã cấu hình biến môi trường `REPORT_AGENT_DEFAULT_SITE`).
@@ -263,7 +277,7 @@ Khi viết memo và vẽ biểu đồ gửi lãnh đạo (**Executive Surface**)
 
 | Lỗi / Hiện tượng | Nguyên nhân chính | Cách xử lý / Prompt khắc phục ngay |
 | :--- | :--- | :--- |
-| **Agent không thấy MCP `report-agent` hoặc thiếu tool (khác 12 tools)** | File JSON sai cú pháp (thiếu escape `\\`, dư dấu phẩy cuối), hoặc chưa khởi động lại Agent / mở cuộc trò chuyện mới sau khi sửa cấu hình. | Kiểm tra JSON theo [`mcp_config.example.json`](mcp_config.example.json), reload/khởi động lại Agent và kiểm tra mục `MCP Servers` hiện xanh đủ **12 tools**. |
+| **Agent không thấy MCP `report-agent` hoặc thiếu tool (khác 15 tools)** | File JSON sai cú pháp (thiếu escape `\\`, dư dấu phẩy cuối), hoặc chưa khởi động lại Agent / mở cuộc trò chuyện mới sau khi sửa cấu hình. | Kiểm tra JSON theo [`mcp_config.example.json`](mcp_config.example.json), reload/khởi động lại Agent và kiểm tra mục `MCP Servers` hiện xanh đủ **15 tools**. |
 | **Tool MCP báo `ValueError: Thiếu tham số bắt buộc site_id`** | Server đã bỏ hardcode mặc định `"thanhnien"` để hỗ trợ đa đầu báo. | Truyền rõ `site_id='thanhnien'` (hoặc mã site từ `list_sites`), hoặc thêm `"REPORT_AGENT_DEFAULT_SITE": "thanhnien"` vào `env` trong cấu hình MCP. |
 | **`get_schema` / `query_data` không thấy kỳ mới hoặc báo thiếu dữ liệu** | File export mới chưa được nạp vào kho CSV `data/store/<site_id>/`. | Gọi MCP tool `ingest_data(site_id=..., data_dir='data/...')` hoặc chạy Python `ingest_to_csv(...)` (Mục 1), sau đó gọi lại `get_schema(site_id=..., reset_ledger=True)`. |
 | **`query_data` báo SQL bị từ chối bởi `sql_guard`** | Câu SQL có nhiều lệnh (`;`), chứa lệnh ghi/hệ thống (`PRAGMA`, `COPY`, `ATTACH`, `DROP`, `read_csv`...), hoặc không bắt đầu bằng `SELECT` / `WITH`. | Viết lại thành đúng 1 câu truy vấn chỉ đọc `SELECT` hoặc `WITH ... SELECT` chỉ tham chiếu `box_daily` và `site_daily`. |

@@ -5,7 +5,16 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from report_agent.store.ingest import build_box_daily, build_site_daily, ingest_to_csv
+    from report_agent.store.ingest import (
+        build_box_daily,
+        build_box_daily_from_df,
+        build_site_daily,
+        build_site_daily_from_df,
+        ingest_to_csv,
+    )
+    from report_agent.store.scaffold import build_scaffold_config_dict
+    from report_agent.store.transform import execute_transform, preview_transform
+    from report_agent.store.transform_schemas import RawTransformSpec
     from report_agent.store.repository import (
         DEFAULT_STORE_ROOT,
         get_coverage,
@@ -26,6 +35,12 @@ _EXPORTS = {
     "build_box_daily": ("report_agent.store.ingest", "build_box_daily"),
     "build_site_daily": ("report_agent.store.ingest", "build_site_daily"),
     "ingest_to_csv": ("report_agent.store.ingest", "ingest_to_csv"),
+    "build_box_daily_from_df": ("report_agent.store.ingest", "build_box_daily_from_df"),
+    "build_site_daily_from_df": ("report_agent.store.ingest", "build_site_daily_from_df"),
+    "build_scaffold_config_dict": ("report_agent.store.scaffold", "build_scaffold_config_dict"),
+    "execute_transform": ("report_agent.store.transform", "execute_transform"),
+    "preview_transform": ("report_agent.store.transform", "preview_transform"),
+    "RawTransformSpec": ("report_agent.store.transform_schemas", "RawTransformSpec"),
     "DEFAULT_STORE_ROOT": ("report_agent.store.repository", "DEFAULT_STORE_ROOT"),
     "get_coverage": ("report_agent.store.repository", "get_coverage"),
     "get_store_dir": ("report_agent.store.repository", "get_store_dir"),

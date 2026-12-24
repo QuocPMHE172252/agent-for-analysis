@@ -2,7 +2,7 @@
 
 Hệ thống phân tích dữ liệu đa đầu báo (config-driven qua `knowledge/sites/<site_id>.yaml`, mặc định cấu hình sẵn `thanhnien`) theo kiến trúc lai **Xương sống Deterministic Cấp 3 (`build_weekly_snapshot`) + Bounded Investigation Agent Cấp 4 (`AnalystAgentRunner`)**, vận hành song song trên 2 chế độ:
 1. **Chế độ Headless / Cron / Scheduled CLI (`report-agent-run`)**: chạy tự chủ 4 pha (`Prepare → Investigate → Synthesize/Verify → Publish`) không cần mở IDE hay MCP Host.
-2. **Chế độ Interactive Ad-hoc MCP Server (`report-agent-mcp`)**: gồm **12 MCP tools**, cô lập phiên đa người dùng (`session_id` + TTL 2 giờ) cho cả `stdio` lẫn `streamable-http`.
+2. **Chế độ Interactive Ad-hoc MCP Server (`report-agent-mcp`)**: gồm **15 MCP tools** (kèm luồng chuẩn hóa file thô bằng `RawTransformSpec`), cô lập phiên đa người dùng (`session_id` + TTL 2 giờ) cho cả `stdio` lẫn `streamable-http`.
 
 **Đầu ra chuẩn cho mỗi kỳ phân tích (`out/<site>_memo_<YYYYMMDD>_<YYYYMMDD>/`):**
 1. **Markdown Memo (`memo.md`)** — cấu trúc chuẩn Executive Surface (Headline, Bảng Mốc neo tổng quan 60 giây 2×7, 3 phát hiện chính kèm `[SỐ LIỆU]` / `[GIẢ THUYẾT]` / `[CẦN XÁC NHẬN]`, Opportunity Sizing, Bảng giao việc 2 làn P0 & P1/P2, Đã kiểm tra nhưng không đáng lo, Câu hỏi cần xác nhận, Phụ lục bảng KPI 11 cột + dòng Tổng).
@@ -16,7 +16,7 @@ Hệ thống phân tích dữ liệu đa đầu báo (config-driven qua `knowled
    * `run_summary.json` — bộ nhớ xuyên kỳ (Headline, Top Findings, P0/P1/P2 Action Plan, Câu hỏi mở) phục vụ `get_recent_memos`.
    * `agent_trace.json` — nhật ký vòng lặp điều tra, tự sửa lỗi và sử dụng token (che sạch API key) khi chạy qua `report-agent-run`.
 
-> **Muốn dùng ngay qua AI Agent?** Xem hướng dẫn cấu hình đa nền tảng (Antigravity, Claude Desktop, Cursor, VS Code, Gemini CLI, Claude Code, n8n, Open WebUI...), chạy headless CLI và **8 kịch bản prompt mẫu** tại [`USER_GUIDE.md`](USER_GUIDE.md).
+> **Muốn dùng ngay qua AI Agent?** Xem hướng dẫn cấu hình đa nền tảng (Antigravity, Claude Desktop, Cursor, VS Code, Gemini CLI, Claude Code, n8n, Open WebUI...), chạy headless CLI và **9 kịch bản prompt mẫu** tại [`USER_GUIDE.md`](USER_GUIDE.md).
 
 ---
 
@@ -87,7 +87,7 @@ $env:REPORT_AGENT_API_KEY  = "<your-api-key>"
 # Hoặc dùng console script sau khi uv sync --extra agent:
 .\.venv\Scripts\report-agent-run.exe --site thanhnien --a-from 2026-11-02 --a-to 2026-11-08 --b-from 2026-11-09 --b-to 2026-11-15
 ```
-*(Các cờ tùy chọn: `--run-id`, `--out-dir`, `--ingest-dir data/...`, `--max-turns` [mặc định 8], `--max-revisions` [mặc định 2], `--token-budget` [mặc định CLI `250000`], `--min-charts` [mặc định CLI `2`; đặt `0` để tắt], `--include-same-period` [mặc định CLI lọc bỏ bản memo trùng khoảng ngày], `--no-docx`. Adapter LLM tự động retry có backoff tối đa 3 lần khi gặp lỗi tạm thời `429`/`503`/`529`. Exit code: `0` = xuất bản `VERIFIED`, `2` = dừng an toàn ở `needs_human_review` và không xuất `.docx`, `1` = lỗi cấu hình/dữ liệu/API.)*
+*(Các cờ tùy chọn: `--run-id`, `--out-dir`, `--ingest-dir data/...`, `--transform knowledge/transforms/<site>.yaml`, `--max-turns` [mặc định 8], `--max-revisions` [mặc định 2], `--token-budget` [mặc định CLI `250000`], `--min-charts` [mặc định CLI `2`; đặt `0` để tắt], `--include-same-period` [mặc định CLI lọc bỏ bản memo trùng khoảng ngày], `--no-docx`. Adapter LLM tự động retry có backoff tối đa 3 lần khi gặp lỗi tạm thời `429`/`503`/`529`. Exit code: `0` = xuất bản `VERIFIED`, `2` = dừng an toàn ở `needs_human_review` và không xuất `.docx`, `1` = lỗi cấu hình/dữ liệu/API.)*
 
 **4. Khởi chạy Interactive MCP Server (`stdio` & `streamable-http` đa phiên an toàn):**
 ```powershell
@@ -144,6 +144,11 @@ Kiến trúc multi-site tách riêng toàn bộ logic phân tích khỏi tên bo
 
 ---
 
+### Chuẩn hóa file export thô lệch chuẩn bằng prompt (`RawTransformSpec`)
+Với đầu báo có tên cột/`Type`/đơn vị khác chuẩn: dùng prompt MCP `transform_raw_data` → `inspect_raw_files` → `preview_raw_transform` → `apply_raw_transform` (lưu `knowledge/transforms/<site_id>.yaml`, tùy chọn scaffold `knowledge/sites/<site_id>.yaml`). Các tuần sau chỉ cần `ingest_data(site_id, data_dir=...)` — recipe tự áp dụng, 0 token LLM; `data_dir` / `web_files` / `box_files` truyền vào sẽ thay thế đường dẫn trong recipe. CLI: `scaffold_site_yaml.py --transform <yaml>`, `report-agent-run --transform <yaml>`.
+
+---
+
 ## 5. MCP Server (`report-agent`)
 
 ### Cài đặt nhanh vào Antigravity (`mcp_config.json`)
@@ -165,7 +170,7 @@ Xem mẫu chuẩn tại [`mcp_config.example.json`](mcp_config.example.json), sa
 
 > **Lưu ý đa đầu báo (`site_id`):** Các MCP tool không hardcode mặc định `"thanhnien"`; luôn truyền rõ `site_id` (xem qua `list_sites`), hoặc cấu hình biến môi trường `REPORT_AGENT_DEFAULT_SITE` nếu muốn đặt site mặc định có kiểm soát.
 
-### 12 MCP Tools, 1 Resource & 1 Prompt
+### 15 MCP Tools, 1 Resource & 2 Prompts
 
 | Loại | Tên | Vai trò chính |
 | :--- | :--- | :--- |
@@ -181,7 +186,11 @@ Xem mẫu chuẩn tại [`mcp_config.example.json`](mcp_config.example.json), sa
 | **Tool 10** | `save_memo` | **Hard Gate xuất bản:** chạy `verify_numbers` (gồm `verify_table_rows` & threshold whitelist) + `lint_executive` trước khi ghi `memo.md`/`memo.docx`. Nếu fail (`force_export=False`) chỉ lưu `audit/draft_vK.md` và trả `needs_revision`/`needs_human_review`; nếu pass xuất `.docx` + `audit/publication_status.json` + `audit/run_summary.json`. |
 | **Tool 11** | `ingest_data` | Nạp dữ liệu thô (Excel/CSV Metabase) vào `data/store/<site_id>/` (idempotent, khóa an toàn đường dẫn bên trong `data/`). |
 | **Tool 12** | `get_recent_memos` | Bộ nhớ xuyên kỳ: đọc tối đa `limit` kỳ memo gần nhất của đúng `site_id` từ `audit/run_summary.json` (fallback từ `memo.md`) để theo dõi P0/P1 tuần trước. |
+| **Tool 13** | `inspect_raw_files` | Khảo sát file `.xlsx`/`.csv` thô trong `data/` không cần schema chuẩn (cột, kiểu, distinct values, min/max, 5 dòng mẫu). |
+| **Tool 14** | `preview_raw_transform` | Dry-run `RawTransformSpec` (AST-to-SQL an toàn + DuckDB), hậu điều kiện và đối soát trước/sau. |
+| **Tool 15** | `apply_raw_transform` | Lưu recipe `knowledge/transforms/<site_id>.yaml`, tùy chọn scaffold site mới và nạp vào `data/store/<site_id>/`. |
 | **Resource** | `report://sites` | Trả JSON danh sách site và 5 kỳ memo gần nhất. |
+| **Prompt** | `transform_raw_data` | Quy trình 4 bước inspect → spec → preview → apply cho file export thô lệch chuẩn. |
 | **Prompt** | `weekly_analyst_memo` | Nạp `knowledge/analyst_playbook.md` + bảng ánh xạ `box_id` sinh động từ YAML + site context. |
 
 ### 4 câu lệnh chat mẫu trong AI Agent
@@ -200,7 +209,7 @@ c:\agent-for-analysis-local/
 ├── mcp_config.example.json           # Mẫu cấu hình MCP Server (Stdio & Streamable HTTP)
 ├── pyproject.toml                    # Cấu hình Python 3.11, dependencies & scripts report-agent-mcp, report-agent-run
 ├── README.md                         # Tổng quan kỹ thuật dự án
-├── USER_GUIDE.md                     # Hướng dẫn gắn MCP đa nền tảng & 8 kịch bản prompt mẫu
+├── USER_GUIDE.md                     # Hướng dẫn gắn MCP đa nền tảng & 9 kịch bản prompt mẫu
 ├── data/
 │   ├── golden/                       # Cặp file export Metabase mẫu (website & box_rec)
 │   └── store/<site_id>/              # Kho CSV chuẩn hóa (box_daily.csv, site_daily.csv)
@@ -209,6 +218,8 @@ c:\agent-for-analysis-local/
 │   ├── sites/
 │   │   ├── _template.yaml            # Mẫu chuẩn onboard đầu báo mới (bị loại khỏi list_sites)
 │   │   └── thanhnien.yaml            # Cấu hình site Báo Thanh Niên (Registry, UI PC, ngưỡng)
+│   ├── transforms/
+│   │   └── _template.yaml            # Mẫu recipe RawTransformSpec (mỗi báo: <site_id>.yaml)
 │   ├── site_context/
 │   │   └── thanhnien.md              # Ngữ cảnh tĩnh UI/vai trò box cho Analyst Agent
 │   ├── analyst_playbook.md           # Playbook điều tra 6 bước & chuẩn Executive Surface
@@ -220,17 +231,17 @@ c:\agent-for-analysis-local/
 ├── src/report_agent/
 │   ├── agent/                        # llm_client.py (3 adapters + retry 429/503), state.py, runner.py (Bounded Level-4 Runtime & CLI)
 │   ├── analytics/                    # metrics_core.py (active KPI math) + engine.py (legacy compatibility)
-│   ├── data/                         # base.py, local_provider.py (đọc Excel/CSV, phân loại box)
+│   ├── data/                         # base.py, local_provider.py (đọc Excel/CSV, phân loại box), raw_inspector.py (inspect file thô)
 │   ├── evals/                        # causal_judge.py (5 luật nhân quả + paraphrase tiếng Việt) + harness.py (3 kịch bản Eval)
 │   ├── memo/                         # publish.py (Single Source of Truth Hard Gate), verify_numbers.py (+ verify_table_rows & verify_scorecard_rows), lint_executive.py (8 luật + kiểm tra khung Executive), run_summary.py
 │   ├── render/                       # memo_docx.py (xuất memo.docx A4 dọc/ngang, footer đa site)
-│   ├── store/                        # schema.py, ingest.py, repository.py (CSV store)
+│   ├── store/                        # schema.py, ingest.py, repository.py (CSV store), transform_schemas.py, transform.py (RawTransformSpec engine), scaffold.py
 │   ├── toolkit/                      # envelope.py, sql_guard.py, query.py, compare.py, calc.py, snapshot.py, context.py, charts.py
 │   ├── session.py                    # SessionManager & SessionState thread-safe theo session_id + TTL 2 giờ
 │   ├── formatting.py                 # Quy ước format & làm tròn half-even
 │   ├── period.py                     # Xử lý cửa sổ ngày & nhãn thứ tiếng Việt
 │   ├── schemas.py                    # Pydantic schema cho SiteConfig & dữ liệu
-│   └── mcp_server.py                 # MCP Server (12 tools, 1 resource, 1 prompt)
+│   └── mcp_server.py                 # MCP Server (15 tools, 1 resource, 2 prompts)
 ├── tests/                            # Unit tests, Phase 1–3 hardening/runtime tests & tests/evals/
 └── out/<site>_memo_<YYYYMMDD>_<YYYYMMDD>/
     ├── memo.md                       # Weekly Analyst Memo dạng Markdown

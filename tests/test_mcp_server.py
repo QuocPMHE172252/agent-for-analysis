@@ -353,6 +353,7 @@ def test_mcp_no_hardcoded_site_id_and_env_default_override(monkeypatch, tmp_path
         ),
         mcp_server.ingest_data(data_dir="data/golden"),
         mcp_server.preview_raw_transform(spec_dict={"site_id": ""}),
+        mcp_server.apply_raw_transform(spec_dict={}),
         mcp_server.get_recent_memos(out_dir=str(tmp_path)),
         mcp_server.get_site_context(),
         mcp_server.plot_chart(
@@ -384,6 +385,15 @@ def test_mcp_no_hardcoded_site_id_and_env_default_override(monkeypatch, tmp_path
 
     prompt_txt = mcp_server.weekly_analyst_memo()
     assert "thanhnien" in prompt_txt
+
+    # New raw-transform tools/prompt also honor REPORT_AGENT_DEFAULT_SITE
+    prev_res = mcp_server.preview_raw_transform(spec_dict={})
+    assert prev_res["status"] == "fail"
+    assert prev_res["site_id"] == "thanhnien"
+    apply_res = mcp_server.apply_raw_transform(spec_dict={})
+    assert apply_res["status"] == "error"
+    assert apply_res["details"]["site_id"] == "thanhnien"
+    assert "thanhnien" in mcp_server.transform_raw_data()
 
     # Explicit site_id still takes precedence (and validates) over env var
     bad_override = mcp_server.get_schema(site_id="nonexistent_site_xyz", session_id=sid)

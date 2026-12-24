@@ -865,3 +865,168 @@ def test_case5_e2e_mcp_apply_transform_to_verified_memo(monkeypatch, tmp_path: P
     assert Path(save_res["memo_md_path"]).exists()
     assert Path(save_res["memo_docx_path"]).exists()
 
+
+
+def test_ingest_explicit_data_dir_overrides_recipe_sources(tmp_path: Path) -> None:
+    """Explicit data_dir/web_files must override files hard-coded in the recipe."""
+    import pandas as pd
+
+    from report_agent.schemas import SiteConfig
+    from report_agent.store.ingest import ingest_to_csv
+    from report_agent.store.scaffold import build_scaffold_config_dict
+    from report_agent.store.transform import execute_transform
+
+    data_root = tmp_path / "data"
+    (data_root / "newbao").mkdir(parents=True)
+    (data_root / "newbao_w2").mkdir(parents=True)
+    store_root = tmp_path / "store"
+    _write_custom_partner_xlsx(data_root / "newbao" / "partner_export.xlsx", ["2026-12-01", "2026-12-02"], 1000.0, 500.0)
+    _write_custom_partner_xlsx(data_root / "newbao_w2" / "tuan2_ten_khac.xlsx", ["2026-12-08", "2026-12-09"], 2000.0, 800.0)
+
+    spec = RawTransformSpec.model_validate(
+        {
+            "site_id": "newbao",
+            "website": {
+                "source": {"files": ["newbao/partner_export.xlsx"], "sheet_name": "WebOverview", "header_row": 2},
+                "column_map": {"Ngay": "Date", "Nen tang": "Type", "Nguoi dung": "Total User", "Luot xem": "Pageview", "Thoi luong": "Duration"},
+                "value_maps": {"Type": {"Desktop": "pc", "Mobile Web": "mob"}},
+                "defaults": {"Domain": "newbao.vn"},
+            },
+            "box_rec": {
+                "source": {"files": ["newbao/partner_export.xlsx"], "sheet_name": "BoxOverview", "header_row": 2},
+                "column_map": {"Ngay": "Date", "Ten box": "Box Name", "Nen tang": "Type", "Xem": "Total View", "User Xem": "Total User View", "Click": "Total Click", "User Click": "Total User Click", "Exit Pct": "Exit View Rate", "Depth": "Click Depth Avg"},
+                "value_maps": {"Type": {"Desktop": "pc", "Mobile Web": "mob"}},
+                "computed_columns": [{"target_col": "Exit View Rate", "expr": '"Exit View Rate" / 100.0'}],
+                "defaults": {"Domain": "newbao.vn"},
+            },
+        }
+    )
+    tx = execute_transform(spec, data_root=data_root)
+    cfg = SiteConfig.model_validate(
+        build_scaffold_config_dict(
+            "newbao", website_df=tx.website_df, box_df=tx.box_df,
+            detail_patterns=["^news_.*$", "^article_.*$"], transform_spec=spec,
+        )
+    )
+    r = ingest_to_csv(
+        "newbao", store_root=store_root, site_config=cfg, allowed_data_root=data_root,
+        transform_spec=spec, data_dir=data_root / "newbao_w2",
+    )
+    assert r.date_min == "2026-12-08"
+    assert r.date_max == "2026-12-09"
+    assert r.box_rows_total == 4
+    box_csv = pd.read_csv(Path(r.box_daily_path))
+    assert set(box_csv["date"]) == {"2026-12-08", "2026-12-09"}
+
+    with pytest.raises(ValueError):
+        ingest_to_csv(
+            "newbao", store_root=store_root, site_config=cfg, allowed_data_root=data_root,
+            transform_spec=spec, data_dir=data_root / "newbao_w2", web_files=["newbao/partner_export.xlsx"],
+        )
+
+
+def test_runner_cli_and_phase0_transform_spec(tmp_path: Path) -> None:
+    """AnalystAgentRunner supports --transform CLI flag and Phase 0 ingest via RawTransformSpec."""
+    from datetime import date, timedelta
+
+    import yaml
+
+    from report_agent.agent import AnalystAgentRunner, LLMResponse, MockLLMClient
+    from report_agent.agent.runner import build_arg_parser
+    from report_agent.store.scaffold import build_scaffold_config_dict
+    from report_agent.store.transform import execute_transform
+
+    parsed = build_arg_parser().parse_args(
+        [
+            "--site",
+            "newbao",
+            "--a-from",
+            "2026-12-01",
+            "--a-to",
+            "2026-12-07",
+            "--b-from",
+            "2026-12-08",
+            "--b-to",
+            "2026-12-14",
+            "--transform",
+            "knowledge/transforms/newbao.yaml",
+        ]
+    )
+    assert parsed.transform == "knowledge/transforms/newbao.yaml"
+
+    data_root = tmp_path / "data"
+    site_dir = data_root / "newbaorun"
+    site_dir.mkdir(parents=True)
+    store_root = data_root / "store"
+    sites_dir = tmp_path / "knowledge" / "sites"
+    transforms_dir = tmp_path / "knowledge" / "transforms"
+    sites_dir.mkdir(parents=True)
+    transforms_dir.mkdir(parents=True)
+
+    start = date(2026, 12, 1)
+    dates = [(start + timedelta(days=i)).isoformat() for i in range(14)]
+    _write_custom_partner_xlsx(site_dir / "partner_export.xlsx", dates, pv_base=10000.0, view_base=5000.0)
+
+    recipe_dict = {
+        "site_id": "newbaorun",
+        "version": 1,
+        "website": {
+            "source": {"files": ["newbaorun/partner_export.xlsx"], "sheet_name": "WebOverview", "header_row": 2},
+            "column_map": {"Ngay": "Date", "Nen tang": "Type", "Nguoi dung": "Total User", "Luot xem": "Pageview", "Thoi luong": "Duration"},
+            "value_maps": {"Type": {"Desktop": "pc", "Mobile Web": "mob"}},
+            "defaults": {"Domain": "newbaorun.vn"},
+        },
+        "box_rec": {
+            "source": {"files": ["newbaorun/partner_export.xlsx"], "sheet_name": "BoxOverview", "header_row": 2},
+            "column_map": {"Ngay": "Date", "Ten box": "Box Name", "Nen tang": "Type", "Xem": "Total View", "User Xem": "Total User View", "Click": "Total Click", "User Click": "Total User Click", "Exit Pct": "Exit View Rate", "Depth": "Click Depth Avg"},
+            "value_maps": {"Type": {"Desktop": "pc", "Mobile Web": "mob"}},
+            "computed_columns": [{"target_col": "Exit View Rate", "expr": '"Exit View Rate" / 100.0'}],
+            "defaults": {"Domain": "newbaorun.vn"},
+        },
+    }
+    recipe_path = transforms_dir / "newbaorun.yaml"
+    recipe_path.write_text(yaml.safe_dump(recipe_dict, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+    spec = RawTransformSpec.model_validate(recipe_dict)
+    tx = execute_transform(spec, data_root=data_root)
+    cfg_dict = build_scaffold_config_dict(
+        "newbaorun",
+        website_df=tx.website_df,
+        box_df=tx.box_df,
+        detail_patterns=["^news_.*$", "^article_.*$"],
+        transform_spec=spec,
+    )
+    site_cfg_path = sites_dir / "newbaorun.yaml"
+    site_cfg_path.write_text(yaml.safe_dump(cfg_dict, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+    mock_llm = MockLLMClient(
+        [
+            LLMResponse(content="Hoàn tất điều tra."),
+            LLMResponse(content="# Weekly Analyst Memo — Báo newbaorun\n\n## Headline\n- Đã nạp dữ liệu.\n"),
+        ]
+    )
+    runner = AnalystAgentRunner(
+        mock_llm,
+        store_root=store_root,
+        site_config_path=site_cfg_path,
+        root_dir=tmp_path,
+    )
+    outcome = runner.run(
+        site_id="newbaorun",
+        a_from="2026-12-01",
+        a_to="2026-12-07",
+        b_from="2026-12-08",
+        b_to="2026-12-14",
+        out_dir=tmp_path / "out",
+        max_turns=1,
+        max_revisions=0,
+        min_charts=0,
+        export_docx=False,
+        require_executive_structure=False,
+        transform_spec="knowledge/transforms/newbaorun.yaml",
+    )
+    assert outcome.status == "published", outcome
+    assert (store_root / "newbaorun" / "box_daily.csv").exists()
+    assert (store_root / "newbaorun" / "site_daily.csv").exists()
+    assert any(t.tool_name == "ingest_data" and t.status == "ok" for t in outcome.state.traces)
+
